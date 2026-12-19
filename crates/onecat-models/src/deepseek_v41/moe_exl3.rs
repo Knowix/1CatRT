@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 use onecat_exl3::exl3::Exl3Linear;
 use onecat_exl3::expert_pack::{
-    ExpertLayerTables, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer, plan_layer,
+    ExpertLayerTables, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer, plan_layer_placed,
 };
 use onecat_exl3::plan::ExpertSplit;
 use onecat_exl3::st::ShardedSafetensors;
@@ -193,7 +193,8 @@ fn upload<T: Copy>(sess: &Session, v: &[T], stream: OnecatStream) -> Result<Devi
     Ok(buf)
 }
 
-/// Loads layer `layer`'s experts for `slice` from the EXL3 checkpoint onto the device.
+/// Loads layer `layer`'s experts for `slice` from the EXL3 checkpoint onto the device
+/// (EP: the default LPT placement by bytes).
 pub(super) fn load_exl3_layer_experts(
     sess: &Session,
     st: &ShardedSafetensors,
@@ -203,7 +204,23 @@ pub(super) fn load_exl3_layer_experts(
     slice: RankSlice,
     stream: OnecatStream,
 ) -> Result<Exl3MoeExperts> {
-    let (tables, local) = plan_layer(st, lins, layer, num_experts, slice)
+    load_exl3_layer_experts_placed(sess, st, lins, layer, num_experts, slice, None, stream)
+}
+
+/// [`load_exl3_layer_experts`] with this layer's expert -> rank map (EP, W9
+/// `ONECAT_EXL3_PLACEMENT`); `None` = LPT.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_exl3_layer_experts_placed(
+    sess: &Session,
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+    placement: Option<&[usize]>,
+    stream: OnecatStream,
+) -> Result<Exl3MoeExperts> {
+    let (tables, local) = plan_layer_placed(st, lins, layer, num_experts, slice, placement)
         .with_context(|| format!("EXL3 experts of layer {layer}"))?;
     let mut parts = BTreeMap::new();
     for p in PACK_PARTS {

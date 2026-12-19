@@ -100,13 +100,26 @@ impl ExpertLayerTables {
     }
 }
 
-/// Plans one layer for one rank from metadata only.
+/// Plans one layer for one rank from metadata only (EP: LPT placement by bytes).
 pub fn plan_layer(
     st: &ShardedSafetensors,
     lins: &BTreeMap<String, Exl3Linear>,
     layer: usize,
     num_experts: usize,
     slice: RankSlice,
+) -> Result<(ExpertLayerTables, Vec<[Exl3Linear; 3]>)> {
+    plan_layer_placed(st, lins, layer, num_experts, slice, None)
+}
+
+/// [`plan_layer`] with an explicit EP placement (`owner[e]` = rank of expert e, from a
+/// `placement::PlacementMap`); `None` keeps the LPT default. Ignored by the Inter split.
+pub fn plan_layer_placed(
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+    owner: Option<&[usize]>,
 ) -> Result<(ExpertLayerTables, Vec<[Exl3Linear; 3]>)> {
     let _ = st;
     let ex = layer_experts(lins, layer, num_experts)?;
@@ -136,10 +149,28 @@ pub fn plan_layer(
             )
         }
         ExpertSplit::ExpertParallel => {
-            let bytes: Vec<u64> = ex.iter().map(|t| t.iter().map(whole_bytes).sum()).collect();
-            let owner = place_experts_lpt(&bytes, tp);
+            let owner = match owner {
+                Some(o) => {
+                    ensure!(
+                        o.len() == num_experts && o.iter().all(|&r| r < tp),
+                        "layer {layer}: placement has {} owners (need {num_experts}, each < {tp})",
+                        o.len()
+                    );
+                    o.to_vec()
+                }
+                None => {
+                    let bytes: Vec<u64> =
+                        ex.iter().map(|t| t.iter().map(whole_bytes).sum()).collect();
+                    place_experts_lpt(&bytes, tp)
+                }
+            };
+            let mine: Vec<usize> = (0..num_experts).filter(|&e| owner[e] == rank).collect();
+            ensure!(
+                !mine.is_empty(),
+                "layer {layer}: rank {rank} owns no expert"
+            );
             (
-                (0..num_experts).filter(|&e| owner[e] == rank).collect(),
+                mine,
                 inter,
                 TileWindow {
                     k_tile0: 0,
@@ -407,6 +438,44 @@ mod tests {
         // svh1 slice of rank 1 starts at column 128 -> bytes 256..
         let svh = &v.parts[&PackPart::Svh1];
         assert_eq!(svh[0], (256u32 * 3) as u8);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn placed_plan_follows_the_map() {
+        let dir = std::env::temp_dir().join(format!("onecat_exl3_placed_{}", std::process::id()));
+        let kx2 = [3, 2, 5, 4, 3, 3];
+        let st = synth_layer(&dir, &kx2);
+        let lins = collect_linears(&st).unwrap();
+        let s = |rank| RankSlice {
+            tp: 2,
+            rank,
+            split: ExpertSplit::ExpertParallel,
+        };
+        let owner = [1usize, 0, 0, 1, 1, 0];
+        for rank in 0..2 {
+            let (t, local) =
+                plan_layer_placed(&st, &lins, 0, kx2.len(), s(rank), Some(&owner)).unwrap();
+            let want: Vec<usize> = (0..6).filter(|&e| owner[e] == rank).collect();
+            assert_eq!(t.local_experts, want);
+            for (e, &g) in t.global_to_local.iter().enumerate() {
+                let local_id = want.iter().position(|&x| x == e).map_or(-1, |j| j as i32);
+                assert_eq!(g, local_id);
+            }
+            let mut c = CountSink::default();
+            pack_layer(&st, &t, &local, &mut c).unwrap();
+            assert_eq!(c.bytes, t.part_bytes);
+        }
+        // None is exactly the LPT plan.
+        let a = plan_layer(&st, &lins, 0, kx2.len(), s(0)).unwrap().0;
+        let b = plan_layer_placed(&st, &lins, 0, kx2.len(), s(0), None)
+            .unwrap()
+            .0;
+        assert_eq!(a, b);
+        // Bad maps are refused: wrong length, rank >= tp, a rank with no expert.
+        for bad in [&[0usize, 1][..], &[0, 1, 2, 0, 1, 0], &[0, 0, 0, 0, 0, 0]] {
+            assert!(plan_layer_placed(&st, &lins, 0, 6, s(1), Some(bad)).is_err());
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

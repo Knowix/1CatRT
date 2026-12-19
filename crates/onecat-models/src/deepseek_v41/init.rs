@@ -53,6 +53,8 @@ impl DeepseekV41Rank {
     ) -> Result<Self> {
         let tp_size = plan.tp_size.max(1);
         super::engram_peer::maybe_start_engram_peer_server();
+        // W9 router-id log (ONECAT_DSV41_ROUTE_LOG_DIR): eager only, refused with graphs on.
+        super::route_log::check_at_load(plan.enable_cudagraph, rank, tp_size)?;
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
         let mut vt = super::vram_trace::VramTrace::new(sess, rank);
@@ -142,7 +144,7 @@ impl DeepseekV41Rank {
             );
         }
         let exl3_src = open_exl3_source(tp_size)?;
-        if let Some((st, lins, _)) = exl3_src.as_ref() {
+        if let Some((st, lins, ..)) = exl3_src.as_ref() {
             // One FP16 tensor at a time -> `insert_fp16` converts and frees it (VRAM peak).
             // Skipped: `layers.{1,14}.engram.*` (Engram sidecar, optb/engram) and every prefix option X
             // already inserted (skip and sink never run at the same time, hence the RefCell).
