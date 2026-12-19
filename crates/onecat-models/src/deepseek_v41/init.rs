@@ -19,6 +19,7 @@ use crate::blocks::{
 };
 
 use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
+use super::dspark_reserve::dspark_kv_reserve;
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::exl3_dense::for_each_exl3_dense_fp16;
 use super::types::{
@@ -30,6 +31,9 @@ use super::types::{
 };
 use super::weights::{
     BoundStageLayers, StageKvTopology, bind_stage_layers, open_exl3_source, prepack_stage_weights,
+};
+use super::win_rings::{
+    WinRings, kv_bytes_per_phys_block, kv_floor_for, ring_charged_bytes, usable_kv_blocks_for,
 };
 use super::{DeepseekV41Rank, EngramChannel};
 use onecat_weights::official_dense::{Dsv41DenseSource, OfficialDenseSource};
@@ -723,6 +727,11 @@ impl DeepseekV41Rank {
             } else {
                 2_147_483_648
             });
+        // Spec dspark: the drafter loads after this sizing, so its planned bytes stay out of the
+        // ring/KV budget here and the headroom keeps its meaning (`dspark_reserve.rs`).
+        let drafter_reserve =
+            dspark_kv_reserve(rank, tp_size, hidden_size as usize, active_state_slots)?;
+        let headroom_bytes = headroom_bytes + drafter_reserve.total();
         // `ONECAT_DSV41_DETERMINISTIC_TOPK=1`: the indexer's local top-k never takes the multi-CTA path (rows <= 32,
         // score stride > 4096), whose above-pivot output order depends on CTA scheduling. Default: off.
         let idx_topk_flags: i32 =
@@ -749,11 +758,15 @@ impl DeepseekV41Rank {
         // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
         let prefix_snapshots_on =
             std::env::var("ONECAT_DSV41_PREFIX_SNAPSHOTS").map_or(true, |v| v.trim() != "0");
+        // DSpark reserve active: prefix slots leave one full context of KV, rings pooled (win_rings.rs).
+        let ring_pooled = drafter_reserve.total() > 0;
+        let bytes_per_phys_block = kv_bytes_per_phys_block(&comp_cache_ratios, block_size as usize);
+        let kv_floor = kv_floor_for(ring_pooled, plan, dcp_size, bytes_per_phys_block);
         let num_prefix_slots = prefix_snapshots_on as usize
             * resolve_dsv41_prefix_snapshot_slots(
                 plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
                 pre_ring_info.free_vram_bytes,
-                headroom_bytes,
+                headroom_bytes + kv_floor,
                 active_state_slots,
                 layers.len(),
                 num_c2_states,
@@ -765,30 +778,21 @@ impl DeepseekV41Rank {
             c2_partial_states.push(sess.alloc_zeroed(total_state_slots * 2 * 512 * 4, stream)?);
         }
         let win_ring_bytes_per_layer = total_state_slots * (DSV41_WIN_RING_LEN as usize) * 512 * 2;
-        let mut win_ring_caches = Vec::with_capacity(layers.len());
-        for _ in 0..layers.len() {
-            win_ring_caches.push(sess.alloc_zeroed(win_ring_bytes_per_layer, stream)?);
-        }
+        let ring_layers = layers.len();
+        let win_ring_caches = WinRings::alloc(
+            sess,
+            ring_layers,
+            win_ring_bytes_per_layer,
+            ring_pooled,
+            stream,
+        )?;
         vt.mark("prefix snapshot rings + c2 states");
 
-        // Per-physical-block INT8 compressed KV (512B + 32B scales = 544B/row) +
-        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row.
-        let mut bytes_per_phys_block = 0usize;
-        for &r in &comp_cache_ratios {
-            let comp_bs = (block_size / r.max(1)) as usize;
-            bytes_per_phys_block += comp_bs * (512 + 8 * 4 + 128 + 2 * 4);
-        }
+        // Size INT8+DCP KV directly to actual post-load free VRAM (up to 2.25M blocks = 36M tokens),
+        // aligned to a multiple of `dcp_size` so all shards are balanced (`usable_kv_blocks_for`).
         let dev_info = device_query(sess.device_id())?;
         let avail_for_kv = dev_info.free_vram_bytes.saturating_sub(headroom_bytes);
-        let max_safe_phys = (avail_for_kv as usize)
-            .checked_div(bytes_per_phys_block)
-            .unwrap_or(65_536);
-        let max_safe_virt = max_safe_phys.saturating_sub(1).saturating_mul(dcp_size);
-        // Size INT8+DCP KV directly to actual post-load free VRAM (up to 2.25M blocks = 36M tokens),
-        // rather than clamping down to the conservative pre-load weight estimate.
-        let raw_usable_virt = max_safe_virt.min(2_250_000);
-        // Align usable virtual blocks to a multiple of `dcp_size` so all shards are balanced.
-        let usable_kv_blocks = (raw_usable_virt / dcp_size) * dcp_size;
+        let usable_kv_blocks = usable_kv_blocks_for(avail_for_kv, bytes_per_phys_block, dcp_size);
         info!(
             rank,
             free_mib = dev_info.free_vram_bytes >> 20,
@@ -798,6 +802,9 @@ impl DeepseekV41Rank {
             num_prefix_slots,
             active_state_slots,
             ring_mib_per_layer = win_ring_bytes_per_layer >> 20,
+            ring_charged_mib =
+                ring_charged_bytes(total_state_slots, ring_layers, ring_pooled) >> 20,
+            kv_floor_mib = kv_floor >> 20,
             usable_kv_blocks,
             "DeepSeek-V4.1 KV sizing (free after load - ONECAT_DSV41_KV_HEADROOM_MIB)"
         );
@@ -877,6 +884,15 @@ impl DeepseekV41Rank {
             "initialized exact DeepseekV41Rank (INT8+DCP+Ring+L20Prune)"
         );
 
+        let spec = super::spec::Dsv41Spec::build(
+            super::spec::SpecConfig::from_env()?,
+            rank,
+            max_batch,
+            num_prefix_slots,
+            pp_size <= 1,
+            plan.enable_cudagraph,
+        )?;
+
         let mut accel = plan.accel.clone();
         if accel.spec.policy == SpecAccelPolicy::DSparkMarkov {
             // Downgrade until DSpark sidecar weights are actually loaded via `load_dspark`.
@@ -885,7 +901,7 @@ impl DeepseekV41Rank {
             accel.spec_draft_steps = 0;
         }
 
-        Ok(Self {
+        let mut rank_state = Self {
             _arena: arena,
             _dense_store: dense_store,
             rank,
@@ -962,6 +978,7 @@ impl DeepseekV41Rank {
             h_kv_copy_dst,
             verify_save_c2: false,
             dspark: None,
+            spec,
             d_hidden_fp32,
             d_pre_a,
             d_pre_b,
@@ -1022,6 +1039,8 @@ impl DeepseekV41Rank {
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
             dsv41_vision,
-        })
+        };
+        rank_state.spec_load_drafter_reserved(sess, drafter_reserve)?;
+        Ok(rank_state)
     }
 }

@@ -19,7 +19,10 @@ use anyhow::{Result, ensure};
 
 use crate::dsv41::ExpertProj;
 use crate::exl3::{Exl3Linear, TileWindow, read_trellis, rowmajor_window};
-use crate::plan::{ExpertSplit, check_inter_split, expert_linears, place_experts_lpt, whole_bytes};
+use crate::plan::{
+    ExpertSplit, check_inter_split, expert_linears, layer_experts_prefixed, place_experts_lpt,
+    whole_bytes,
+};
 use crate::st::ShardedSafetensors;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,6 +200,35 @@ pub fn plan_layer_sourced(
         src.of.len()
     );
     let ex = src.experts(layer)?;
+    plan_from_experts(ex, &src.of, layer, num_experts, slice, owner)
+}
+
+/// `plan_layer` for experts named `{prefix}.ffn.experts.{e}.*` (the DSpark drafter's `mtp.{i}`
+/// layers); `layer` is only recorded in the returned tables and error messages. LPT placement,
+/// every expert from `lins`.
+pub fn plan_layer_prefixed(
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    prefix: &str,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+) -> Result<(ExpertLayerTables, Vec<[Exl3Linear; 3]>)> {
+    let _ = st;
+    let ex = layer_experts_prefixed(lins, prefix, num_experts)?;
+    plan_from_experts(ex, &vec![0; num_experts], layer, num_experts, slice, None)
+}
+
+/// The tables of one layer for `slice` from its checked expert linears (`ex[e]`, read from
+/// source `of[e]`) and an optional EP owner map (`None` = LPT by whole-expert bytes).
+fn plan_from_experts(
+    ex: Vec<[Exl3Linear; 3]>,
+    of: &[usize],
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+    owner: Option<&[usize]>,
+) -> Result<(ExpertLayerTables, Vec<[Exl3Linear; 3]>)> {
     let (hidden, inter) = (ex[0][0].k, ex[0][0].n);
     let (tp, rank) = (slice.tp, slice.rank);
     ensure!(rank < tp, "rank {rank} >= tp {tp}");
@@ -265,7 +297,7 @@ pub fn plan_layer_sourced(
     let (mut offs13, mut kx13, mut offs2, mut kx2) = (vec![], vec![], vec![], vec![]);
     let (mut w13_words, mut w2_words) = (0i64, 0i64);
     let mut local = Vec::with_capacity(local_experts.len());
-    let local_source: Vec<usize> = local_experts.iter().map(|&e| src.of[e]).collect();
+    let local_source: Vec<usize> = local_experts.iter().map(|&e| of[e]).collect();
     for (j, &e) in local_experts.iter().enumerate() {
         global_to_local[e] = j as i32;
         let [w1, w2, w3] = &ex[e];

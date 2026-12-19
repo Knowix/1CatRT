@@ -315,7 +315,7 @@ impl DeepseekV41Rank {
                     self.d_kv_latent.as_mut_ptr()
                 },
                 win_ring_fp16: if direct_ring_write {
-                    self.win_ring_caches[layer.win_cache_slot].as_mut_ptr()
+                    self.win_ring_caches.mut_ptr(layer.win_cache_slot)
                 } else {
                     ptr::null_mut()
                 },
@@ -380,7 +380,7 @@ impl DeepseekV41Rank {
             ops_mla::attn_mla_ring_commit_fp16(
                 &OnecatMlaRingCommitDesc {
                     kv_normed_fp16: self.d_kv_latent.as_ptr(),
-                    win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_mut_ptr(),
+                    win_ring_fp16: self.win_ring_caches.mut_ptr(layer.win_cache_slot),
                     query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
                         .as_typed_ptr::<i32>(),
                     state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)

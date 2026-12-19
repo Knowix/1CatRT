@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail, ensure};
 use onecat_exl3::exl3::Exl3Linear;
 use onecat_exl3::expert_pack::{
     ExpertLayerTables, LayerSources, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer_sourced,
-    plan_layer_sourced,
+    plan_layer_prefixed, plan_layer_sourced,
 };
 use onecat_exl3::placement::{PlacementMap, SourcePack, Sources};
 use onecat_exl3::plan::ExpertSplit;
@@ -273,6 +273,38 @@ pub(super) fn load_exl3_layer_experts_placed(
     };
     let (tables, local) = plan_layer_sourced(&src, layer, num_experts, slice, owner)
         .with_context(|| format!("EXL3 experts of layer {layer}"))?;
+    upload_exl3_experts(sess, &src.sts, tables, local, layer, slice, stream)
+}
+
+/// [`load_exl3_layer_experts`] for experts named `{prefix}.ffn.experts.{e}.*` (the DSpark drafter
+/// layers `mtp.{l}`); `layer` only labels the tables and messages. LPT, one checkpoint.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_exl3_experts_prefixed(
+    sess: &Session,
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    prefix: &str,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+    stream: OnecatStream,
+) -> Result<Exl3MoeExperts> {
+    let (tables, local) = plan_layer_prefixed(st, lins, prefix, layer, num_experts, slice)
+        .with_context(|| format!("EXL3 experts of {prefix}"))?;
+    upload_exl3_experts(sess, &[st], tables, local, layer, slice, stream)
+}
+
+/// Allocates, packs (each local expert from its own checkpoint `sts[tables.local_source[j]]`)
+/// and uploads one planned layer of routed experts.
+fn upload_exl3_experts(
+    sess: &Session,
+    sts: &[&ShardedSafetensors],
+    tables: ExpertLayerTables,
+    local: Vec<[Exl3Linear; 3]>,
+    layer: usize,
+    slice: RankSlice,
+    stream: OnecatStream,
+) -> Result<Exl3MoeExperts> {
     let mut parts = BTreeMap::new();
     for p in PACK_PARTS {
         parts.insert(p, sess.alloc_buffer(tables.part_bytes[&p] as usize)?);
@@ -285,7 +317,7 @@ pub(super) fn load_exl3_layer_experts_placed(
         limit: EXL3_STAGING_BYTES,
         stream,
     };
-    pack_layer_sourced(&src.sts, &tables, &local, &mut sink)?;
+    pack_layer_sourced(sts, &tables, &local, &mut sink)?;
     sink.flush()?;
     for p in PACK_PARTS {
         let got = sink.cursor.get(&p).copied().unwrap_or(0);

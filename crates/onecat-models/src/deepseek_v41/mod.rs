@@ -18,7 +18,9 @@ pub mod dense_fmt;
 mod dense_gemv;
 mod diag_capture;
 mod dspark;
+mod dspark_exl3;
 mod dspark_load;
+mod dspark_reserve;
 mod embed_vp;
 mod engram;
 mod engram_dump;
@@ -37,10 +39,14 @@ mod moe_exl3;
 mod pd_kv;
 mod pp_io;
 mod route_log;
+mod spec;
+mod spec_graph;
+mod stage_graph;
 mod types;
 mod verify;
 mod vram_trace;
 mod weights;
+mod win_rings;
 
 #[cfg(test)]
 mod cand_merge_gpu_check;
@@ -80,6 +86,7 @@ pub use types::{
 
 use engram_host::{EngramDmaRing, EngramTicket, SharedEngramHost};
 use types::{DeepseekV41Layer, DsparkDrafter};
+use win_rings::WinRings;
 
 /// Each Engram layer owns its input and outstanding transfer, even when
 /// a single pipeline stage spans both layers. Scratch tensors are reused.
@@ -168,7 +175,7 @@ pub struct DeepseekV41Rank {
     // Persistent RoPE caches & KV/Index/C2 caches (FP16 Window Ring + INT8 DCP Compressed KV)
     window_rope_cache: DeviceBuffer, // [max_pos, 64] FP32 (base=10k)
     compressed_rope_cache: DeviceBuffer, // [max_pos, 64] FP32 (base=160k YaRN)
-    win_ring_caches: Vec<DeviceBuffer>, // per layer: [total_slots, 144, 512] FP16
+    win_ring_caches: WinRings,       // per layer: [total_slots, 144, 512] FP16 (win_rings.rs)
     comp_kv_i8: Vec<DeviceBuffer>,   // per KV source/mirror: [phys_blocks, comp_bs, 512] INT8
     comp_kv_scales: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 8] FP32
     k_idx_i8: Vec<DeviceBuffer>,     // per KV source/mirror: [phys_blocks, comp_bs, 128] INT8
@@ -183,6 +190,8 @@ pub struct DeepseekV41Rank {
     h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     verify_save_c2: bool,
     dspark: Option<DsparkDrafter>,
+    /// Single-node speculative decoding (`ONECAT_DSV41_SPEC`, off by default).
+    spec: Option<spec::Dsv41Spec>,
 
     // FP32 4-stream mHC state & coefficients
     d_hidden_fp32: DeviceBuffer, // [max_tokens, 4, H] FP32 (in-place expanded!)

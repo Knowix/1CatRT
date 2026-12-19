@@ -559,9 +559,16 @@ impl DsparkDraftTicket {
 }
 
 pub(super) struct DsparkDrafter {
-    pub(super) _arena: WeightArena,
+    /// Weight owner: the PP4 `.1cw` sidecar arena, or the EXL3 drafter's buffers (`dspark_exl3`).
+    pub(super) _arena: Option<WeightArena>,
+    pub(super) _exl3_keep: Option<super::dspark_exl3::DsparkExl3Keep>,
     pub(super) embed_tokens: DevicePtr,
     pub(super) main_proj: LinearWeight,
+    /// main_proj split by output features over TP: `[DSPARK_AUX_MAX_TOKS, hidden / tp]` FP16 local
+    /// rows, all-gathered row by row into `d_block_in` before `main_norm`. `None` = replicated.
+    pub(super) main_proj_col: Option<DeviceBuffer>,
+    /// Use the per-step Markov `all_gather` even when the lm_head has a P2P-LL handle (PCIe TP4).
+    pub(super) markov_force_gather: bool,
     pub(super) main_norm: DevicePtr,
     pub(super) final_norm: DevicePtr,
     pub(super) markov_embed: DevicePtr,
