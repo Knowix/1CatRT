@@ -392,6 +392,8 @@ impl DeepseekV41Rank {
                 fuse_moe_ar,
                 stream,
             )?;
+            // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
+            self.maybe_dump_moe(layer, num_tokens, stream)?;
 
             // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
             if can_fuse_next_attn {
@@ -479,6 +481,8 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.vram_rt.before_step(input.num_tokens);
+        // Diagnostic captures record the step's first token ids / positions (no-op unless armed).
+        super::diag_capture::note_step(self.rank, &input.token_ids, &input.positions);
         self.step_io.validate_step(input)?;
         self.step_image_runs.clear();
         if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
