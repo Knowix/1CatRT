@@ -28,6 +28,8 @@ usage:
   python -I engram_v9c_ref.py fetch REF_DIR
   python -I engram_v9c_ref.py run --dump DUMP --ref-dir REF_DIR --ckpt CKPT_DIR --sidecar SIDECAR_DIR
                                   --q5k-fixture q5k_fixture.bin [--modes exact,enginekv,native]
+  python -I engram_v9c_ref.py distinct --ids FILE [--line L] [--ntok N] --ref-dir REF_DIR --ckpt CKPT_DIR
+                                  [--slots 1024]    (cache test: distinct rows per layer against the cache size)
 """
 from __future__ import annotations
 
@@ -335,6 +337,39 @@ def run(a):
     print("wrote", dump / "ref.json")
 
 
+def distinct(a):
+    """Distinct table rows per Engram layer that DeepSeek's hashing asks for over the tokens: with more distinct
+    rows than cache entries (ONECAT_ENGRAM_CACHE_BITS=10: 1,024 per layer) the cache must evict (pigeonhole)."""
+    import torch
+    from transformers import AutoTokenizer
+
+    torch.set_grad_enabled(False)
+    ref = pathlib.Path(a.ref_dir)
+    check_ref_dir(ref)
+    data = pathlib.Path(a.ids).read_bytes()
+    lines = [l for l in data.decode().splitlines() if l.strip()]
+    toks = [int(t) for t in lines[a.line].replace(",", " ").split()]
+    toks = toks[: a.ntok] if a.ntok else toks
+    N = len(toks)
+    cfg = json.loads((ref / "config.json").read_text())
+    args = types.SimpleNamespace(**cfg, max_batch_size=1, max_seq_len=max(8192, N + 8))
+    load_model(ref)
+    eng = sys.modules["engram"]
+    layout = eng.EngramLayout.from_args(args)
+    state = eng.NgramHashState(args, layout, AutoTokenizer.from_pretrained(a.ckpt))
+    ids_all = state(torch.tensor([toks]), 0)[0].numpy()
+    out = {"ids_file": a.ids, "sha256": hashlib.sha256(data).hexdigest(), "line": a.line, "tokens": N,
+           "slots": a.slots, "layers": {}}
+    for li, layer in enumerate(LAYERS):
+        u = int(np.unique(ids_all[:, li, :]).size)
+        out["layers"]["%02d" % layer] = {"lookups": int(ids_all[:, li, :].size), "distinct_rows": u,
+                                         "overruns_cache": u > a.slots}
+        print("layer %d: %d tokens, %d row lookups, %d distinct rows; cache of %d entries overrun: %s (at least %d "
+              "rows cannot be resident together)" % (layer, N, ids_all[:, li, :].size, u, a.slots, u > a.slots,
+                                                      max(u - a.slots, 0)))
+    print("DISTINCT", json.dumps(out))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -347,9 +382,18 @@ def main():
     r.add_argument("--sidecar", required=True)
     r.add_argument("--q5k-fixture", required=True)
     r.add_argument("--modes", default="exact,enginekv,native")
+    d = sub.add_parser("distinct")
+    d.add_argument("--ids", required=True)
+    d.add_argument("--line", type=int, default=0)
+    d.add_argument("--ntok", type=int, default=0)
+    d.add_argument("--ref-dir", required=True)
+    d.add_argument("--ckpt", required=True)
+    d.add_argument("--slots", type=int, default=1024)
     a = ap.parse_args()
     if a.cmd == "fetch":
         fetch(pathlib.Path(a.ref_dir))
+    elif a.cmd == "distinct":
+        distinct(a)
     else:
         run(a)
 

@@ -19,6 +19,7 @@ mod dspark;
 mod dspark_load;
 mod embed_vp;
 mod engram;
+mod engram_dump;
 mod engram_host;
 mod engram_io;
 mod engram_peer;

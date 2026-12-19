@@ -7,10 +7,14 @@ rows (ggml order), wkv dequantised to FP16 and accumulated in FP32 (the M > 16 G
 the FP32 gate exactly as written in v41_engram_gate_fp32_kernel. It is NOT the engine: it only shows that the tools
 read the layout, apply the bars and catch faults. --fault injects one: row (a byte of one uploaded row), emb (one
 FP16 bit), hash (token 0's ids shifted by one), rank (TP ranks 0 and 1 swapped in the gathered key/value), scale
-(value x 1.05), hout (one h_out bit; for the bits A/B dry run).
+(value x 1.05), hout (one h_out bit; for the bits A/B dry run), trip1 (one key value of token 0 per layer moved
+inside the K bound but past tripwire 1), trip2 (all key columns rounded toward zero instead of to nearest:
+inside K, past tripwire 2), rankdiff (with --insitu: one h_out bit differs on rank 2).
+--insitu DIR also writes the prefill pass as a 4-rank in-situ dump (rank<R>/layer<LL>/, the engram_dump.rs format).
 
 usage: python -I engram_v9c_mock.py --ids FILE [--line L] [--ntok N] --ref-dir REF --ckpt CKPT --sidecar SIDE
-                                     --out DIR [--fault none|row|emb|hash|rank|scale|hout] [--cache-bits-label B]
+                                     --out DIR [--fault none|row|emb|hash|rank|scale|hout|trip1|trip2|rankdiff]
+                                     [--cache-bits-label B] [--insitu DIR]
 """
 from __future__ import annotations
 
@@ -60,10 +64,12 @@ def main():
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--sidecar", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--fault", default="none", choices=["none", "row", "emb", "hash", "rank", "scale", "hout"])
+    ap.add_argument("--fault", default="none", choices=["none", "row", "emb", "hash", "rank", "scale", "hout", "trip1", "trip2",
+                                                         "rankdiff"])
     ap.add_argument("--chunk", type=int, default=512)
     ap.add_argument("--tail", type=int, default=8)
     ap.add_argument("--cache-bits-label", default="")
+    ap.add_argument("--insitu", default="")
     a = ap.parse_args()
     import torch
     from transformers import AutoTokenizer
@@ -110,9 +116,30 @@ def main():
                 w = R.dequant_wkv(codes, small[pre + "wkv.scale"].view(np.uint8).reshape(5 * DIM // 32, -1))
                 q = (small[pre + "q_weight"].view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(HC, DIM)
                 k = (small[pre + "k_weight"].view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(HC, DIM)
-                wcache[layer] = (w.astype(np.float16).astype(np.float32), q, k)
-            w16, qw, kw = wcache[layer]
-            kv16 = (emb16.astype(np.float32) @ w16.T).astype(np.float16)
+                wcache[layer] = (w.astype(np.float16).astype(np.float32), q, k,
+                                 w if a.fault == "trip1" else None)
+            w16, qw, kw, w64 = wcache[layer]
+            kv32 = emb16.astype(np.float32) @ w16.T
+            kv16 = kv32.astype(np.float16)
+            if a.fault == "trip2":  # key columns rounded toward zero (one FP16 step back where rounding went outward)
+                kk, k32 = kv16[:, :4 * DIM], kv32[:, :4 * DIM]
+                out_ = (np.abs(kk.astype(np.float32)) > np.abs(k32)) & (kk != 0)
+                kk.view(np.uint16)[out_] -= 1
+            if a.fault == "trip1":  # token 0: the key value with the widest gap between tripwire 1 and the K bound
+                e0 = emb16[0].astype(np.float64)
+                ref0 = e0 @ w64[:4 * DIM].T
+                abs0 = np.abs(e0) @ np.abs(w64[:4 * DIM]).T
+                half = 0.5 * np.ldexp(1.0, (np.floor(np.log2(np.maximum(np.abs(ref0), 2.0 ** -14))) - 10).astype(int))
+                g = 6144 * 2.0 ** -24 / (1 - 6144 * 2.0 ** -24)
+                kb = 2 * half + 2.0 ** -25 * (1 + g) * np.abs(e0).sum() + g * abs0
+                t1 = 2 * (half + 2.0 ** -25 * np.abs(e0).sum() + np.sqrt(6144) * 2.0 ** -24 * abs0)
+                j = int(np.argmax(kb - t1 - 4 * half))
+                val = np.float16(ref0[j] + 0.5 * (kb[j] + t1[j]))
+                err = abs(float(val) - ref0[j])
+                assert t1[j] < err < kb[j], (t1[j], err, kb[j])
+                kv16[0, j] = val
+                print("trip1 layer %d: key column %d, ref %.6g, set %.6g, err %.4g, tripwire %.4g, K bound %.4g"
+                      % (layer, j, ref0[j], float(val), err, t1[j], kb[j]), flush=True)
             if a.fault == "rank":
                 kv16[:, :LC], kv16[:, LC:2 * LC] = kv16[:, LC:2 * LC].copy(), kv16[:, :LC].copy()
             if a.fault == "scale":
@@ -134,6 +161,21 @@ def main():
                 (ld / nm).write_bytes(b)
             meta["passes"][pname]["layers"]["%02d" % layer] = {nm: hashlib.sha256(b).hexdigest()[:16]
                                                                for nm, b in streams.items()}
+            if a.insitu and pname == "prefill":
+                for r in range(TP):
+                    rd = pathlib.Path(a.insitu) / ("rank%d" % r) / ("layer%02d" % layer)
+                    rd.mkdir(parents=True, exist_ok=True)
+                    for nm, b in streams.items():
+                        if a.fault == "rankdiff" and r == 2 and nm == "h_out.f32":
+                            bb = bytearray(b)
+                            bb[4 * 777] ^= 1
+                            b = bytes(bb)
+                        (rd / nm).write_bytes(b)
+                    (rd / "meta.json").write_text(json.dumps({
+                        "test": "engram_v9c_mock --insitu (CPU, NOT the engine)", "layer": layer, "rank": r, "tp": TP,
+                        "num_tokens": 512, "rows": N, "tokens": toks, "positions": list(range(N)), "hc": HC,
+                        "hidden": DIM, "local_cols": LC, "codec": "Q5K176", "row_bytes": 176,
+                        "first_gate_span_rows": 320, "gather": "mock"}, indent=1))
         print("mock pass %s: %d steps, %d tokens, fault %s" % (pname, len(steps), N, a.fault), flush=True)
     (out / "meta.json").write_text(json.dumps(meta, indent=1))
     print("wrote", out / "meta.json")

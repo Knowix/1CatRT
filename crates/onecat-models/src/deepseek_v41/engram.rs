@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 GPU Engram weights loader, decode, FP8 wkv, TP4 AllGather, & FP32 gate.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::ptr;
 
@@ -19,6 +20,7 @@ use crate::StepInput;
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::engram_dump;
 use super::engram_host::wait_engram_ticket_and_upload;
 use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, EngramRowCodec};
 use onecat_weights::{SafetensorsSource, SourceDtype, WeightSource};
@@ -343,6 +345,7 @@ impl DeepseekV41Rank {
         sess: &Session,
         comm: Option<&Comm>,
         engram: &EngramGpuWeights,
+        layer_id: usize,
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -372,6 +375,24 @@ impl DeepseekV41Rank {
             num_tokens,
             stream,
         )?;
+        // V9c-s in-situ dump (diagnostic): None unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set; see engram_dump.rs.
+        let dump = RefCell::new(engram_dump::try_arm(
+            self.rank,
+            self.tp_size,
+            layer_id,
+            num_tokens,
+            self.step_image_runs.is_empty(),
+        ));
+        if let Some(d) = dump.borrow_mut().as_mut() {
+            d.capture_pre(
+                &channel.raw,
+                engram.codec.row_bytes(),
+                &self.d_engram_emb,
+                &self.d_hidden_fp32,
+                (self.hc_count as usize) * (self.hidden_size as usize),
+                stream,
+            )?;
+        }
 
         let total = num_tokens as usize;
         let local_cols = engram.local_cols as usize;
@@ -421,6 +442,16 @@ impl DeepseekV41Rank {
                 } else {
                     local_ptr
                 };
+                if start == 0
+                    && let Some(d) = dump.borrow_mut().as_mut()
+                {
+                    let how = match (self.tp_size > 1, use_ws_gather) {
+                        (false, _) => "local (TP1)",
+                        (true, true) => "all_gather into d_workspace",
+                        (true, false) => "all_gather into d_engram_gathered",
+                    };
+                    d.capture_kv(gathered_ptr, rows, local_cols, how, stream)?;
+                }
 
                 let hidden_ptr =
                     DeviceMutPtr::from_buf_offset(&self.d_hidden_fp32, start * hidden_stride_bytes);
@@ -450,6 +481,16 @@ impl DeepseekV41Rank {
                 let re = ((run_start + run_len).min(num_tokens)) as usize;
                 run_gate_span(rs, re)?;
             }
+        }
+        if let Some(d) = dump.into_inner() {
+            d.finish(
+                &self.d_hidden_fp32,
+                self.hc_count as usize,
+                self.hidden_size as usize,
+                local_cols,
+                &format!("{:?}", engram.codec),
+                stream,
+            )?;
         }
         Ok(())
     }
