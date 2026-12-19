@@ -57,17 +57,26 @@ constexpr int kWin = 128, kRing = 144;
     }                                                                                 \
   } while (0)
 
+// The kernels run on the session's compute stream, which is created cudaStreamNonBlocking: it does NOT wait
+// for work on the legacy default stream. cudaMemset is asynchronous, and cudaMemcpy from pageable host memory
+// may return before the data reaches the device, so every setup write below ends with a device-wide sync
+// before any kernel can read the buffer.
+void h2d(void* d, const void* h, size_t n) {
+  CK(cudaMemcpy(d, h, n, cudaMemcpyHostToDevice));
+  CK(cudaDeviceSynchronize());
+}
 template <typename T>
 T* dalloc(size_t n) {
   void* p = nullptr;
   CK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
   CK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
+  CK(cudaDeviceSynchronize());
   return static_cast<T*>(p);
 }
 template <typename T>
 T* dupload(const std::vector<T>& h) {
   T* d = dalloc<T>(h.size());
-  CK(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+  h2d(d, h.data(), h.size() * sizeof(T));
   return d;
 }
 std::vector<__half> rand_half(size_t n, std::mt19937_64& rng, float amp) {
@@ -331,9 +340,9 @@ int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random) 
       std::memcpy(recv_today.data() + s * slot_bytes, today[s].data() + base_off, slot_bytes);
       std::memcpy(recv_emu.data() + s * slot_bytes, got.data() + base_off, slot_bytes);
     }
-    CK(cudaMemcpy(d_recv, recv_today.data(), recv_today.size(), cudaMemcpyHostToDevice));
+    h2d(d_recv, recv_today.data(), recv_today.size());
     const std::vector<uint8_t> m_today = merge();
-    CK(cudaMemcpy(d_recv, recv_emu.data(), recv_emu.size(), cudaMemcpyHostToDevice));
+    h2d(d_recv, recv_emu.data(), recv_emu.size());
     const std::vector<uint8_t> m_emu = merge();
     const size_t md = count_diff(m_today, m_emu, 0, m_today.size());
     std::printf("  ratio %d rows %3d rank %d merged: %zu/%zu bytes differ\n", ratio, rows, r, md,
@@ -348,9 +357,10 @@ int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random) 
       const size_t n1 = count_diff(today[s], wrong, 0, o_slice + lse_slice);
       // Flip every byte of the shadow's foreign rows: every foreign top-k key then reads a changed value.
       std::vector<int8_t> blk(static_cast<size_t>(foreign) * comp_bs * kD);
+      OK(onecat_stream_sync(sh.stream));
       CK(cudaMemcpy(blk.data(), sh_i8, blk.size(), cudaMemcpyDeviceToHost));
       for (auto& b : blk) b = static_cast<int8_t>(b ^ 0x5A);
-      CK(cudaMemcpy(sh_i8, blk.data(), blk.size(), cudaMemcpyHostToDevice));
+      h2d(sh_i8, blk.data(), blk.size());
       attend(sh, emu, sh_i8, sh_sc, d_rtable, s, foreign, d_out, o_slice, slot_bytes);
       const std::vector<uint8_t> flipped = fetch(d_out, kDcp * slot_bytes);
       const size_t n2 = count_diff(today[s], flipped, 0, o_slice + lse_slice);
@@ -359,12 +369,14 @@ int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random) 
                   ratio, rows, n1, n2);
       if (n1 == 0 || n2 == 0) ++fails;
     }
+    OK(onecat_stream_sync(sh.stream));
     CK(cudaFree(d_qe));
     CK(cudaFree(sh_i8));
     CK(cudaFree(sh_sc));
     CK(cudaFree(d_rtable));
   }
 
+  OK(onecat_stream_sync(sh.stream));
   for (int s = 0; s < kDcp; ++s) {
     CK(cudaFree(main_i8[s]));
     CK(cudaFree(main_sc[s]));
