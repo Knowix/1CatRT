@@ -106,7 +106,11 @@ impl DeepseekV41Rank {
         let gate_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.ffn.gate"))?;
         let sh_down_0 =
             LinearWeight::resolve(&arena, &format!("{first_lp}.ffn.shared_experts.down_proj"))?;
-        let (w13_meta_0, _) = arena.get(&format!("{first_lp}.ffn.experts.w13.weight"))?;
+        // EXL3 checkpoints (`ONECAT_EXL3_DIR`) keep routed experts out of the .1cw arena.
+        let w13_shape_0: Vec<i64> = arena
+            .get_opt(&format!("{first_lp}.ffn.experts.w13.weight"))
+            .map(|(m, _)| m.shape.clone())
+            .unwrap_or_default();
 
         let hidden_size = wq_a_0.in_features();
         let q_lora_rank = wq_a_0.out_features();
@@ -130,10 +134,16 @@ impl DeepseekV41Rank {
         } else {
             6
         };
-        let moe_inter_local = if w13_meta_0.shape.len() >= 2 {
-            (w13_meta_0.shape[1] / 2) as i32
-        } else {
+        let exl3_inter_split = std::env::var_os("ONECAT_EXL3_DIR").is_some_and(|v| !v.is_empty())
+            && std::env::var("ONECAT_EXL3_EXPERT_SPLIT").as_deref() != Ok("ep")
+            && tp_size <= 2;
+        let moe_inter_local = if w13_shape_0.len() >= 2 {
+            (w13_shape_0[1] / 2) as i32
+        } else if exl3_inter_split || std::env::var_os("ONECAT_EXL3_DIR").is_none() {
             (model_cfg.moe_intermediate_size / tp_size).max(1) as i32
+        } else {
+            // Expert-parallel EXL3: every local expert is whole.
+            model_cfg.moe_intermediate_size.max(1) as i32
         };
         let shared_inter_local = sh_down_0.in_features();
         let vocab_size = model_cfg.vocab_size as i32;
@@ -537,11 +547,17 @@ impl DeepseekV41Rank {
         )?;
 
         // Size prefix snapshot slots dynamically from post-load free VRAM before INT8 KV.
-        let headroom_bytes: u64 = if has_lm_head {
-            5_368_709_120
-        } else {
-            2_147_483_648
-        };
+        // `ONECAT_DSV41_KV_HEADROOM_MIB` overrides the KV-sizing reserve: the 5 GiB / 2 GiB defaults
+        // leave no KV blocks when ~28-29 GiB of an EXL3 checkpoint sits on a 32 GB V100.
+        let headroom_bytes: u64 = std::env::var("ONECAT_DSV41_KV_HEADROOM_MIB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map(|mib| mib << 20)
+            .unwrap_or(if has_lm_head {
+                5_368_709_120
+            } else {
+                2_147_483_648
+            });
         let pre_ring_info = device_query(sess.device_id())?;
         let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
             plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
