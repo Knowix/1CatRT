@@ -117,8 +117,8 @@ int main() {
     return 1;
   }
 
-  if (num_structs != 143u) {
-    std::fprintf(stderr, "[FAIL] expected 143 guarded ABI structs, got %zu\n",
+  if (num_structs != 144u) {
+    std::fprintf(stderr, "[FAIL] expected 144 guarded ABI structs, got %zu\n",
                  num_structs);
     return 1;
   }
@@ -141,6 +141,7 @@ int main() {
       "OnecatMoeNvfp4SoftcapDesc",
       "OnecatSpecRnnMarkovDesc",
       "OnecatDenseLinearExDesc",
+      "OnecatGemmFp8M8xDesc",
       "OnecatLoraBgmvDesc",
       "OnecatDcpSlotMapDesc",
       "OnecatDcpPagedLseDesc",
