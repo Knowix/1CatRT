@@ -28,8 +28,14 @@ inline constexpr size_t kHierMaxElems =
     static_cast<size_t>(kHierCapUnits) * kHierUnitElems;  // 49,152
 // Words per parity slot (<= 3 words per unit).
 inline constexpr size_t kHierSlotWords = static_cast<size_t>(kHierCapUnits) * 3u;
+// FP16 and FP32 calls never share inbox words or call counters: each word
+// layout (class) has its own 2-parity inbox region and its own per-block
+// counters, so a stale word of one format can never carry a tag the other
+// format waits for (tags of different widths alias otherwise).
+inline constexpr int32_t kHierClasses = 2;  // 0 = FP16 (exact or fast), 1 = FP32
+inline constexpr size_t kHierClassWords = 2u * kHierSlotWords;  // 2 parities
 inline constexpr size_t kHierInboxBytes =
-    2u * kHierSlotWords * sizeof(uint64_t);  // 768 KiB (2 parities)
+    static_cast<size_t>(kHierClasses) * kHierClassWords * sizeof(uint64_t);  // 1.5 MiB
 
 enum class HierTp4Mode : int32_t { OFF = 0, HOST_L2 = 1, P2P_L2 = 2 };
 
@@ -43,8 +49,8 @@ struct HierTp4Args {
   uint64_t* l1_peer;   // in-pair partner's L1 inbox (P2P)
   uint64_t* l3_peer;   // in-pair partner's L3 inbox (P2P)
   uint64_t* l2_cross;  // cross partner's L2 inbox (P2P VRAM or pinned host)
-  uint32_t* ctr;       // per-block call counters (local VRAM)
-  uint32_t* abort_flag;  // pinned host word shared by the 4 ranks
+  uint32_t* ctr;       // per-block call counters of this class (local VRAM)
+  uint32_t* abort_flag;  // pinned host word shared by the 4 ranks (sticky)
   int32_t count;
   int32_t own_bit;     // position & 1
 };
@@ -58,9 +64,9 @@ struct HierTp4State {
   uint64_t* l3[4] = {};
   uint64_t* l2_vram[4] = {};
   uint64_t* l2_host[4] = {};
-  uint32_t* ctr[4] = {};
+  uint32_t* ctr[4] = {};  // kHierClasses x kHierMaxBlocks per rank
   uint32_t* abort_host = nullptr;
-  HierTp4Args args[4] = {};
+  HierTp4Args args[4][kHierClasses] = {};
 
   HierTp4State() = default;
   HierTp4State(const HierTp4State&) = delete;
@@ -77,7 +83,10 @@ struct P2PGroup;
 void hier_tp4_setup(P2PGroup& g);
 
 // Returns ONECAT_ERR_UNSUPPORTED (without setting an error) when the call is
-// not eligible, so the caller falls through to the flat path.
+// not eligible, so the caller falls through to the flat path. Returns
+// ONECAT_ERR_ABORTED once any rank's bounded spin has timed out: the abort is
+// sticky, every later kernel writes NaN outputs, and the group must be
+// recreated.
 OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
                                  void* recv_buf, size_t count,
                                  OnecatDtype dtype, OnecatStream stream);

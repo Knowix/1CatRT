@@ -237,6 +237,7 @@ pub(super) fn rank_worker_main(
                     Some(st) => execute_rank_step(&ctx, st, &step, vocab_size, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                let res = res.and_then(|r| ops_comm::hier_check(ctx.comm.as_ref()).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -258,6 +259,7 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                let res = res.and_then(|r| ops_comm::hier_check(ctx.comm.as_ref()).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -279,6 +281,7 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                let res = res.and_then(|r| ops_comm::hier_check(ctx.comm.as_ref()).map(|()| r));
                 // Drop `Arc<MtpRoundDispatch>` before waking coordinator so the final rank
                 // recycles the 32-512 KiB `block_table` buffer strictly before next `schedule_next()`.
                 drop(dispatch);

@@ -6,10 +6,16 @@
 // run script next to the bench results). Uses only the public C ABI plus the
 // stream handle layout from runtime/internal.hpp.
 //
-// usage: bench_hier_tp4 MODE DTYPE BYTES ITERS CHECK NEG [K] [INPLACE]
+// usage: bench_hier_tp4 MODE DTYPE BYTES ITERS CHECK NEG [K] [INPLACE] [MAXSEC]
 //   MODE    flat | auto | host | p2p | auto-fast | host-fast | p2p-fast | null
 //           (-fast = FP16 pair partials; default FP32 partials; null = timer only)
-//   DTYPE   f16 | f32        BYTES  payload bytes per rank (<= 96 KiB f16)
+//   DTYPE   f16 | f32 : every call that dtype, BYTES payload bytes per rank
+//           layer     : FP16 of BYTES then FP32 of the same element count, alternating
+//                       (decode layer pattern: attention output, then MoE combine)
+//           mix       : irregular mixed-format sequence: runs of 1-3 calls of one
+//                       dtype, element counts random in [1, BYTES/esz] or whole
+//                       5120-element rows, payload <= BYTES; use an odd K so the
+//                       call-counter parity shifts every replay
 //   ITERS   total all-reduces (rounded up to a multiple of K)
 //   CHECK   1 = fresh inputs every call, exact device check of every element of
 //               every call, per-call output hash compared across the 4 ranks,
@@ -17,7 +23,11 @@
 //           0 = latency only (static inputs, timer kernel after every call)
 //   NEG     1 = negative control (rank 1 corrupts one input every 64th call;
 //               the run must report wrong > 0)
+//           2 = timeout test: rank 3 skips one call; ranks 0-2 must return within
+//               5 s with the abort word set and only NaN outputs, and every later
+//               call on every rank must return ONECAT_ERR_ABORTED
 //   K       all-reduces per CUDA graph (default 100)   INPLACE  1 (default) / 0
+//   MAXSEC  stop after this many seconds of replay (0 = run all ITERS)
 // exit: 0 ok, 4 mode not active, 5 wrong data, 6 timeout/abort, 7 negative
 //       control not detected, 9 new uncorrectable AER, 2 bad args, 3 CUDA/API error
 #include "onecat/comm.h"
@@ -132,10 +142,11 @@ __global__ void ts_k(u64* ts, const unsigned* ctr, int k) {
 }
 __global__ void inc_k(unsigned* c, int k) { *c += (unsigned)k; }
 
-// ---- AER watch (same device list as the 2026-12-17 cross-switch test) ----
+// ---- AER watch (the 12 GPU-path devices of the M1 gate plus 00:03.2 / 0c:00.0) ----
 static std::vector<std::string> g_bdf = {
-    "0000:00:01.3", "0000:02:00.0", "0000:03:00.0", "0000:03:08.0", "0000:04:00.0", "0000:05:00.0",
-    "0000:00:03.1", "0000:08:00.0", "0000:09:00.0", "0000:09:08.0", "0000:0a:00.0", "0000:0b:00.0"};
+    "0000:00:01.3", "0000:02:00.0", "0000:03:00.0", "0000:03:08.0", "0000:04:00.0",
+    "0000:05:00.0", "0000:00:03.1", "0000:08:00.0", "0000:09:00.0", "0000:09:08.0",
+    "0000:0a:00.0", "0000:0b:00.0", "0000:00:03.2", "0000:0c:00.0"};
 static long aer1(const std::string& d, const char* f) {
   FILE* h = std::fopen(("/sys/bus/pci/devices/" + d + "/" + f).c_str(), "r");
   if (!h) return 0;
@@ -159,27 +170,64 @@ static std::vector<long> aer_cor() {
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   if (argc < 7) {
-    std::fprintf(stderr, "usage: %s MODE DTYPE BYTES ITERS CHECK NEG [K] [INPLACE]\n", argv[0]);
+    std::fprintf(stderr, "usage: %s MODE DTYPE BYTES ITERS CHECK NEG [K] [INPLACE] [MAXSEC]\n",
+                 argv[0]);
     return 2;
   }
   const std::string mode = argv[1];
-  const int f32 = std::string(argv[2]) == "f32";
+  const std::string dt = argv[2];
   const long bytes = std::atol(argv[3]);
   const long iters = std::atol(argv[4]);
   const int check = std::atoi(argv[5]);
   const int neg = std::atoi(argv[6]);
   const int K = argc > 7 ? std::atoi(argv[7]) : 100;
   const int inplace = argc > 8 ? std::atoi(argv[8]) : 1;
-  const int esz = f32 ? 4 : 2;
-  const int n = (int)(bytes / esz);
+  const double maxsec = argc > 9 ? std::atof(argv[9]) : 0.0;
   const bool is_null = mode == "null";
   const bool fast = mode.size() > 5 && mode.substr(mode.size() - 5) == "-fast";
   const std::string base = fast ? mode.substr(0, mode.size() - 5) : mode;
-  if (n <= 0 || bytes % esz || K <= 0 || iters <= 0 || n > 49152 ||
-      (base != "flat" && base != "auto" && base != "host" && base != "p2p" && !is_null)) {
+  // Per-call plan (index = call % K): dtype and element count.
+  std::vector<int> pf32(K > 0 ? K : 1), pn(K > 0 ? K : 1);
+  bool plan_ok = K > 0 && bytes > 0 && bytes % 4 == 0;
+  if (plan_ok) {
+    uint32_t lcg = 0x2468ACE1u;
+    auto rnd = [&](uint32_t m) { lcg = lcg * 1664525u + 1013904223u; return (mix32(lcg) % m); };
+    int cur = 0, left = 0;
+    for (int k = 0; k < K; ++k) {
+      if (dt == "f16" || dt == "f32") {
+        pf32[k] = dt == "f32";
+        pn[k] = (int)(bytes / (pf32[k] ? 4 : 2));
+      } else if (dt == "layer") {
+        pf32[k] = k & 1;
+        pn[k] = (int)(bytes / 2);
+      } else if (dt == "mix") {
+        if (left == 0) { cur = (int)rnd(2u); left = 1 + (int)rnd(3u); }
+        --left;
+        pf32[k] = cur;
+        const int cap = (int)(bytes / (cur ? 4 : 2));
+        const uint32_t sel = rnd(8u);
+        if (sel < 2u && cap >= 5120) pn[k] = 5120 * (1 + (int)rnd((uint32_t)(cap / 5120)));
+        else if (sel == 2u) pn[k] = 1 + (int)rnd(96u < (uint32_t)cap ? 96u : (uint32_t)cap);
+        else pn[k] = 1 + (int)rnd((uint32_t)cap);
+      } else {
+        plan_ok = false;
+      }
+    }
+  }
+  int nmax_bytes = 0;
+  for (int k = 0; plan_ok && k < K; ++k) {
+    nmax_bytes = std::max(nmax_bytes, pn[k] * (pf32[k] ? 4 : 2));
+    if (pn[k] <= 0 || pn[k] > 49152) plan_ok = false;
+  }
+  if (!plan_ok || iters <= 0 || neg < 0 || neg > 2 ||
+      (base != "flat" && base != "auto" && base != "host" && base != "p2p" && !is_null) ||
+      (neg == 2 && (is_null || base == "flat"))) {
     std::fprintf(stderr, "bad args\n");
     return 2;
   }
+  const bool mixed = dt == "layer" || dt == "mix";
+  const int f32 = pf32[0];   // single-dtype runs
+  const int n = pn[0];
   setenv("ONECAT_HIER_TP4", (base == "flat" || is_null) ? "off" : base.c_str(), 1);
   setenv("ONECAT_HIER_TP4_EXACT", fast ? "0" : "1", 1);
   const long unc0 = aer_unc();
@@ -218,9 +266,76 @@ int main(int argc, char** argv) {
     for (int r = 0; r < W; ++r) at[hpos[r]] = r;
     q = Ref{at[0], at[1], at[2], at[3], fast ? 1 : 0};
   }
-  std::printf("# mode=%s hier_mode=%d exact=%d pairs=(%d,%d)+(%d,%d) dtype=%s n=%d K=%d inplace=%d\n",
-              mode.c_str(), hmode[0], hexact[0], q.a0, q.a1, q.b0, q.b1, f32 ? "f32" : "f16", n,
-              K, inplace);
+  {
+    long f16c = 0, f32c = 0, e16 = 0, e32 = 0;
+    for (int k = 0; k < K; ++k) (pf32[k] ? f32c : f16c)++, (pf32[k] ? e32 : e16) += pn[k];
+    std::printf("# mode=%s hier_mode=%d exact=%d pairs=(%d,%d)+(%d,%d) dtype=%s n=%d K=%d inplace=%d"
+                " | plan per graph: %ld FP16 calls (%ld elems), %ld FP32 calls (%ld elems), max %d B\n",
+                mode.c_str(), hmode[0], hexact[0], q.a0, q.a1, q.b0, q.b1, dt.c_str(), n, K,
+                inplace, f16c, e16, f32c, e32, nmax_bytes);
+  }
+  if (neg == 2) {  // ---- timeout / sticky-abort test (no graphs) ----
+    const int tn = n;
+    std::vector<double> el(W, 0.0);
+    std::vector<long> nonnan(W, 0);
+    std::vector<int> st2(W, 0);
+    std::vector<void*> buf(W);
+    for (int r = 0; r < W; ++r) {
+      CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+      CK(cudaMalloc(&buf[r], (size_t)tn * 4));
+      CK(cudaMemset(buf[r], 0x11, (size_t)tn * 4));
+    }
+    std::vector<OnecatStream> ts(W);
+    for (int r = 0; r < W; ++r) OK(onecat_stream_create(sess[r], 0, &ts[r]));
+    std::vector<std::thread> tt;
+    for (int r = 0; r < W; ++r) {
+      tt.emplace_back([&, r] {
+        CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+        cudaStream_t cs = reinterpret_cast<OnecatStreamImpl*>(ts[r])->stream;
+        const auto a = std::chrono::steady_clock::now();
+        if (r != 3) {
+          OK(onecat_comm_all_reduce(comm[r], buf[r], buf[r], (size_t)tn,
+                                    f32 ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, ts[r]));
+        }
+        CK(cudaStreamSynchronize(cs));
+        el[r] = std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count();
+      });
+    }
+    for (auto& t : tt) t.join();
+    for (int r = 0; r < 3; ++r) {
+      CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+      std::vector<uint32_t> h(tn);
+      std::vector<uint16_t> h16(tn);
+      if (f32) CK(cudaMemcpy(h.data(), buf[r], (size_t)tn * 4, cudaMemcpyDeviceToHost));
+      else CK(cudaMemcpy(h16.data(), buf[r], (size_t)tn * 2, cudaMemcpyDeviceToHost));
+      for (int i = 0; i < tn; ++i) {
+        const uint32_t b = f32 ? h[i] : h16[i];
+        nonnan[r] += f32 ? (b != 0x7FC00000u) : (b != 0x7E00u);
+      }
+    }
+    uint32_t ab = 0;
+    {
+      int32_t a1, b1, c1;
+      OK(onecat_comm_hier_status(comm[0], &a1, &b1, &c1, &ab));
+    }
+    for (int r = 0; r < W; ++r) {
+      const OnecatStatus s2 = onecat_comm_all_reduce(
+          comm[r], buf[r], buf[r], (size_t)tn, f32 ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, ts[r]);
+      st2[r] = (int)s2;
+    }
+    bool pass = ab != 0;
+    for (int r = 0; r < 3; ++r) pass = pass && el[r] < 5.0 && nonnan[r] == 0;
+    for (int r = 0; r < W; ++r) pass = pass && st2[r] == (int)ONECAT_ERR_ABORTED;
+    std::printf("timeout-test %s %s n=%d: return s r0 %.2f r1 %.2f r2 %.2f | abort=%u | non-NaN outputs"
+                " r0 %ld r1 %ld r2 %ld | 2nd call status %d %d %d %d (ABORTED=%d) | %s\n",
+                mode.c_str(), f32 ? "f32" : "f16", tn, el[0], el[1], el[2], ab, nonnan[0],
+                nonnan[1], nonnan[2], st2[0], st2[1], st2[2], st2[3], (int)ONECAT_ERR_ABORTED,
+                pass ? "PASS" : "FAIL");
+    const long unc = aer_report();
+    if (unc) { std::printf("ABORT: new uncorrectable PCIe error\n"); _exit(9); }
+    std::fflush(stdout);
+    _exit(pass ? 0 : 5);  // comm group is unusable after the abort; skip teardown
+  }
 
   struct Rank {
     cudaStream_t st;
@@ -230,28 +345,29 @@ int main(int argc, char** argv) {
     u64 *bad, *hash, *ts;
     cudaGraphExec_t g;
   } R[W];
-  const int gb = (n + 255) / 256;
+  const int nb16 = nmax_bytes / 2;  // static-input fill, in FP16 elements
   for (int r = 0; r < W; ++r) {
     CK(cudaSetDevice(onecat_session_device_id(sess[r])));
     Rank& x = R[r];
     OK(onecat_stream_create(sess[r], 0, &x.ost));
     x.st = reinterpret_cast<OnecatStreamImpl*>(x.ost)->stream;
-    CK(cudaMalloc(&x.in, (size_t)n * esz));
+    CK(cudaMalloc(&x.in, (size_t)nmax_bytes));
     x.out = x.in;
-    if (!inplace || !check) CK(cudaMalloc(&x.out, (size_t)n * esz));
+    if (!inplace || !check) CK(cudaMalloc(&x.out, (size_t)nmax_bytes));
     CK(cudaMalloc(&x.ctr, 4)); CK(cudaMemset(x.ctr, 0, 4));
     CK(cudaMalloc(&x.bad, 8)); CK(cudaMemset(x.bad, 0, 8));
     CK(cudaMalloc(&x.hash, (size_t)kRing * 8)); CK(cudaMemset(x.hash, 0, (size_t)kRing * 8));
     CK(cudaMalloc(&x.ts, (size_t)kTsn * 8)); CK(cudaMemset(x.ts, 0, (size_t)kTsn * 8));
-    if (!check) gen_k<<<gb, 256, 0, x.st>>>(x.in, n, f32, r, x.ctr, 0, 0, x.hash);
+    if (!check) gen_k<<<(nb16 + 255) / 256, 256, 0, x.st>>>(x.in, nb16, 0, r, x.ctr, 0, 0, x.hash);
     CK(cudaStreamSynchronize(x.st));
     CK(cudaStreamBeginCapture(x.st, cudaStreamCaptureModeThreadLocal));
     for (int k = 0; k < K; ++k) {
-      if (check) gen_k<<<gb, 256, 0, x.st>>>(x.in, n, f32, r, x.ctr, k, neg, x.hash);
+      const int kn = pn[k], kf = pf32[k], gb = (kn + 255) / 256;
+      if (check) gen_k<<<gb, 256, 0, x.st>>>(x.in, kn, kf, r, x.ctr, k, neg, x.hash);
       if (!is_null)
-        OK(onecat_comm_all_reduce(comm[r], x.in, x.out, (size_t)n,
-                                  f32 ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, x.ost));
-      if (check) check_k<<<gb, 256, 0, x.st>>>(x.out, n, f32, x.ctr, k, q, x.bad, x.hash);
+        OK(onecat_comm_all_reduce(comm[r], x.in, x.out, (size_t)kn,
+                                  kf ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, x.ost));
+      if (check) check_k<<<gb, 256, 0, x.st>>>(x.out, kn, kf, x.ctr, k, q, x.bad, x.hash);
       else ts_k<<<1, 1, 0, x.st>>>(x.ts, x.ctr, k);
     }
     inc_k<<<1, 1, 0, x.st>>>(x.ctr, K);
@@ -266,7 +382,7 @@ int main(int argc, char** argv) {
   std::atomic<int> arrived(0), stop(0);
   std::atomic<long> done(0);
   long cpu_bad = 0, hash_bad = 0, cpu_checked = 0;
-  std::vector<std::vector<uint32_t>> last(W, std::vector<uint32_t>(n));
+  std::vector<std::vector<uint32_t>> last(W, std::vector<uint32_t>(nmax_bytes / 2));
   std::vector<std::vector<u64>> hcopy(W);
   std::chrono::steady_clock::time_point t0, t1;
   auto barrier = [&](int& gen) {
@@ -289,14 +405,15 @@ int main(int argc, char** argv) {
         for (long j = 0; j < qn; ++j) CK(cudaGraphLaunch(x.g, x.st));
         CK(cudaStreamSynchronize(x.st));
         const long s_lo = (rp + 1) * K, s_hi = (rp + 1 + qn) * K;  // calls in this chunk
+        const int lk = (int)((s_hi - 1) % K), ln = pn[lk], lf = pf32[lk];
         if (check) {
           std::vector<uint16_t> h16;
-          if (f32) {
-            CK(cudaMemcpy(last[r].data(), x.out, (size_t)n * 4, cudaMemcpyDeviceToHost));
+          if (lf) {
+            CK(cudaMemcpy(last[r].data(), x.out, (size_t)ln * 4, cudaMemcpyDeviceToHost));
           } else {
-            h16.resize(n);
-            CK(cudaMemcpy(h16.data(), x.out, (size_t)n * 2, cudaMemcpyDeviceToHost));
-            for (int i = 0; i < n; ++i) last[r][i] = h16[i];
+            h16.resize(ln);
+            CK(cudaMemcpy(h16.data(), x.out, (size_t)ln * 2, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < ln; ++i) last[r][i] = h16[i];
           }
           hcopy[r].resize(s_hi - s_lo);
           const long lo = s_lo % kRing, cnt = s_hi - s_lo, first = std::min(cnt, kRing - lo);
@@ -317,14 +434,22 @@ int main(int argc, char** argv) {
             for (long s = s_lo; s < s_hi; ++s)
               for (int p = 1; p < W; ++p) hash_bad += hcopy[p][s - s_lo] != hcopy[0][s - s_lo];
             const uint32_t s_last = (uint32_t)(s_hi - 1);
-            for (int i = 0; i < n; ++i) {
-              const uint32_t want = ref_bits(f32, (uint32_t)i, s_last, q);
+            for (int i = 0; i < ln; ++i) {
+              const uint32_t want = ref_bits(lf, (uint32_t)i, s_last, q);
               for (int p = 0; p < W; ++p) cpu_bad += last[p][i] != want;
             }
             cpu_checked++;
           }
           if (aer_unc() != unc0) stop = 9;
           done = rp + qn;
+          if (maxsec > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+                                    .count() >= maxsec)
+            stop = 1;
+          if (mixed && (rp / chunk) % 500 == 499)
+            std::printf("  progress %ld calls %.0f s | hash-mismatch %ld | cpu-ref wrong %ld\n",
+                        (rp + qn) * K,
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
+                        hash_bad, cpu_bad);
         }
         barrier(gen);
         if (stop.load()) break;
@@ -374,7 +499,7 @@ int main(int argc, char** argv) {
   std::printf(
       "%-9s %s %6ld B: %s mean %.2f p50 %.2f p99 %.2f max %.1f us | wall/call %.2f us | calls %ld | "
       "wrong %llu | hash-mismatch %ld | cpu-ref %ld wrong in %ld checks%s%s%s\n",
-      mode.c_str(), f32 ? "f32" : "f16", bytes, check ? "(check run, no timer)" : "in-graph",
+      mode.c_str(), dt.c_str(), bytes, check ? "(check run, no timer)" : "in-graph",
       mean, p50, p99, mx, calls ? el * 1e6 / (double)calls : 0.0, calls, bad, hash_bad, cpu_bad,
       cpu_checked, aborted ? " ABORTED(spin timeout)" : "",
       stop.load() == 9 ? " STOPPED(new uncorrectable AER)" : "",
@@ -383,6 +508,7 @@ int main(int argc, char** argv) {
   for (int r = 0; r < W; ++r) onecat_comm_destroy(comm[r]);
   if (unc || stop.load() == 9) { std::printf("ABORT: new uncorrectable PCIe error\n"); return 9; }
   if (aborted) return 6;
+  if (stop.load() != 0 && stop.load() != 1) return 6;
   if (neg) return bad ? 0 : 7;
   return (bad || hash_bad || cpu_bad) ? 5 : 0;
 }

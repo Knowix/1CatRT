@@ -169,6 +169,23 @@ pub fn get_nccl_unique_id() -> Result<[u8; ONECAT_NCCL_ID_BYTES]> {
     Ok(id)
 }
 
+/// Fails when the switch-aware hierarchical TP4 all-reduce has aborted on any
+/// rank (a bounded spin timed out). From then on its outputs are NaN, so the
+/// caller must fail the step. Reads one pinned host word; `Ok` when the path is
+/// off or there is no communicator.
+pub fn hier_check(comm: Option<&Comm>) -> Result<()> {
+    if let Some(c) = comm {
+        let (mode, _, _, aborted) = c.hier_status()?;
+        if mode != 0 && aborted {
+            anyhow::bail!(
+                "hierarchical TP4 all-reduce aborted (spin timeout on a peer GPU); \
+                 outputs since then are invalid, restart the engine"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 pub fn all_reduce(
     comm: &Comm,

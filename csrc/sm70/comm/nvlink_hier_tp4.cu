@@ -20,10 +20,19 @@
 //
 // Words: 8 bytes = 3 x FP16 + 16-bit tag, or 1 x FP32 + 32-bit tag. Tag = per-block
 // call counter + 1; slots double-buffered by counter parity; receivers spin on a
-// plain volatile 8-byte load (no flags, no fences, no peer reads). Writers
-// re-stamp unused slots every 16,384 calls so a 16-bit tag never aliases.
-// Spins are bounded (~2 s): on timeout the shared pinned abort word is raised
-// and every rank stops waiting (results of that call are invalid).
+// plain volatile 8-byte load (no flags, no fences, no peer reads). FP16 and FP32
+// calls use separate inbox regions and separate counters (word layouts and tag
+// widths differ, so a shared inbox lets a stale word of one format match the
+// other's tag). A slot word is only ever written by the same (block, thread) of
+// the same class on the peer rank, so per-block counters stay in lockstep even
+// when the element count (grid size) changes between calls. Writers re-stamp
+// every slot of their block on calls 0 and 1 mod 16,384, so a stale word is at
+// most 16,386 calls old and a 16-bit tag never aliases.
+// Spins are bounded (~2 s). On timeout the shared pinned abort word is raised
+// (sticky). A block that saw a failed wait, or found the abort word set at
+// kernel start, writes NaN to all of its outputs: no call ever returns stale
+// data. The host entry point returns ONECAT_ERR_ABORTED from then on and the
+// engine checks onecat_comm_hier_status once per step (onecat-ops hier_check).
 #include "comm/nvlink_comm_common.cuh"
 
 #include <climits>
@@ -100,6 +109,7 @@ __device__ __forceinline__ bool hier_wait(const uint64_t* p, uint32_t tag,
         t0 = now;
       } else if (now - t0 > kHierSpinCycles) {
         hv_st_u32(abort_flag, 1u);
+        __threadfence_system();  // flag visible before any later push of this thread
         return false;
       }
     }
@@ -178,7 +188,10 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
   constexpr size_t kW13 = kF32 ? 3u : 1u;
   constexpr size_t kW2 = kF32 ? 3u : (FMT == kFmtH16Exact ? 2u : 1u);
 
-  const uint32_t seq = ld_global_cv_u32(a.ctr + blockIdx.x);
+  const uint32_t seq = hv_ld_u32(a.ctr + blockIdx.x);
+  // Sticky abort: one pinned-host read per block, issued now, consumed at the end
+  // (its latency overlaps the exchange).
+  const uint32_t aborted0 = (threadIdx.x == 0) ? hv_ld_u32(a.abort_flag) : 0u;
   const uint32_t tag = seq + 1u;
   const size_t base = static_cast<size_t>(seq & 1u) * kHierSlotWords;
   const int t = static_cast<int>(blockIdx.x) * kHierThreads + static_cast<int>(threadIdx.x);
@@ -261,16 +274,20 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
   // L3 receive: finals of the partner-owned unit.
   if (has_prt && ok) {
     uint32_t o[3];
-    if (hier_recv_unit<kF32>(a.l3_mine + base + static_cast<size_t>(u_prt) * kW13, tag,
-                             a.abort_flag, o)) {
-      hier_store_unit<kF32>(a.out, u_prt, a.count, o);
-    }
+    ok = hier_recv_unit<kF32>(a.l3_mine + base + static_cast<size_t>(u_prt) * kW13, tag,
+                              a.abort_flag, o);
+    if (ok) hier_store_unit<kF32>(a.out, u_prt, a.count, o);
   }
 
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    a.ctr[blockIdx.x] = seq + 1u;
+  // Any failed wait in the block, or an abort raised before this call: the whole
+  // block's outputs become NaN (never stale values).
+  if (__syncthreads_or((!ok) || (aborted0 != 0u))) {
+    const uint32_t nan = kF32 ? 0x7FC00000u : 0x7E00u;
+    const uint32_t z[3] = {nan, nan, nan};
+    if (has_own) hier_store_unit<kF32>(a.out, u_own, a.count, z);
+    if (has_prt) hier_store_unit<kF32>(a.out, u_prt, a.count, z);
   }
+  if (threadIdx.x == 0) hv_st_u32(a.ctr + blockIdx.x, seq + 1u);
 }
 
 using HierKernel = void (*)(HierTp4Args);
@@ -430,7 +447,9 @@ bool hier_alloc(HierTp4State& h, bool host_l2) {
     h.l1[r] = static_cast<uint64_t*>(p);
     if ((p = dev_zero(kHierInboxBytes)) == nullptr) return false;
     h.l3[r] = static_cast<uint64_t*>(p);
-    if ((p = dev_zero(sizeof(uint32_t) * kHierMaxBlocks)) == nullptr) return false;
+    if ((p = dev_zero(sizeof(uint32_t) * kHierMaxBlocks * kHierClasses)) == nullptr) {
+      return false;
+    }
     h.ctr[r] = static_cast<uint32_t*>(p);
     if (host_l2) {
       if (cudaHostAlloc(&p, kHierInboxBytes, cudaHostAllocMapped | cudaHostAllocPortable) !=
@@ -469,8 +488,7 @@ bool hier_build_args(HierTp4State& h, bool host_l2) {
     };
     const int partner = rank_at[h.pos[r] ^ 1];
     const int cross = rank_at[h.pos[r] ^ 2];
-    HierTp4Args& a = h.args[r];
-    a = HierTp4Args{};
+    HierTp4Args a{};
     a.l1_mine = h.l1[r];
     a.l3_mine = h.l3[r];
     a.l1_peer = h.l1[partner];
@@ -489,6 +507,19 @@ bool hier_build_args(HierTp4State& h, bool host_l2) {
     }
     if (!map_host(h.abort_host, &dp)) return false;
     a.abort_flag = static_cast<uint32_t*>(dp);
+    // Class c: its own inbox region and its own per-block counters.
+    for (int c = 0; c < kHierClasses; ++c) {
+      const size_t off = static_cast<size_t>(c) * kHierClassWords;
+      HierTp4Args& ac = h.args[r][c];
+      ac = a;
+      ac.l1_mine += off;
+      ac.l3_mine += off;
+      ac.l1_peer += off;
+      ac.l3_peer += off;
+      ac.l2_mine += off;
+      ac.l2_cross += off;
+      ac.ctr += static_cast<size_t>(c) * kHierMaxBlocks;
+    }
   }
   return true;
 }
@@ -630,9 +661,16 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
        (esz - 1u)) != 0u) {
     return ONECAT_ERR_UNSUPPORTED;
   }
+  if (*reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) {
+    onecat::detail::set_last_error(
+        "hierarchical TP4 all-reduce aborted earlier (bounded spin timed out on a rank); "
+        "results since then are NaN, recreate the comm group");
+    return ONECAT_ERR_ABORTED;
+  }
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
-  HierTp4Args a = h.args[comm->rank];
+  const int cls = (dtype == ONECAT_DTYPE_FP32) ? 1 : 0;
+  HierTp4Args a = h.args[comm->rank][cls];
   a.in = send_buf;
   a.out = recv_buf;
   a.count = static_cast<int32_t>(count);
