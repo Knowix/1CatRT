@@ -370,6 +370,9 @@ pub(super) struct MoeWeights {
     pub(super) moe_layout: OnecatQuantLayout,
     pub(super) shared_gate_up: LinearWeight,
     pub(super) shared_down: LinearWeight,
+    /// Routed experts read from an EXL3 checkpoint (`ONECAT_EXL3_DIR`); the MXFP4 fields are
+    /// then null and unused.
+    pub(super) exl3: Option<super::moe_exl3::Exl3MoeExperts>,
 }
 
 pub(super) struct DeepseekV41Layer {
