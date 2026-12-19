@@ -27,3 +27,11 @@ step it touches.
 
 Known deviations to state in the M3 report: graphs off (eager speed); the engine banner names MXFP4 although the
 experts are EXL3 (CHECKPOINT-4 A.3); vocab-parallel embedding adds one FP16 all-reduce of the step's hidden per step.
+
+## Amendment 1 (2026-12-19, after V1b run 1): REQ_TIMEOUT_S=7200
+
+V1b run 1 (eval runs/v1b) lost its 65,967-token needle request: the stream closed with no token exactly 600 s after it was
+sent while the engine was still in prefill (DSV41 VRAM "periodic" step=256 at 07:29:45, close at 07:30:01). Cause:
+onecat serve --request-timeout-s defaults to 600 s; eager prefill runs ~99 tok/s, so 66K needs ~670 s. No engine error,
+no non-finite value. The launcher now passes --request-timeout-s REQ_TIMEOUT_S, and m3-config.env sets 7200 s (V1c
+stops at 90 min by B.3). Server-side timeout only: no model, memory or numerical setting changes.

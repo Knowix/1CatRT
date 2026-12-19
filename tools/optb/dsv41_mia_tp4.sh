@@ -53,6 +53,7 @@ HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8095}
 MAX_CONTEXT=${MAX_CONTEXT:-16384}   # first runs: 16K (coordinator); raise after the VRAM peak is measured
 MAX_CONC=${MAX_CONC:-1}
+REQ_TIMEOUT_S=${REQ_TIMEOUT_S:-600}   # serve: --request-timeout-s (onecat default 600 s ends a long prefill stream)
 GRAPHS=${GRAPHS:-0}          # 1 = CUDA graphs on (M3 V2 decides); 0 = --no-cudagraph (eager, GATE 2/3 runs)
 PREFILL_CHUNK=${PREFILL_CHUNK:-512}     # GATE 2: first runs use 512
 DENSE_SOURCE=${DENSE_SOURCE:-mia}
@@ -126,7 +127,7 @@ run_tp4() {
     local tag; tag=$(date -u +%Y%m%dT%H%M%SZ)
     say "$sub (dense $ONECAT_DSV41_DENSE_FORMAT, source $DENSE_SOURCE) -> $LOGDIR/$sub-tp4-$DENSE_SOURCE-$tag.log"
     say "ONECAT_* for the engine: $(env | grep '^ONECAT_' | sort | tr '\n' ' ')"
-    say "context MAX_CONTEXT=$MAX_CONTEXT PREFILL_CHUNK=$PREFILL_CHUNK headroom=$ONECAT_DSV41_KV_HEADROOM_MIB MiB LMHEAD_COPIES=$LMHEAD_COPIES PREFIX_SNAPSHOTS=$PREFIX_SNAPSHOTS VP_EMBED=$VP_EMBED GRAPHS=$GRAPHS MAX_CONC=$MAX_CONC pack=$PACK"
+    say "context MAX_CONTEXT=$MAX_CONTEXT PREFILL_CHUNK=$PREFILL_CHUNK headroom=$ONECAT_DSV41_KV_HEADROOM_MIB MiB LMHEAD_COPIES=$LMHEAD_COPIES PREFIX_SNAPSHOTS=$PREFIX_SNAPSHOTS VP_EMBED=$VP_EMBED GRAPHS=$GRAPHS MAX_CONC=$MAX_CONC REQ_TIMEOUT_S=$REQ_TIMEOUT_S pack=$PACK"
     set +e
     "$ONECAT" "$sub" --model "$MIA" --pack-dir "$PACK" --tp 4 --devices 0,1,2,3 --max-context "$MAX_CONTEXT" \
         --prefill-chunk "$PREFILL_CHUNK" --gpu-memory-util "$GMU" --mtp-steps 0 $graph_flag "$@" \
@@ -162,7 +163,7 @@ first-token)
 serve)
     gpu_preflight
     run_tp4 serve --host "$HOST" --port "$PORT" --max-concurrency "$MAX_CONC" --default-greedy \
-        --served-name dsv41-mia-exl3
+        --request-timeout-s "$REQ_TIMEOUT_S" --served-name dsv41-mia-exl3
     ;;
 *) die "unknown mode '$MODE' (plan | check | pack | first-token | serve)" ;;
 esac
