@@ -592,10 +592,13 @@ impl SharedEngramHost {
     }
 }
 
+/// `unlock_before_copy` (ONECAT_DSV41_HOSTGAP=1): clone the ready payload (an `Arc`) and release the ticket lock
+/// before the H2D copy, so the TP ranks sharing one ticket upload in parallel instead of one after another.
 pub(super) fn wait_engram_ticket_and_upload(
     ticket: &EngramTicket,
     d_engram_raw: &DeviceBuffer,
     dma_ring: &EngramDmaRing,
+    unlock_before_copy: bool,
     stream: OnecatStream,
 ) -> Result<()> {
     // Non-blockingly release completed pinned host payloads without stalling CPU behind GPU compute.
@@ -612,17 +615,31 @@ pub(super) fn wait_engram_ticket_and_upload(
                     .map_err(|_| anyhow::anyhow!("Engram ticket condvar poisoned"))?;
             }
             EngramTicketState::Ready(payload) => {
-                d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
-                if matches!(payload, EngramPayload::Pinned { .. }) {
-                    dma_ring.record_pinned(payload, stream)?;
+                if unlock_before_copy {
+                    let payload = payload.clone();
+                    drop(guard);
+                    return upload_engram_payload(&payload, d_engram_raw, dma_ring, stream);
                 }
-                return Ok(());
+                return upload_engram_payload(payload, d_engram_raw, dma_ring, stream);
             }
             EngramTicketState::Err(msg) => {
                 bail!("Engram async fetch failed: {msg}");
             }
         }
     }
+}
+
+fn upload_engram_payload(
+    payload: &EngramPayload,
+    d_engram_raw: &DeviceBuffer,
+    dma_ring: &EngramDmaRing,
+    stream: OnecatStream,
+) -> Result<()> {
+    d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
+    if matches!(payload, EngramPayload::Pinned { .. }) {
+        dma_ring.record_pinned(payload, stream)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

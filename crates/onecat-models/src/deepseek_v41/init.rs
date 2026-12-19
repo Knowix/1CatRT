@@ -714,6 +714,15 @@ impl DeepseekV41Rank {
             0
         };
         info!(rank, idx_topk_flags, "DeepSeek-V4.1 indexer top-k flags (ONECAT_DSV41_DETERMINISTIC_TOPK)");
+        // `ONECAT_DSV41_HOSTGAP=1` (perf, optb/decode-hostgap): overlap the host Engram row fetch with GPU work.
+        // Eager steps fetch in the background and wait at the Engram layer (as prefill above 32 tokens already does);
+        // graph replay fetches both channels in parallel behind the step_io uploads; ranks copy a ready payload
+        // without holding the shared ticket lock. Same rows, same stream order, GPU math unchanged. Default: off.
+        let hostgap = std::env::var("ONECAT_DSV41_HOSTGAP").is_ok_and(|v| v.trim() == "1");
+        info!(
+            rank,
+            hostgap, "DeepSeek-V4.1 host-gap overlap (ONECAT_DSV41_HOSTGAP)"
+        );
         let pre_ring_info = device_query(sess.device_id())?;
         // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
         // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
@@ -959,6 +968,7 @@ impl DeepseekV41Rank {
             d_idx_owned_lb,
             d_idx_owned_counts,
             idx_topk_flags,
+            hostgap,
             d_idx_pairs_local,
             d_idx_pairs_ag,
             d_idx_topk,

@@ -505,7 +505,8 @@ impl ModelRunner for DeepseekV41Rank {
         }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
-        let async_engram = input.num_tokens > 32;
+        // ONECAT_DSV41_HOSTGAP=1: every step (decode too) waits for its rows at the Engram layer instead.
+        let async_engram = input.num_tokens > 32 || self.hostgap;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
@@ -545,6 +546,21 @@ impl ModelRunner for DeepseekV41Rank {
         self.vram_rt.before_step(input.num_tokens);
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        if self.hostgap {
+            // Both channels fetch in parallel behind the step_io uploads; both uploads are still enqueued on
+            // `stream` before the caller's graph launch.
+            self.prepare_engram_rows(input, bucket_size, true, stream)?;
+            self.step_io.prepare_decode_graph_replay(
+                input,
+                bucket_size,
+                self.dummy_kv_block,
+                self.block_size,
+                self.dummy_state_slot,
+                |s| s,
+                stream,
+            )?;
+            return self.finish_engram_upload(stream);
+        }
         self.prepare_engram_rows(input, bucket_size, false, stream)?;
         self.step_io.prepare_decode_graph_replay(
             input,

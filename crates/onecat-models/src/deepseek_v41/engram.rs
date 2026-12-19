@@ -202,7 +202,13 @@ impl DeepseekV41Rank {
             if async_bg {
                 *pending = Some(ticket);
             } else {
-                wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
+                wait_engram_ticket_and_upload(
+                    &ticket,
+                    &channel.raw,
+                    &channel.dma_ring,
+                    self.hostgap,
+                    stream,
+                )?;
                 *pending = None;
             }
         }
@@ -219,7 +225,13 @@ impl DeepseekV41Rank {
                 .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
                 .take();
             if let Some(ticket) = pending {
-                wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
+                wait_engram_ticket_and_upload(
+                    &ticket,
+                    &channel.raw,
+                    &channel.dma_ring,
+                    self.hostgap,
+                    stream,
+                )?;
             }
         }
         Ok(())
@@ -240,7 +252,13 @@ impl DeepseekV41Rank {
             .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?
             .take();
         if let Some(ticket) = pending {
-            wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
+            wait_engram_ticket_and_upload(
+                &ticket,
+                &channel.raw,
+                &channel.dma_ring,
+                self.hostgap,
+                stream,
+            )?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
         match engram.codec {
