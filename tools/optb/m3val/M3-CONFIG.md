@@ -54,3 +54,11 @@ This amendment adds `OnecatMlaTopkLocalDesc.flags` (C ABI, appended; 0 = the old
 every indexer top-k call when `ONECAT_DSV41_DETERMINISTIC_TOPK=1` is in the environment at load and logs the value per
 rank ("indexer top-k flags"). m3-config.env sets it. Not read in any kernel; no other numerical or memory change.
 Re-runs (CHECKPOINT-5 A2): set D, V4 (A and B), the carry-over check against the old V4-A, V1b, and the speed cost.
+
+## Diagnostic variables (2026-12-19, CHECKPOINT-6 section 1)
+
+`ONECAT_DSV41_MOE_DUMP_DIR` (and the other `ONECAT_DSV41_MOE_DUMP_*` variables), `ONECAT_DSV41_ENGRAM_DUMP_DIR` and
+`ONECAT_DSV41_OP_PROF` (if it is ever merged) are unset in every M3 step except the named V9b capture step (V9b with the
+V9c-s in-situ dump). Each step's launch line prints all `ONECAT_*` variables; that line is the per-step proof. The
+hooks are inert when unset, and the load fails if a dump variable is set while graphs are on
+(`deepseek_v41/diag_capture.rs`).

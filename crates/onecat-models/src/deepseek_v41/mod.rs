@@ -43,9 +43,13 @@ mod weights;
 #[cfg(test)]
 mod dense_gpu_check;
 #[cfg(test)]
+mod dense_official_gpu_check;
+#[cfg(test)]
 mod engram_tests;
 #[cfg(test)]
 mod engram_v9c_check;
+#[cfg(test)]
+mod engram_wkv_tests;
 #[cfg(test)]
 mod exl3_gpu_check;
 #[cfg(test)]

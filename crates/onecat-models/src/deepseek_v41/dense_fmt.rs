@@ -378,7 +378,9 @@ impl DenseStore {
             self.scratch = None;
             self.scratch = Some(sess.alloc_buffer(need)?);
         }
-        let scratch = self.scratch.as_ref().expect("scratch allocated above");
+        let Some(scratch) = self.scratch.as_ref() else {
+            bail!("FP8-QPN8 prepack scratch missing [{rows}, {cols}]");
+        };
         if !prepack_fp8_qpn8_in_place(&mut w, scratch, stream)? {
             bail!("FP8-QPN8 prepack refused [{rows}, {cols}]");
         }
