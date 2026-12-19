@@ -747,6 +747,17 @@ impl DeepseekV41Rank {
         }
         vt.mark("prefix snapshot rings + c2 states");
 
+        // W13 lever 3 (ONECAT_PREFILL_LOCALKV): the shadow comes out of the KV pool (allocated before sizing).
+        let localkv = super::localkv::LocalKv::init(
+            sess,
+            rank,
+            &comp_cache_ratios,
+            block_size,
+            dcp_size,
+            pp_size,
+            max_blocks_per_seq_cap,
+            stream,
+        )?;
         // Per-physical-block INT8 compressed KV (512B + 32B scales = 544B/row) +
         // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row.
         let mut bytes_per_phys_block = 0usize;
@@ -777,6 +788,12 @@ impl DeepseekV41Rank {
             usable_kv_blocks,
             "DeepSeek-V4.1 KV sizing (free after load - ONECAT_DSV41_KV_HEADROOM_MIB)"
         );
+        localkv.check_pool(
+            usable_kv_blocks,
+            block_size as usize,
+            plan.max_context,
+            usable_kv_blocks as i32,
+        )?;
         onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
         let dummy_kv_block = usable_kv_blocks as i32;
         let phys_usable_blocks = usable_kv_blocks / dcp_size;
@@ -972,6 +989,7 @@ impl DeepseekV41Rank {
             d_dcp_q_ag,
             d_dcp_o_lse_send,
             d_dcp_o_lse_recv,
+            localkv,
             d_router_logits,
             d_expert_ids,
             d_expert_weights,

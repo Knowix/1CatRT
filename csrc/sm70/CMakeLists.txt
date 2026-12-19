@@ -157,6 +157,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_prefill_comm.cu")
   target_link_libraries(bench_prefill_comm PRIVATE 1cat_sm70 CUDA::cudart pthread m)
 endif()
 
+# Manual single-GPU lever-3 kernel test (auditor L3-2; not a CTest: it uses a GPU and runs only
+# under the lab GPU lock with the pre-flight; see lab-notes optb/prefill-comm/LEVER3-RUNLIST.md).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_dcp_localkv.cu")
+  add_executable(test_mla_dcp_localkv "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_dcp_localkv.cu")
+  target_include_directories(test_mla_dcp_localkv PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(test_mla_dcp_localkv PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(test_mla_dcp_localkv PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(test_mla_dcp_localkv PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 find_program(ONECAT_BIN
