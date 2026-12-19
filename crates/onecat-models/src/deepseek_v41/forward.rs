@@ -207,6 +207,7 @@ impl DeepseekV41Rank {
         let hidden_fp32_bytes =
             (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
         let pre_bytes = (num_tokens as usize) * 4 * 4;
+        self.diag_begin_step(num_tokens, stream)?; // DIAG (optb/diag-4k)
 
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
@@ -302,6 +303,8 @@ impl DeepseekV41Rank {
                 self.run_engram(sess, comm, engram, num_tokens, stream)?;
             }
 
+            let gl = layer.global_id as i64; // DIAG (optb/diag-4k)
+            self.diag_hash(gl, "layer_in_hidden", DevicePtr::from_buf(&self.d_hidden_fp32), hidden_fp32_bytes, stream)?;
             // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
             if (37..=39).contains(&layer.global_id)
                 && let Some(dspark) = &self.dspark
@@ -346,6 +349,7 @@ impl DeepseekV41Rank {
                 )?;
             }
 
+            self.diag_hash(gl, "attn_in", DevicePtr::from_buf(&self.d_block_in), hidden_elems * 2, stream)?; // DIAG
             // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
             let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, num_tokens);
             let fused_ar_comm = fuse_ll_ar_mhc.then_some(comm).flatten();
@@ -365,6 +369,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
 
+            self.diag_hash(gl, "attn_out", DevicePtr::from_buf(&self.d_block_out_fp16), hidden_elems * 2, stream)?; // DIAG
             // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
             self.run_mhc_transition(
                 fused_ar_comm,
@@ -378,6 +383,8 @@ impl DeepseekV41Rank {
                 stream,
             )?;
 
+            self.diag_hash(gl, "ffn_in", DevicePtr::from_buf(&self.d_block_in), hidden_elems * 2, stream)?; // DIAG
+            self.diag_hash(gl, "hidden_after_attn", DevicePtr::from_buf(&self.d_hidden_fp32), hidden_fp32_bytes, stream)?;
             // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
             let can_fuse_next_attn = li + 1 < slice_end && self.layers[li + 1].engram.is_none();
             let fuse_moe_ar = can_fuse_next_attn && fuse_ll_ar_mhc;
@@ -393,6 +400,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
 
+            self.diag_hash(gl, "moe_out", DevicePtr::from_buf(&self.d_block_out_fp32), hidden_elems * 4, stream)?; // DIAG
             // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
             if can_fuse_next_attn {
                 let next_layer = &self.layers[li + 1];
@@ -425,6 +433,7 @@ impl DeepseekV41Rank {
                 )?;
                 attn_mhc_precomputed = false;
             }
+            self.diag_hash(gl, "layer_out_hidden", DevicePtr::from_buf(&self.d_hidden_fp32), hidden_fp32_bytes, stream)?; // DIAG
             pacer.after_layer(li, stream)?;
         }
         if !run_egress {

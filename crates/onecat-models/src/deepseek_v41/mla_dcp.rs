@@ -356,6 +356,8 @@ impl DeepseekV41Rank {
                 *mode_a_compacted = true;
             }
 
+            let gl = layer.global_id as i64; // DIAG (optb/diag-4k)
+            self.diag_hash(gl, "idx_scores", sc_src, rows * active_score_stride * 2, stream)?;
             // Token Top-512 selection (local radix + NVLink AllGather + exact merge when DCP > 1).
             ops_mla::attn_mla_index_topk_local(
                 &OnecatMlaTopkLocalDesc {
@@ -402,6 +404,9 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+            if dcp > 1 { // DIAG
+                self.diag_hash_ids(gl, "idx_pairs_local", pl_src, rows, self.idx_topk as usize, 8, stream)?;
+            }
             if dcp > 1 {
                 let tp_comm = require_comm(comm, "DCP MLA indexer topk pairs all_gather")?;
                 ops_comm::all_gather(
@@ -425,6 +430,10 @@ impl DeepseekV41Rank {
                 )?;
             }
 
+            if dcp > 1 { // DIAG: gathered pairs of all ranks (merge input) and the merged top-k
+                self.diag_hash_ids(gl, "idx_pairs_gathered", pa_src, rows * dcp, self.idx_topk as usize, 8, stream)?;
+            }
+            self.diag_hash_ids(gl, "idx_topk", tk_out.as_const(), rows, self.idx_topk as usize, 4, stream)?;
             // Layer 20 also extracts top-2048 8-token candidate blocks for Layers 24/28/32/36!
             if emit_blk_max {
                 let cand_out = DeviceMutPtr::from_buf_offset(

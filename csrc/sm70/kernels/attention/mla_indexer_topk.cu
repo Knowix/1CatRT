@@ -6,6 +6,7 @@
 // Fast Path + 256-Thread Bitonic-Sorted Path).
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
+#include <cstdlib>
 #include "mla_indexer_topk_mcta.cuh"
 
 namespace {
@@ -1041,7 +1042,12 @@ OnecatStatus onecat_attn_mla_index_topk_local(
   const bool mcta_vec_ok =
       ((reinterpret_cast<uintptr_t>(desc->scores_fp16) & 15u) == 0u) &&
       ((desc->score_stride & 7) == 0);
-  if (!mode_b && desc->elem_group_size == 1 && desc->num_rows <= kMctaMaxRows &&
+  // DIAG (branch optb/diag-4k only): ONECAT_DIAG_TOPK_NO_MCTA=1 skips the multi-CTA path.
+  static const bool diag_no_mcta = [] {
+    const char* v = std::getenv("ONECAT_DIAG_TOPK_NO_MCTA");
+    return v != nullptr && v[0] == '1';
+  }();
+  if (!diag_no_mcta && !mode_b && desc->elem_group_size == 1 && desc->num_rows <= kMctaMaxRows &&
       desc->score_stride > 4096 && mcta_vec_ok) {
     uint32_t* part_hist = nullptr;
     uint32_t* meta = nullptr;

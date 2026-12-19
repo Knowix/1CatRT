@@ -15,6 +15,7 @@
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
 pub mod dense_fmt;
+mod diag;
 mod dspark;
 mod dspark_load;
 mod embed_vp;
