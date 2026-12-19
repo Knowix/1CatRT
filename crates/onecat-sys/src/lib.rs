@@ -16,7 +16,7 @@ pub use ffi::{
     OnecatDenseLinearExDesc, OnecatDequantExl3Desc, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc,
     OnecatDeviceInfo, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc, OnecatGdnStepDesc,
     OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
-    OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp8M8xDesc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
     OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
     OnecatGemmWna16Desc, OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
     OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,

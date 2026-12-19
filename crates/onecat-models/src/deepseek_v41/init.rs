@@ -682,6 +682,9 @@ impl DeepseekV41Rank {
         let ev_shared_start = Event::new(sess, false)?;
         let ev_shared_done = Event::new(sess, false)?;
         vt.mark("MoE workspace + shared workspace");
+        // `ONECAT_DSV41_DENSE_GEMV=x`: opt-in M <= 8 FP8-QPN8 GEMV (dense_gemv.rs). Default: off, nothing allocated.
+        let dense_gemv_x = super::dense_gemv::DenseGemvX::from_env(sess, stream)?;
+        vt.mark("dense GEMV m8x partials + counters");
 
         let qpn8_prepacked_count = prepack_stage_weights(
             sess,
@@ -1003,6 +1006,7 @@ impl DeepseekV41Rank {
             shared_stream,
             ev_shared_start,
             ev_shared_done,
+            dense_gemv_x,
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
             dsv41_vision,

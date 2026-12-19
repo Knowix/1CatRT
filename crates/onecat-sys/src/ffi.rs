@@ -583,6 +583,61 @@ impl Default for OnecatGemmFp8Desc {
     }
 }
 
+/// Opt-in M = 1..8 FP8-QPN8 balanced GEMV (`onecat_gemm_fp8_qpn8_m8x_sm70`); see `ops_gemm.h`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp8M8xDesc {
+    pub input: *const c_void,
+    pub w_codes: *const *const c_void,
+    pub w_scales: *const *const c_void,
+    pub outputs: *const *mut c_void,
+    pub w_n_list: *const i32,
+    pub out_n_list: *const i32,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub counters: *mut u32,
+    pub counters_len: i32,
+    pub num_weights: i32,
+    pub num_outs: i32,
+    pub m: i32,
+    pub k: i32,
+    pub block_n: i32,
+    pub block_k: i32,
+    pub grouped2: i32,
+    pub silu_inter: i32,
+    pub silu_limit: f32,
+    pub ctas: i32,
+    pub depth: i32,
+}
+
+impl Default for OnecatGemmFp8M8xDesc {
+    fn default() -> Self {
+        Self {
+            input: std::ptr::null(),
+            w_codes: std::ptr::null(),
+            w_scales: std::ptr::null(),
+            outputs: std::ptr::null(),
+            w_n_list: std::ptr::null(),
+            out_n_list: std::ptr::null(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            counters: std::ptr::null_mut(),
+            counters_len: 0,
+            num_weights: 0,
+            num_outs: 0,
+            m: 0,
+            k: 0,
+            block_n: 0,
+            block_k: 0,
+            grouped2: 0,
+            silu_inter: 0,
+            silu_limit: 0.0,
+            ctas: 0,
+            depth: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatQuantizeNvfp4Desc {
@@ -6607,6 +6662,11 @@ unsafe extern "C" {
     pub fn onecat_gemm_fp8_grouped2_sm70(
         sess: OnecatSession,
         desc: *const OnecatGemmFp8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp8_qpn8_m8x_sm70(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp8M8xDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_fp16_absmax(

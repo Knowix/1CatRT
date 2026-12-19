@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use anyhow::{Result, bail};
 use onecat_sys::ffi::{
     OnecatDequantExl3Desc, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc,
-    OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp8M8xDesc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
     OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
     OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
     OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStream,
@@ -66,6 +66,22 @@ pub fn gemm_fp8_grouped2_sm70(
 ) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp8_grouped2_sm70(sess.raw(), desc, stream) })?;
     Ok(())
+}
+
+/// Opt-in M = 1..8 FP8-QPN8 balanced GEMV. `Ok(false)`: the kernel does not cover this shape
+/// (`ONECAT_ERR_UNSUPPORTED`, nothing launched); the caller runs its usual path.
+#[inline]
+pub fn gemm_fp8_qpn8_m8x_sm70(
+    sess: &Session,
+    desc: &OnecatGemmFp8M8xDesc,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe { ffi::onecat_gemm_fp8_qpn8_m8x_sm70(sess.raw(), desc, stream) };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
 }
 
 #[inline]

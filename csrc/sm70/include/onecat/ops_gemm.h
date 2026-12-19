@@ -109,6 +109,47 @@ OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
                                            const OnecatGemmFp8Desc* desc,
                                            OnecatStream stream);
 
+// Opt-in M = 1..8 FP8-QPN8 GEMV with a balanced fixed grid and a deep load ring
+// (dense_fp8_qpn8_m8x.cu). Same arithmetic, split-K and sum order as the M <= 8
+// path of onecat_gemm_fp8 / onecat_dense_linear_ex (multi-weight, multi-out) and
+// onecat_gemm_fp8_grouped2_sm70 (grouped2 = 1), so the output is bit-identical.
+// Slice partials go to `workspace` (>= n_tiles * S * m * 128 bytes, S as chosen by
+// those launchers); `counters` (u32, n_tiles entries, or n_tiles / 2 with the
+// SiLU pair) must be zero before the first launch and are left zero. Kernels that
+// may run concurrently need disjoint workspace and counters.
+// silu_inter > 0: one weight [gate; up] of 2 * silu_inter rows, output
+// [M, silu_inter] = silu(fp16(gate)) * fp16(up) with the SwiGLU clamp silu_limit
+// (bit-identical to onecat_gemm_fp8 + silu_and_mul_fp16).
+// ctas <= 0 -> 160 (2 per SM), depth in {2, 4, 6} (else 4).
+// Returns ONECAT_ERR_UNSUPPORTED for shapes the M <= 8 launchers do not cover.
+typedef struct OnecatGemmFp8M8xDesc {
+  const void* input;               // [M, K] FP16 ([2, M, K] with grouped2), 16-byte aligned
+  const void* const* w_codes;      // [num_weights] FP8-QPN8 codes
+  const void* const* w_scales;     // [num_weights] FP32 block scales
+  void* const* outputs;            // [num_outs] FP16 outputs
+  const int32_t* w_n_list;         // [num_weights] rows per weight
+  const int32_t* out_n_list;       // [num_outs] cols per output (NULL: one output of all rows)
+  void* workspace;                 // FP32 slice partials
+  size_t workspace_bytes;
+  uint32_t* counters;              // per-tile arrival counters (zeroed once)
+  int32_t counters_len;
+  int32_t num_weights;             // 1..4
+  int32_t num_outs;                // 1..4
+  int32_t m;                       // 1..8
+  int32_t k;
+  int32_t block_n;
+  int32_t block_k;
+  int32_t grouped2;                // 1: wo_a style 2-group input
+  int32_t silu_inter;              // > 0: SiLU-pair epilogue
+  float silu_limit;
+  int32_t ctas;                    // <= 0: default
+  int32_t depth;                   // load ring depth
+} OnecatGemmFp8M8xDesc;
+
+OnecatStatus onecat_gemm_fp8_qpn8_m8x_sm70(OnecatSession sess,
+                                           const OnecatGemmFp8M8xDesc* desc,
+                                           OnecatStream stream);
+
 // ---- Fast Quantization & Bounded INT8 LM-Head Helpers ----
 OnecatStatus onecat_fp16_absmax(const void* data, int64_t numel,
                                 float* dev_out_max, OnecatStream stream);
