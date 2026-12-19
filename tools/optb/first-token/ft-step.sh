@@ -26,13 +26,41 @@
 #     RSS: max VmHWM over the step's processes, and the last value seen before they exit;
 #   * evalh's TERM (its guard) kills the step session too;
 #   * never returns while a step process or any GPU compute app is still alive (evalh then releases the lock).
+# optb/m4-gather only (pair-first TP4 all_gather / all_to_all A/B arm, m4 GATHER-PLAN.md 4b):
+#   * OPTB_GATHER_ARM= (unset or flat: ONECAT_HIER_GATHER unset) | host | p2p -> ONECAT_HIER_GATHER=host|p2p; any
+#     ONECAT_HIER_GATHER from the caller is dropped; a gather arm refuses (rc 2) while ONECAT_HIER_TP4_DENY is set
+#     (the M1 deny list would turn the path off; it is never overridden here);
+#   * gather arms: the "[1cat-comm] TP=4 hierarchical pair-first gather on:" line must name the arm's cross hop ("pinned
+#     host RAM" | "direct cross-switch P2P") and "<= 20480 bytes/slice" within 180 s, else kill rc 97 (also at once on
+#     "hierarchical TP4 gather off", or on a "hier_gather_status" line whose mode= is not the arm's);
+#     any "hier_gather_status ... aborted=1" or "hierarchical TP4 gather aborted" line -> kill, rc 95 (stops the A/B);
+#     wall-time cap from the step's start: host 300 s, p2p 1,800 s (FT_GATHER_CAP_S may only lower it) -> kill, rc 96;
+#   * flat arm: a "pair-first gather on" or "hier_gather_status" line kills the step (rc 97);
+#   * FT_BENCH (default m3/first-token) = step/log root with pushed.sha; FT_PIN_FILE overrides the pin file; the pinned
+#     tree is the one this script lives in (FT_WT overrides, e.g. the 463039e71 pin tree for the G0 arm);
+#   * the summary lists the gather mode line, hier_gather_status counts per kind, the last line per rank, aborts.
 set -u
 NAME=$1; shift; COMM=0; [ "${1:-}" = comm ] && { COMM=1; shift; }; [ "${1:-}" = -- ] && shift
-B=$HOME/ai-lab/bench/2026-12-18-optb/m3/first-token; W=$HOME/ai-lab/optb/wt-integ
+B=${FT_BENCH:-$HOME/ai-lab/bench/2026-12-18-optb/m3/first-token}; W=${FT_WT:-$(cd "$(dirname "$0")/../../.." && pwd)}
 O=${FT_STEPS_DIR:-$B/steps}/$NAME; mkdir -p $O; LOG=$O/step.log; : > $LOG
 say(){ echo "[$(date -u +%FT%T.%2NZ)] $*" | tee -a $LOG; }
 export CUDA_DEVICE_ORDER=PCI_BUS_ID NCCL_P2P_DISABLE=1 NCCL_DEBUG=INFO; unset ONECAT_HIER_TP4
-HEAD=$(git -C $W rev-parse HEAD); PUSHED=$(cat $B/pushed.sha 2>/dev/null)
+GARM=${OPTB_GATHER_ARM:-flat}; GCAP=0; GWANT=""; unset ONECAT_HIER_GATHER
+case $GARM in
+  flat) ;;
+  host) export ONECAT_HIER_GATHER=host; GCAP=300; GWANT="cross hop via pinned host RAM" ;;
+  p2p)  export ONECAT_HIER_GATHER=p2p; GCAP=1800; GWANT="cross hop via direct cross-switch P2P" ;;
+  *) say "REFUSED: OPTB_GATHER_ARM=$GARM (host | p2p | flat | unset)"; exit 2 ;;
+esac
+if [ "$GARM" != flat ]; then
+  [ -n "${ONECAT_HIER_TP4_DENY:-}" ] && { say "REFUSED: gather arm $GARM with ONECAT_HIER_TP4_DENY=$ONECAT_HIER_TP4_DENY set (the M1 deny list turns the path off; not overridden here)"; exit 2; }
+  if [ -n "${FT_GATHER_CAP_S:-}" ]; then
+    [[ $FT_GATHER_CAP_S =~ ^[1-9][0-9]*$ ]] || { say "REFUSED: FT_GATHER_CAP_S=$FT_GATHER_CAP_S (positive integer seconds)"; exit 2; }
+    [ "$FT_GATHER_CAP_S" -lt "$GCAP" ] && GCAP=$FT_GATHER_CAP_S
+  fi
+fi
+say "gather arm $GARM: ONECAT_HIER_GATHER=${ONECAT_HIER_GATHER:-unset}, wall-time cap ${GCAP}s (0 = none)"
+HEAD=$(git -C $W rev-parse HEAD); PUSHED=$(cat ${FT_PIN_FILE:-$B/pushed.sha} 2>/dev/null)
 [ -z "$(git -C $W status --porcelain)" ] || { say "REFUSED: wt-integ has uncommitted files"; exit 2; }
 [ "$HEAD" = "$PUSHED" ] || { say "REFUSED: HEAD $HEAD is not the pushed commit ($PUSHED)"; exit 2; }
 LIBDIR=${LD_LIBRARY_PATH%%:*}
@@ -80,11 +108,35 @@ pre=""; [ $d02 -gt 10500 ] && pre="$pre 02:00.0 $d02/60 s;"; [ $d13 -gt 180 ] &&
 [ -n "$pre" ] && { say "REFUSED by the pre-run gate (shared history):$pre"; exit 98; }
 nvidia-smi --query-gpu=timestamp,index,memory.used,memory.free --format=csv,noheader,nounits -lms 100 > $O/vram-100ms.csv 2>&1 &
 SMI=$!
+# gather arm checks (in the watch loop with the elapsed seconds, once more after the step exits with "exit")
+GS='^\[1cat-comm\] hier_gather_status [a-z]+ rank=[0-9]+ '
+gcheck(){ local h m ab
+  if [ "$GARM" != flat ]; then
+    if [ $g_ok = 0 ]; then
+      h=$(grep -a -m1 '\[1cat-comm\] TP=4 hierarchical pair-first gather on:' $LOG)
+      if [ -n "$h" ]; then
+        if grep -qF "$GWANT," <<< "$h" && grep -qF '<= 20480 bytes/slice' <<< "$h"; then g_ok=1; say "gather OK: $h"
+        else g_mode=1; why="$why wrong gather mode line: $h;"; fi
+      elif grep -aq '\[1cat-comm\] hierarchical TP4 gather off' $LOG; then
+        g_mode=1; why="$why gather path did not engage: $(grep -a -m1 '\[1cat-comm\] hierarchical TP4 gather off' $LOG);"
+      elif [ "$1" = exit ]; then g_mode=1; why="$why no gather mode line before the step exited;"
+      elif [ "$1" -gt 180 ]; then g_mode=1; why="$why no gather mode line after ${1}s;"; fi
+    fi
+    m=$(grep -aE "$GS" $LOG | grep -avE " mode=$GARM position=" | head -1)
+    [ -n "$m" ] && { g_mode=1; why="$why hier_gather_status with a mode other than $GARM: $m;"; }
+    ab=$(grep -aE "$GS.*aborted=1|hierarchical TP4 gather aborted" $LOG | grep -av 'WATCHER KILL' | head -1)
+    [ -n "$ab" ] && { g_abort=1; why="$why GATHER ABORT: $ab;"; }
+    [ "$1" != exit ] && [ "$1" -ge $GCAP ] && { g_cap=1; why="$why wall-time cap ${GCAP}s of gather arm $GARM reached;"; }
+  else
+    h=$(grep -aE -m1 "TP=4 hierarchical pair-first gather on|$GS" $LOG)
+    [ -n "$h" ] && { g_mode=1; why="$why flat arm but the pair-first gather is on: $h;"; }
+  fi
+  return 0; }
 # own session for the step, so the whole engine tree can be killed; evalh's killpg reaches only this wrapper,
 # so a TERM from evalh (its AER/Xid guard) is turned into a kill of the step session here.
 setsid "$@" >> $LOG 2>&1 < /dev/null &
 PID=$!
-t0=$(date +%s.%N); why=""; blocked=0; comm_ok=0; rss_peak=0; rss_last=""; flag20=0; nb=0; it=0
+t0=$(date +%s.%N); why=""; blocked=0; comm_ok=0; g_ok=0; g_abort=0; g_cap=0; g_mode=0; rss_peak=0; rss_last=""; flag20=0; nb=0; it=0
 trap 'why="$why TERM/INT from evalh;"' TERM INT
 while kill -0 $PID 2>/dev/null; do
   sleep 1; it=$((it+1)); t=$(awk -v a=$t0 -v b=$(date +%s.%N) 'BEGIN{printf "%.1f", b-a}'); snap $O/wn
@@ -117,6 +169,7 @@ while kill -0 $PID 2>/dev/null; do
       else why="$why wrong comm backend: $c;"; fi
     elif [ ${t%.*} -gt 180 ]; then why="$why no [A*] Comm line after ${t}s;"; fi
   fi
+  gcheck ${t%.*}
   for p in $(ps -o pid= -s $PID 2>/dev/null); do
     [ -z "${libmap:-}" ] && libmap=$(grep -m1 -o '/[^ ]*lib1cat_sm70.so' /proc/$p/maps 2>/dev/null) && [ -n "$libmap" ] && say "loaded lib (pid $p maps): $libmap"
     h=$(awk '/^VmHWM/{print $2}' /proc/$p/status 2>/dev/null); [ -n "$h" ] && { [ "$h" -gt $rss_peak ] && rss_peak=$h; rss_last="pid $p VmHWM $h kB VmRSS $(awk '/^VmRSS/{print $2}' /proc/$p/status 2>/dev/null) kB at t=${t}s"; }; done
@@ -126,6 +179,8 @@ while kill -0 $PID 2>/dev/null; do
   fi
 done
 wait $PID; rc=$?
+# lines printed in the last second before the exit (or a step that ended before its mode line) are checked here
+if [ ! -e $O/killed ]; then w0=$why; gcheck exit; [ "$why" != "$w0" ] && say "GATHER CHECK at exit (rc $rc):${why#"$w0"}"; fi
 # never hand the lock back while anything of this step or any GPU app is alive
 while [ -n "$(ps -o pid= -s $PID 2>/dev/null)" ] || [ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ]; do
   say "waiting for step processes / GPU apps to exit: $(ps -o pid=,comm= -s $PID | tr '\n' ' ') | $(nvidia-smi --query-compute-apps=pid,name --format=csv,noheader | tr '\n' ' ')"
@@ -147,8 +202,15 @@ grep " run $RUNID:" $EVT 2>/dev/null | while IFS= read -r l; do say "SUMMARY swi
 say "SUMMARY kv: ${KV:-none}"
 grep -aE 'DSV41 VRAM runtime' $LOG | grep -aE 'end of run' | while IFS= read -r l; do say "SUMMARY ${l:0:400}"; done
 grep -aE '^(Prompt|Output|Tokens) +:' $LOG | while IFS= read -r l; do say "SUMMARY $l"; done
+say "SUMMARY gather arm $GARM ok=$g_ok abort=$g_abort capkill=$g_cap modekill=$g_mode cap=${GCAP}s mode: $(grep -a -m1 'TP=4 hierarchical pair-first gather on' $LOG)"
+GSS='^\[1cat-comm\] hier_gather_status'
+say "SUMMARY hier_gather_status lines: start $(grep -ac "$GSS start " $LOG), alive $(grep -ac "$GSS alive " $LOG), end $(grep -ac "$GSS end " $LOG), aborted=1 $(grep -aEc "$GSS .*aborted=1" $LOG)"
+for r in 0 1 2 3; do l=$(grep -aE "$GSS [a-z]+ rank=$r " $LOG | tail -1); say "SUMMARY hier_gather_status last rank $r: ${l:-none}"; done
 grep -a SUMMARY $LOG > $O/summary.txt
 [ -e $O/blocked ] && exit 99
+[ $g_abort = 1 ] && exit 95
+[ $g_cap = 1 ] && exit 96
+[ $g_mode = 1 ] && exit 97
 [ -e $O/killed ] && { grep -q 'wrong comm\|no \[A\*\] Comm' <<< "$why" && exit 97; exit 98; }
 [ $COMM = 1 ] && [ $comm_ok = 0 ] && [ $rc = 0 ] && { say "STOP: no pcie_host_mapped_ll [ACTIVE] line"; exit 97; }
 exit $rc
