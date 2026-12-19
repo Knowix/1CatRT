@@ -49,6 +49,21 @@ fn exl3_ksplit() -> i32 {
         .unwrap_or(1)
 }
 
+/// `ONECAT_MOE_EXL3_F2_GROUP` (ops_moe.h): decode each expert once for up to 8 of its slots.
+const EXL3_F2_GROUP: i32 = 1;
+
+/// `ONECAT_EXL3_DECODE2` (bits, default 0 = off = m2 path unchanged): 1 = decode2 kernels
+/// (`onecat_moe_exl3_forward2`, same output bits), 2 = + GROUP (each expert decoded once for up to
+/// 8 of its slots, 1 < slots <= 256), 4 = + EP global->local ids in-kernel (no copy + remap).
+/// Bits 2 and 4 need bit 1; other values mean off.
+fn exl3_decode2() -> i32 {
+    std::env::var("ONECAT_EXL3_DECODE2")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| (1..=7).contains(v) && *v & 1 == 1)
+        .unwrap_or(0)
+}
+
 /// `ONECAT_EXL3_MOE_TOKEN_CHUNK` (default 256): max tokens per routed MoE launch.
 fn exl3_token_chunk() -> i32 {
     std::env::var("ONECAT_EXL3_MOE_TOKEN_CHUNK")
@@ -69,6 +84,8 @@ pub(super) struct Exl3MoeExperts {
     pub(super) kx2_2: DeviceBuffer,
     pub(super) tables: ExpertLayerTables,
     pub(super) ksplit: i32,
+    /// `ONECAT_EXL3_DECODE2` bits (0 = m2 kernels).
+    pub(super) decode2: i32,
     /// EP only: `[num_experts] i32` global -> local id (-1 = owned by another rank).
     pub(super) g2l: Option<DeviceBuffer>,
 }
@@ -250,6 +267,7 @@ pub(super) fn load_exl3_layer_experts(
         parts,
         tables,
         ksplit: exl3_ksplit(),
+        decode2: exl3_decode2(),
     };
     ops_mem::stream_sync(stream)?;
     tracing::info!(
@@ -313,7 +331,18 @@ pub(super) fn exl3_routed_forward(
 ) -> Result<()> {
     let mut ids = ids;
     let (mut ws, mut ws_bytes) = (ws, ws_bytes);
-    if let Some(g2l) = &ex.g2l {
+    let decode2 = ex.decode2 & 1 == 1;
+    let flags = if ex.decode2 & 2 != 0 {
+        EXL3_F2_GROUP
+    } else {
+        0
+    };
+    // decode2 bit 4: the kernels map the router's global ids themselves.
+    let map = match &ex.g2l {
+        Some(g2l) if decode2 && ex.decode2 & 4 != 0 => Some(DevicePtr::from_buf(g2l)),
+        _ => None,
+    };
+    if let (Some(g2l), None) = (&ex.g2l, map) {
         // EP: local ids in the first bytes of the workspace (graph-safe: D2D copy + remap).
         let count = num_tokens as usize * top_k as usize;
         let ids_bytes = (count * 4).div_ceil(256) * 256;
@@ -350,7 +379,11 @@ pub(super) fn exl3_routed_forward(
             nt,
             top_k,
         );
-        ops_moe::moe_exl3_forward(sess, &d, stream)?;
+        if decode2 {
+            ops_moe::moe_exl3_forward2(sess, &d, map, flags, stream)?;
+        } else {
+            ops_moe::moe_exl3_forward(sess, &d, stream)?;
+        }
         t0 += nt;
     }
     Ok(())

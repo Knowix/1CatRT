@@ -98,6 +98,36 @@ pub fn moe_exl3_forward(
     Ok(())
 }
 
+/// EXL3 decode2 routed MoE (`onecat_moe_exl3_forward2`): same output bits as
+/// [`moe_exl3_forward`] at the same ksplit. `expert_map` (optional `[E_global]` i32): the ids in
+/// `desc` are global and mapped to local in-kernel. `flags`: `ONECAT_MOE_EXL3_F2_GROUP`.
+#[inline]
+pub fn moe_exl3_forward2(
+    sess: &Session,
+    desc: &OnecatMoeExl3Desc,
+    expert_map: Option<DevicePtr>,
+    flags: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let map = expert_map.map_or(std::ptr::null(), |p| p.as_typed_ptr::<i32>());
+    check(unsafe { ffi::onecat_moe_exl3_forward2(sess.raw(), desc, map, flags, stream) })?;
+    Ok(())
+}
+
+/// EXL3 decode2 gemv (`onecat_moe_exl3_gemv2`): x in decode2's pair-permuted k order.
+#[inline]
+pub fn moe_exl3_gemv2(
+    sess: &Session,
+    desc: &OnecatMoeExl3GemvDesc,
+    expert_map: Option<DevicePtr>,
+    flags: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let map = expert_map.map_or(std::ptr::null(), |p| p.as_typed_ptr::<i32>());
+    check(unsafe { ffi::onecat_moe_exl3_gemv2(sess.raw(), desc, map, flags, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn moe_gguf_forward(
     sess: &Session,

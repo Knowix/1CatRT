@@ -5476,6 +5476,9 @@ pub struct OnecatMlaTopkLocalDesc {
 /// `OnecatMlaTopkLocalDesc::flags`: never take the multi-CTA local top-k (see ops_attention_mla.h).
 pub const ONECAT_MLA_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 
+/// `onecat_moe_exl3_forward2` / `_gemv2` flags: decode each expert once for up to 8 of its slots.
+pub const ONECAT_MOE_EXL3_F2_GROUP: i32 = 1;
+
 impl Default for OnecatMlaTopkLocalDesc {
     fn default() -> Self {
         Self {
@@ -7628,6 +7631,20 @@ unsafe extern "C" {
     pub fn onecat_moe_exl3_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeExl3Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward2(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        expert_map: *const i32,
+        flags: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_gemv2(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3GemvDesc,
+        expert_map: *const i32,
+        flags: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_dequant_exl3_to_fp16(
