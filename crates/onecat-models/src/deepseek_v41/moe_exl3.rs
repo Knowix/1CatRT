@@ -17,6 +17,8 @@
 //
 // The routed MoE runs in token chunks sized to the rank's existing `d_workspace` (m2's workspace
 // is ~52 KB per (token, expert) slot at ksplit 1, i.e. ~0.6 GB for a 2048-token step otherwise).
+// Opt-in prefill (`ONECAT_EXL3_PREFILL_GROUPED=1`): one grouped call per step; its rows are only
+// the rank's local slots, so the same workspace holds ~4x the tokens.
 
 use std::collections::BTreeMap;
 
@@ -58,6 +60,21 @@ fn exl3_token_chunk() -> i32 {
         .unwrap_or(256)
 }
 
+/// `ONECAT_EXL3_PREFILL_GROUPED=1` (default off) routes steps of at least
+/// `ONECAT_EXL3_PREFILL_MIN_TOKENS` tokens (default 64) through m2's grouped prefill path
+/// (`onecat_moe_exl3_forward_grouped`: one tile decode per expert for all its tokens; syncs the
+/// stream, so never for graph-captured decode steps). 0 = off.
+fn exl3_prefill_min_tokens() -> i32 {
+    if std::env::var("ONECAT_EXL3_PREFILL_GROUPED").as_deref() != Ok("1") {
+        return 0;
+    }
+    std::env::var("ONECAT_EXL3_PREFILL_MIN_TOKENS")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| *v >= 1)
+        .unwrap_or(64)
+}
+
 /// One layer's rank-local routed experts on the device.
 pub(super) struct Exl3MoeExperts {
     /// Bulk parts (`W1`, `W3`, `W2` trellis words; `Suh*`/`Svh*` FP16 scales).
@@ -69,6 +86,8 @@ pub(super) struct Exl3MoeExperts {
     pub(super) kx2_2: DeviceBuffer,
     pub(super) tables: ExpertLayerTables,
     pub(super) ksplit: i32,
+    /// Grouped prefill path from this many tokens per step (0 = off; read once at load).
+    pub(super) prefill_min_tokens: i32,
     /// EP only: `[num_experts] i32` global -> local id (-1 = owned by another rank).
     pub(super) g2l: Option<DeviceBuffer>,
 }
@@ -250,6 +269,7 @@ pub(super) fn load_exl3_layer_experts(
         parts,
         tables,
         ksplit: exl3_ksplit(),
+        prefill_min_tokens: exl3_prefill_min_tokens(),
     };
     ops_mem::stream_sync(stream)?;
     tracing::info!(
@@ -326,6 +346,13 @@ pub(super) fn exl3_routed_forward(
         ids = ws.as_const();
         ws = ws.byte_add(ids_bytes);
         ws_bytes -= ids_bytes;
+    }
+    if ex.prefill_min_tokens > 0 && num_tokens >= ex.prefill_min_tokens {
+        // Prefill: the whole step in one call (the op halves token ranges that do not fit).
+        let d = ex.desc(
+            hidden, ids, weights, out, ws, ws_bytes, 0, num_tokens, top_k,
+        );
+        return ops_moe::moe_exl3_forward_grouped(sess, &d, stream);
     }
     // Bytes of one token's slots (host-only size query, no CUDA call).
     let per_tok =

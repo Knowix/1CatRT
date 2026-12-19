@@ -19,11 +19,20 @@
 //   post: out[t] = sum_j w[s] had128(O'[s]) svh_d[e]                 fp32
 // with W = diag(suh) H128 What H128 diag(svh) (ExLlamaV3 get_weight_tensor).
 // Every launch is shape-static and reads expert ids on the device, so the
-// decode path is CUDA-graph capturable. STRICT HYGIENE: zero Torch / ATen /
+// decode path is CUDA-graph capturable.
+//
+// Prefill (onecat_moe_exl3_forward_grouped, same desc and output): the slots
+// are grouped per local expert into compact rows and each decoded trellis
+// tile feeds the mma for all of the expert's rows (up to 64 per pass) instead
+// of one slot; same k-split, k order, mma and reduction order per row as the
+// per-slot gemv. It syncs once per token range to size the rows, so it is not
+// graph capturable (refused while capturing). STRICT HYGIENE: zero Torch / ATen /
 // c10 / Python, zero getenv, lmem == 0B on every kernel.
 
 #include "../common/sm70_common.cuh"
 #include "../common/exl3_trellis.cuh"
+
+#include <algorithm>
 
 namespace {
 
@@ -267,6 +276,135 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
   EXL3_K2_DISPATCH(K2F, (K2F != 0 ? 0 : p.k2[e]), EXL3_GROUP)
 #undef EXL3_GROUP
 }
+
+// ---- grouped (prefill) GEMM: every row of one expert per decoded tile ----
+//
+// One block = one expert x one 32-column strip x one k-split share. Each
+// k-tile of the strip is decoded ONCE into the mma B registers and reused for
+// up to MG groups of 8 rows (MG * 4 mma.m8n8k4); experts with more than 8 * MG
+// rows take further passes. The k-split across warps (warp_range), the k-tile
+// order of every row, the fp32 mma accumulation and the fixed w = 0..3 warp
+// reduction are those of gemv_slot / gemv_group, and m8n8k4 rows are
+// independent, so each row is meant to be bit-identical to the per-slot path
+// (checked by test_exl3_prefill).
+
+template <int MG>
+struct RowsMinBlocks {  // caps registers at 128 / 255 (MG 2 spills at 80; ptxas -v)
+  static constexpr int v = MG <= 4 ? 4 : 2;
+};
+
+struct RowsArgs {
+  Proj a, b;             // b used for blockIdx.y >= ne (second projection)
+  const int32_t* offs;   // [ne + 1] first compact row of each local expert
+  int32_t ne;            // local experts
+  int32_t k, n, ksplit;
+  int64_t split_stride;  // rows * n
+};
+
+template <int K2, int CB, int MG>
+__device__ __forceinline__ void gemm_rows(const uint32_t* __restrict__ tr,
+                                          const half* __restrict__ x,
+                                          float* __restrict__ y, int cnt, int k,
+                                          int n, int n0, int ntn, int tk_lo,
+                                          int tk_hi,
+                                          float (&red)[kWarps][8 * MG][32]) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const LaneRole r;
+  const LaneWin<K2> win(r.c);
+  constexpr int kTW = Geo<K2>::kTW;
+  const uint32_t* p0 = tr + static_cast<int64_t>((n0 >> 4) + r.t) * kTW;
+  const int64_t stride = static_cast<int64_t>(ntn) * kTW;
+  int a, b;
+  warp_range(tk_lo, tk_hi, warp, a, b);
+  for (int r0 = 0; r0 < cnt; r0 += 8 * MG) {  // block-uniform passes
+    const int ng = min(MG, (cnt - r0 + 7) >> 3);
+    float d[MG][8];
+#pragma unroll
+    for (int gi = 0; gi < MG; ++gi) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) d[gi][i] = 0.f;
+    }
+    for (int tk0 = a; tk0 < b; tk0 += kPrefetch) {
+      LaneWords<K2> lw[kPrefetch];
+#pragma unroll
+      for (int p = 0; p < kPrefetch; ++p) {
+        if (tk0 + p < b) {
+          lw[p].load(p0 + static_cast<int64_t>(tk0 + p) * stride, win);
+        } else {
+          lw[p].zero();
+        }
+      }
+#pragma unroll
+      for (int p = 0; p < kPrefetch; ++p) {
+        if (tk0 + p >= b) break;
+        uint32_t bb[4][2];
+        decode_column<K2, CB>(lw[p], win.o0, bb);
+#pragma unroll
+        for (int gi = 0; gi < MG; ++gi) {
+          if (gi >= ng) break;  // block-uniform
+          const int row = r0 + 8 * gi + r.row;
+          const bool on = row < cnt;
+          const half* xt = x + static_cast<int64_t>(on ? row : 0) * k + (tk0 + p) * 16;
+          const uint4 lo = on ? __ldg(reinterpret_cast<const uint4*>(xt))
+                              : make_uint4(0u, 0u, 0u, 0u);
+          const uint4 hi = on ? __ldg(reinterpret_cast<const uint4*>(xt + 8))
+                              : make_uint4(0u, 0u, 0u, 0u);
+          const uint32_t xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+          for (int u = 0; u < 4; ++u) {
+            const uint32_t av[2] = {xw[u], xw[u + 4]};
+            mma884(d[gi], av, bb[u]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int gi = 0; gi < MG; ++gi) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        red[warp][8 * gi + (lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
+           [8 * r.q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d[gi][i];
+      }
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < 8 * MG * 32; e += kWarps * 32) {
+      const int m = e >> 5, nn = e & 31;
+      if (r0 + m >= cnt) continue;
+      float acc = 0.f;
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) acc += red[w][m][nn];
+      y[static_cast<int64_t>(r0 + m) * n + n0 + nn] = acc;
+    }
+    __syncthreads();  // red is rewritten by the next pass
+  }
+}
+
+// grid (n / 32, ne or 2 ne, ksplit): expert e's rows offs[e] .. offs[e + 1].
+template <int K2F, int MG>
+__global__ void __launch_bounds__(kWarps * 32, RowsMinBlocks<MG>::v)
+    exl3_moe_rows_kernel(const RowsArgs g) {
+  int e = blockIdx.y;
+  Proj p = g.a;
+  if (e >= g.ne) {
+    e -= g.ne;
+    p = g.b;
+  }
+  const int r_lo = g.offs[e], cnt = g.offs[e + 1] - r_lo;
+  if (cnt <= 0) return;
+  const int ktiles = g.k >> 4;
+  const int per = (ktiles + g.ksplit - 1) / g.ksplit;
+  const int lo = min(static_cast<int>(blockIdx.z) * per, ktiles);
+  const int hi = min(lo + per, ktiles);
+  const uint32_t* tr = p.trellis + p.offs[e];
+  const half* x = p.x + static_cast<int64_t>(r_lo) * g.k;
+  float* y = p.y + blockIdx.z * g.split_stride + static_cast<int64_t>(r_lo) * g.n;
+  const int n0 = blockIdx.x * 32, ntn = g.n >> 4;
+  __shared__ float red[kWarps][8 * MG][32];
+#define EXL3_ROWS(KK) \
+  gemm_rows<KK, kCbMul1, MG>(tr, x, y, cnt, g.k, g.n, n0, ntn, lo, hi, red)
+  EXL3_K2_DISPATCH(K2F, (K2F != 0 ? 0 : p.k2[e]), EXL3_ROWS)
+#undef EXL3_ROWS
+}
 #undef EXL3_K2_DISPATCH
 
 // ---- glue (pre / mid / post), one warp per 128-chunk ----
@@ -298,6 +436,85 @@ __device__ __forceinline__ int glue_offset() {
 }
 
 int glue_blocks(int width) { return (width / 128 + kGlueWarps - 1) / kGlueWarps; }
+
+// The glue math of the grouped prefill kernels (row = compact row r): the same
+// operations, in the same order, as the per-slot kernels below (left as they
+// were, so their SASS is unchanged); test_exl3_moe checks the two paths agree
+// bit for bit. Pointers are already at the row / expert.
+
+// xg = had128(x * suh_g), xu = had128(x * suh_u) at columns o .. o + 3.
+__device__ __forceinline__ void pre_glue(const half* __restrict__ xt,
+                                         const half* __restrict__ sg_e,
+                                         const half* __restrict__ su_e,
+                                         half* __restrict__ xg_r,
+                                         half* __restrict__ xu_r, int o) {
+  float x4[4], g[4], v[4];
+  load4h(xt + o, x4);
+  load4h(sg_e + o, g);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
+  fwht128(v);
+  store4h(xg_r + o, v);
+  load4h(su_e + o, g);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
+  fwht128(v);
+  store4h(xu_r + o, v);
+}
+
+// h = had128(silu(clamp(had128(yg) svh_g)) clamp(had128(yu) svh_u) suh_d),
+// summing the split-K partials (stride split_stride) in z order first.
+__device__ __forceinline__ void mid_glue(const float* __restrict__ yg_r,
+                                         const float* __restrict__ yu_r,
+                                         const half* __restrict__ svg_e,
+                                         const half* __restrict__ svu_e,
+                                         const half* __restrict__ sud_e,
+                                         half* __restrict__ h_r, float limit,
+                                         int ksplit, int64_t split_stride,
+                                         int o) {
+  float g[4] = {0.f, 0.f, 0.f, 0.f}, u[4] = {0.f, 0.f, 0.f, 0.f};
+  float sg[4], su[4], sd[4];
+  for (int z = 0; z < ksplit; ++z) {  // split-K partials, fixed order
+    const int64_t r = z * split_stride + o;
+    const float4 a = *reinterpret_cast<const float4*>(yg_r + r);
+    const float4 b = *reinterpret_cast<const float4*>(yu_r + r);
+    g[0] += a.x; g[1] += a.y; g[2] += a.z; g[3] += a.w;
+    u[0] += b.x; u[1] += b.y; u[2] += b.z; u[3] += b.w;
+  }
+  fwht128(g);
+  fwht128(u);
+  load4h(svg_e + o, sg);
+  load4h(svu_e + o, su);
+  load4h(sud_e + o, sd);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float gg = g[i] * sg[i], uu = u[i] * su[i];
+    if (limit > 0.f) {  // clamped SwiGLU (DeepSeek-V4.1: gate <= limit, |up| <= limit)
+      gg = fminf(gg, limit);
+      uu = fminf(fmaxf(uu, -limit), limit);
+    }
+    g[i] = gg / (1.f + __expf(-gg)) * uu * sd[i];
+  }
+  fwht128(g);
+  store4h(h_r + o, g);
+}
+
+// acc += w * had128(sum_z yd) * svh_d for one (token, expert) pair.
+__device__ __forceinline__ void post_glue(const float* __restrict__ yd_r,
+                                          const half* __restrict__ sv_e,
+                                          float ww, int ksplit,
+                                          int64_t split_stride, int o,
+                                          float (&acc)[4]) {
+  float v[4] = {0.f, 0.f, 0.f, 0.f}, sv[4];
+  for (int z = 0; z < ksplit; ++z) {  // split-K partials, fixed order
+    const float4 a = *reinterpret_cast<const float4*>(yd_r + z * split_stride + o);
+    v[0] += a.x; v[1] += a.y; v[2] += a.z; v[3] += a.w;
+  }
+  fwht128(v);
+  load4h(sv_e + o, sv);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) acc[i] += ww * v[i] * sv[i];
+}
 
 __global__ void __launch_bounds__(kGlueWarps * 32)
     exl3_moe_pre_kernel(const half* __restrict__ x, const int32_t* __restrict__ eid,
@@ -392,6 +609,120 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
       make_float4(acc[0], acc[1], acc[2], acc[3]);
 }
 
+// ---- grouped (prefill) path: the slots of each local expert as compact rows ----
+//
+// route: rows are expert-major (expert 0's slots first, each expert's in
+// ascending slot order), built with integer counts and a ballot scan only, so
+// the layout is a pure function of the ids. offs[e] .. offs[e + 1] are expert
+// e's rows; row_slot / row_expert map a row back, slot_row maps a slot to its
+// row (-1: other rank or an id outside 0 .. E - 1).
+
+constexpr int kRouteThreads = 1024;
+
+__global__ void __launch_bounds__(kRouteThreads)
+    exl3_route_count_kernel(const int32_t* __restrict__ eid, int S, int E,
+                            int32_t* __restrict__ offs,
+                            int32_t* __restrict__ slot_row) {
+  extern __shared__ int32_t hist[];  // [E]
+  for (int i = threadIdx.x; i < E; i += blockDim.x) hist[i] = 0;
+  __syncthreads();
+  for (int s = threadIdx.x; s < S; s += blockDim.x) {
+    slot_row[s] = -1;
+    const int e = eid[s];
+    if (e >= 0 && e < E) atomicAdd(&hist[e], 1);  // integer count: order-free
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int acc = 0;
+    for (int e = 0; e < E; ++e) {
+      offs[e] = acc;
+      acc += hist[e];
+    }
+    offs[E] = acc;
+  }
+}
+
+// One warp per local expert: a ballot scan over the slots in ascending order.
+__global__ void __launch_bounds__(32)
+    exl3_route_scatter_kernel(const int32_t* __restrict__ eid, int S,
+                              const int32_t* __restrict__ offs,
+                              int32_t* __restrict__ row_slot,
+                              int32_t* __restrict__ row_expert,
+                              int32_t* __restrict__ slot_row) {
+  const int e = blockIdx.x, lane = threadIdx.x;
+  int row = offs[e];
+  for (int b = 0; b < S; b += 32) {
+    const int s = b + lane;
+    const bool hit = s < S && eid[s] == e;
+    const unsigned m = __ballot_sync(0xffffffffu, hit);
+    if (hit) {
+      const int r = row + __popc(m & ((1u << lane) - 1u));
+      row_slot[r] = s;
+      row_expert[r] = e;
+      slot_row[s] = r;
+    }
+    row += __popc(m);
+  }
+}
+
+__global__ void __launch_bounds__(kGlueWarps * 32)
+    exl3_moe_pre_rows_kernel(const half* __restrict__ x,
+                             const int32_t* __restrict__ row_slot,
+                             const int32_t* __restrict__ row_expert,
+                             const half* __restrict__ suh_g,
+                             const half* __restrict__ suh_u, half* __restrict__ xg,
+                             half* __restrict__ xu, int k, int top_k) {
+  const int r = blockIdx.y;
+  const int o = glue_offset();
+  if (o >= k) return;
+  const int s = row_slot[r], e = row_expert[r];
+  pre_glue(x + static_cast<int64_t>(s / top_k) * k, suh_g + static_cast<int64_t>(e) * k,
+           suh_u + static_cast<int64_t>(e) * k, xg + static_cast<int64_t>(r) * k,
+           xu + static_cast<int64_t>(r) * k, o);
+}
+
+__global__ void __launch_bounds__(kGlueWarps * 32)
+    exl3_moe_mid_rows_kernel(const float* __restrict__ yg,
+                             const float* __restrict__ yu,
+                             const int32_t* __restrict__ row_expert,
+                             const half* __restrict__ svh_g,
+                             const half* __restrict__ svh_u,
+                             const half* __restrict__ suh_d, half* __restrict__ h,
+                             int n, float limit, int ksplit, int64_t split_stride) {
+  const int r = blockIdx.y;
+  if (row_expert[r] < 0) return;  // never (rows are local); mirrors the per-slot kernel
+  const int o = glue_offset();
+  if (o >= n) return;
+  const int64_t e = static_cast<int64_t>(row_expert[r]) * n;
+  const int64_t rr = static_cast<int64_t>(r) * n;
+  mid_glue(yg + rr, yu + rr, svh_g + e, svh_u + e, suh_d + e, h + rr, limit, ksplit,
+           split_stride, o);
+}
+
+// out[t] = sum_j over the token's local slots in j order (as the per-slot post).
+__global__ void __launch_bounds__(kGlueWarps * 32)
+    exl3_moe_post_rows_kernel(const float* __restrict__ yd,
+                              const int32_t* __restrict__ eid,
+                              const int32_t* __restrict__ slot_row,
+                              const float* __restrict__ w,
+                              const half* __restrict__ svh_d,
+                              float* __restrict__ out, int n, int top_k,
+                              int ksplit, int64_t split_stride) {
+  const int t = blockIdx.y;
+  const int o = glue_offset();
+  if (o >= n) return;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int j = 0; j < top_k; ++j) {
+    const int s = t * top_k + j;
+    const int r = slot_row[s];
+    if (r < 0) continue;  // warp-uniform: every lane reads the same slot
+    post_glue(yd + static_cast<int64_t>(r) * n, svh_d + static_cast<int64_t>(eid[s]) * n,
+              w[s], ksplit, split_stride, o, acc);
+  }
+  *reinterpret_cast<float4*>(out + static_cast<int64_t>(t) * n + o) =
+      make_float4(acc[0], acc[1], acc[2], acc[3]);
+}
+
 // ---- host launchers ----
 
 OnecatStatus fail(const char* msg) {
@@ -442,9 +773,8 @@ struct FwdLayout {
   size_t xg, xu, yg, yu, h, yd, total;
 };
 
-FwdLayout forward_layout(const OnecatMoeExl3Desc& d) {
-  const size_t S = static_cast<size_t>(d.num_tokens) * d.top_k;
-  const size_t H = d.hidden_size, I = d.intermediate_size, Z = d.ksplit;
+// Per-row buffers for S rows (slots, or compact rows on the grouped path).
+FwdLayout rows_layout(size_t S, size_t H, size_t I, size_t Z) {
   FwdLayout L{};
   size_t off = 0;
   L.xg = off; off += align256(S * H * sizeof(half));
@@ -455,6 +785,11 @@ FwdLayout forward_layout(const OnecatMoeExl3Desc& d) {
   L.yd = off; off += align256(Z * S * H * sizeof(float));
   L.total = off;
   return L;
+}
+
+FwdLayout forward_layout(const OnecatMoeExl3Desc& d) {
+  return rows_layout(static_cast<size_t>(d.num_tokens) * d.top_k, d.hidden_size,
+                     d.intermediate_size, d.ksplit);
 }
 
 OnecatStatus check_forward(const OnecatMoeExl3Desc* d) {
@@ -476,6 +811,131 @@ OnecatStatus check_forward(const OnecatMoeExl3Desc* d) {
     return fail("onecat_moe_exl3_forward: uniform_k2 must be 0 or 2..5");
   }
   return ONECAT_OK;
+}
+
+bool forward_ptrs_ok(const OnecatMoeExl3Desc& d) {
+  return !(d.output == nullptr || d.hidden_states == nullptr || d.expert_ids == nullptr ||
+           d.expert_weights == nullptr || d.w1_trellis == nullptr ||
+           d.w3_trellis == nullptr || d.w2_trellis == nullptr ||
+           d.w13_offsets == nullptr || d.w2_offsets == nullptr ||
+           (d.uniform_k2 == 0 && (d.w13_k2 == nullptr || d.w2_k2 == nullptr)) ||
+           d.w1_suh == nullptr || d.w1_svh == nullptr || d.w3_suh == nullptr ||
+           d.w3_svh == nullptr || d.w2_suh == nullptr || d.w2_svh == nullptr);
+}
+
+// ---- grouped (prefill) host side ----
+
+constexpr int kMaxRouteExperts = 12288;  // route_count histogram: E * 4 B of smem
+
+template <int K2F, int MG>
+void launch_rows_t(const RowsArgs& g, bool two, cudaStream_t st) {
+  const dim3 grid(g.n / 32, two ? 2 * g.ne : g.ne, g.ksplit);
+  exl3_moe_rows_kernel<K2F, MG><<<grid, kWarps * 32, 0, st>>>(g);
+}
+
+template <int MG>
+OnecatStatus launch_rows_mg(const RowsArgs& g, int uniform_k2, bool two,
+                            cudaStream_t st) {
+  switch (uniform_k2) {
+    case 0: launch_rows_t<0, MG>(g, two, st); break;
+    case 2: launch_rows_t<2, MG>(g, two, st); break;
+    case 3: launch_rows_t<3, MG>(g, two, st); break;
+    case 4: launch_rows_t<4, MG>(g, two, st); break;
+    case 5: launch_rows_t<5, MG>(g, two, st); break;
+    default: return fail("exl3 rows: uniform_k2 must be 0 or 2..5");
+  }
+  return onecat::sm70::check_kernel_launch("exl3_moe_rows");
+}
+
+// Groups of 8 rows per decoded tile, from the mean rows per expert. Any MG
+// gives the same bits (rows are independent); it only trades registers
+// (occupancy) against re-decoding the tiles for experts with more rows.
+OnecatStatus launch_rows(const RowsArgs& g, int uniform_k2, int rows, bool two,
+                         cudaStream_t st) {
+  const int mean = (rows + g.ne - 1) / g.ne;
+  if (mean <= 16) return launch_rows_mg<2>(g, uniform_k2, two, st);
+  if (mean <= 32) return launch_rows_mg<4>(g, uniform_k2, two, st);
+  return launch_rows_mg<8>(g, uniform_k2, two, st);
+}
+
+// Index arrays at the head of the workspace, sized for all S slots.
+struct GroupedIdx {
+  size_t offs, slot_row, row_slot, row_expert, total;
+};
+
+GroupedIdx grouped_index_layout(size_t S, size_t E) {
+  GroupedIdx g{};
+  size_t off = 0;
+  g.offs = off;       off += align256((E + 1) * sizeof(int32_t));
+  g.slot_row = off;   off += align256(S * sizeof(int32_t));
+  g.row_slot = off;   off += align256(S * sizeof(int32_t));
+  g.row_expert = off; off += align256(S * sizeof(int32_t));
+  g.total = off;
+  return g;
+}
+
+// Rows that fit in `bytes` (rows_layout pads each of its 6 arrays by < 256 B).
+size_t rows_capacity(size_t bytes, size_t H, size_t I, size_t Z) {
+  const size_t per_row = 2 * H * sizeof(half) + 2 * Z * I * sizeof(float) +
+                         I * sizeof(half) + Z * H * sizeof(float);
+  return bytes > 6 * 256 ? (bytes - 6 * 256) / per_row : 0;
+}
+
+bool stream_capturing(cudaStream_t cs) {
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  return cudaStreamIsCapturing(cs, &cap) == cudaSuccess &&
+         cap != cudaStreamCaptureStatusNone;
+}
+
+// Tokens t0 .. t0 + nt - 1 whose L local rows are already routed into gx.
+OnecatStatus grouped_run(const OnecatMoeExl3Desc& d, int t0, int nt, int L,
+                         const int32_t* offs, const int32_t* slot_row,
+                         const int32_t* row_slot, const int32_t* row_expert,
+                         char* rws, cudaStream_t cs) {
+  const int H = d.hidden_size, I = d.intermediate_size, top_k = d.top_k;
+  const int32_t* eid = d.expert_ids + static_cast<int64_t>(t0) * top_k;
+  const FwdLayout R = rows_layout(static_cast<size_t>(L), H, I, d.ksplit);
+  half* xg = reinterpret_cast<half*>(rws + R.xg);
+  half* xu = reinterpret_cast<half*>(rws + R.xu);
+  float* yg = reinterpret_cast<float*>(rws + R.yg);
+  float* yu = reinterpret_cast<float*>(rws + R.yu);
+  half* hb = reinterpret_cast<half*>(rws + R.h);
+  float* yd = reinterpret_cast<float*>(rws + R.yd);
+  OnecatStatus st;
+  if (L > 0) {
+    exl3_moe_pre_rows_kernel<<<dim3(glue_blocks(H), L), kGlueWarps * 32, 0, cs>>>(
+        static_cast<const half*>(d.hidden_states) + static_cast<int64_t>(t0) * H, row_slot,
+        row_expert, static_cast<const half*>(d.w1_suh), static_cast<const half*>(d.w3_suh),
+        xg, xu, H, top_k);
+    if ((st = onecat::sm70::check_kernel_launch("exl3_moe_pre_rows")) != ONECAT_OK) return st;
+    RowsArgs g{};
+    g.a = Proj{static_cast<const uint32_t*>(d.w1_trellis), d.w13_offsets, d.w13_k2, xg, yg};
+    g.b = Proj{static_cast<const uint32_t*>(d.w3_trellis), d.w13_offsets, d.w13_k2, xu, yu};
+    g.offs = offs;
+    g.ne = d.num_experts;
+    g.k = H;
+    g.n = I;
+    g.ksplit = d.ksplit;
+    g.split_stride = static_cast<int64_t>(L) * I;
+    if ((st = launch_rows(g, d.uniform_k2, L, true, cs)) != ONECAT_OK) return st;
+    exl3_moe_mid_rows_kernel<<<dim3(glue_blocks(I), L), kGlueWarps * 32, 0, cs>>>(
+        yg, yu, row_expert, static_cast<const half*>(d.w1_svh),
+        static_cast<const half*>(d.w3_svh), static_cast<const half*>(d.w2_suh), hb, I,
+        d.swiglu_limit, d.ksplit, g.split_stride);
+    if ((st = onecat::sm70::check_kernel_launch("exl3_moe_mid_rows")) != ONECAT_OK) return st;
+    g.a = Proj{static_cast<const uint32_t*>(d.w2_trellis), d.w2_offsets, d.w2_k2, hb, yd};
+    g.b = g.a;
+    g.k = I;
+    g.n = H;
+    g.split_stride = static_cast<int64_t>(L) * H;
+    if ((st = launch_rows(g, d.uniform_k2, L, false, cs)) != ONECAT_OK) return st;
+  }
+  // L == 0: every slot_row is -1 and the post writes zeros.
+  exl3_moe_post_rows_kernel<<<dim3(glue_blocks(H), nt), kGlueWarps * 32, 0, cs>>>(
+      yd, eid, slot_row, d.expert_weights + static_cast<int64_t>(t0) * top_k,
+      static_cast<const half*>(d.w2_svh), d.output + static_cast<int64_t>(t0) * H, H, top_k,
+      d.ksplit, static_cast<int64_t>(L) * H);
+  return onecat::sm70::check_kernel_launch("exl3_moe_post_rows");
 }
 
 }  // namespace
@@ -537,15 +997,7 @@ extern "C" OnecatStatus onecat_moe_exl3_forward(OnecatSession sess,
   if (st != ONECAT_OK) return st;
   const OnecatMoeExl3Desc& d = *desc;
   if (d.num_tokens == 0) return ONECAT_OK;
-  if (d.output == nullptr || d.hidden_states == nullptr || d.expert_ids == nullptr ||
-      d.expert_weights == nullptr || d.w1_trellis == nullptr ||
-      d.w3_trellis == nullptr || d.w2_trellis == nullptr ||
-      d.w13_offsets == nullptr || d.w2_offsets == nullptr ||
-      (d.uniform_k2 == 0 && (d.w13_k2 == nullptr || d.w2_k2 == nullptr)) ||
-      d.w1_suh == nullptr || d.w1_svh == nullptr || d.w3_suh == nullptr ||
-      d.w3_svh == nullptr || d.w2_suh == nullptr || d.w2_svh == nullptr) {
-    return fail("onecat_moe_exl3_forward: null pointer");
-  }
+  if (!forward_ptrs_ok(d)) return fail("onecat_moe_exl3_forward: null pointer");
   const FwdLayout L = forward_layout(d);
   if (d.workspace == nullptr || d.workspace_bytes < L.total) {
     return fail("onecat_moe_exl3_forward: workspace too small");
@@ -606,4 +1058,88 @@ extern "C" OnecatStatus onecat_moe_exl3_forward(OnecatSession sess,
       yd, d.expert_ids, d.expert_weights, static_cast<const half*>(d.w2_svh),
       d.output, H, d.top_k, d.ksplit, g.split_stride);
   return onecat::sm70::check_kernel_launch("exl3_moe_post");
+}
+
+// Grouped prefill path (same desc, same output). Routes the slots into
+// expert-major compact rows on the device, reads the row count back (one
+// stream sync per token range, so NOT graph capturable: refused while the
+// stream is capturing), then runs the rows GEMMs. A token range whose rows do
+// not fit the workspace is halved until it does.
+extern "C" OnecatStatus onecat_moe_exl3_grouped_workspace_size(
+    const OnecatMoeExl3Desc* desc, size_t* out_bytes) {
+  if (out_bytes == nullptr) {
+    return fail("onecat_moe_exl3_grouped_workspace_size: null out");
+  }
+  const OnecatStatus st = check_forward(desc);
+  if (st != ONECAT_OK) return st;
+  const size_t S = static_cast<size_t>(desc->num_tokens) * desc->top_k;
+  *out_bytes = grouped_index_layout(S, desc->num_experts).total +
+               rows_layout(S, desc->hidden_size, desc->intermediate_size, desc->ksplit).total;
+  return ONECAT_OK;
+}
+
+extern "C" OnecatStatus onecat_moe_exl3_forward_grouped(OnecatSession sess,
+                                                        const OnecatMoeExl3Desc* desc,
+                                                        OnecatStream stream) {
+  OnecatStatus st = check_forward(desc);
+  if (st != ONECAT_OK) return st;
+  const OnecatMoeExl3Desc& d = *desc;
+  if (d.num_tokens == 0) return ONECAT_OK;
+  if (!forward_ptrs_ok(d)) return fail("onecat_moe_exl3_forward_grouped: null pointer");
+  const int E = d.num_experts, H = d.hidden_size, I = d.intermediate_size;
+  if (E > kMaxRouteExperts || 2 * E > kMaxGridY) {
+    return fail("onecat_moe_exl3_forward_grouped: too many experts");
+  }
+  if ((st = check_gemm_shape(H, I, d.ksplit, 1, true)) != ONECAT_OK) return st;
+  if ((st = check_gemm_shape(I, H, d.ksplit, 1, false)) != ONECAT_OK) return st;
+  const size_t S_all = static_cast<size_t>(d.num_tokens) * d.top_k;
+  const GroupedIdx gx = grouped_index_layout(S_all, E);
+  if (d.workspace == nullptr || d.workspace_bytes < gx.total) {
+    return fail("onecat_moe_exl3_forward_grouped: workspace too small");
+  }
+  const size_t cap = rows_capacity(d.workspace_bytes - gx.total, H, I, d.ksplit);
+  if (cap < static_cast<size_t>(d.top_k)) {
+    return fail("onecat_moe_exl3_forward_grouped: workspace too small for one token");
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_moe_exl3_forward_grouped");
+  }
+  const cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  if (stream_capturing(cs)) {
+    onecat::detail::set_last_error(
+        "onecat_moe_exl3_forward_grouped: syncs the stream, not capturable");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  char* ws = static_cast<char*>(d.workspace);
+  int32_t* offs = reinterpret_cast<int32_t*>(ws + gx.offs);
+  int32_t* slot_row = reinterpret_cast<int32_t*>(ws + gx.slot_row);
+  int32_t* row_slot = reinterpret_cast<int32_t*>(ws + gx.row_slot);
+  int32_t* row_expert = reinterpret_cast<int32_t*>(ws + gx.row_expert);
+  char* rws = ws + gx.total;
+  int t0 = 0, nt = std::min(d.num_tokens, kMaxGridY);  // post_rows: grid y = tokens
+  while (t0 < d.num_tokens) {
+    nt = std::min(nt, d.num_tokens - t0);
+    const int S = nt * d.top_k;
+    const int32_t* eid = d.expert_ids + static_cast<int64_t>(t0) * d.top_k;
+    exl3_route_count_kernel<<<1, kRouteThreads, E * sizeof(int32_t), cs>>>(eid, S, E, offs,
+                                                                          slot_row);
+    if ((st = onecat::sm70::check_kernel_launch("exl3_route_count")) != ONECAT_OK) return st;
+    exl3_route_scatter_kernel<<<E, 32, 0, cs>>>(eid, S, offs, row_slot, row_expert, slot_row);
+    if ((st = onecat::sm70::check_kernel_launch("exl3_route_scatter")) != ONECAT_OK) return st;
+    int32_t L = 0;
+    ONECAT_CUDA_CHECK(cudaMemcpyAsync(&L, offs + E, sizeof(int32_t), cudaMemcpyDeviceToHost, cs));
+    ONECAT_CUDA_CHECK(cudaStreamSynchronize(cs));
+    if (L < 0 || static_cast<size_t>(L) > cap || L > kMaxGridY) {
+      if (nt == 1) return fail("onecat_moe_exl3_forward_grouped: rows do not fit");
+      nt = (nt + 1) / 2;  // same ids, fewer tokens: route again
+      continue;
+    }
+    if ((st = grouped_run(d, t0, nt, L, offs, slot_row, row_slot, row_expert, rws, cs)) !=
+        ONECAT_OK) {
+      return st;
+    }
+    t0 += nt;
+  }
+  return ONECAT_OK;
 }

@@ -7630,6 +7630,15 @@ unsafe extern "C" {
         desc: *const OnecatMoeExl3Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_grouped_workspace_size(
+        desc: *const OnecatMoeExl3Desc,
+        out_bytes: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward_grouped(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_dequant_exl3_to_fp16(
         desc: *const OnecatDequantExl3Desc,
         stream: OnecatStream,
