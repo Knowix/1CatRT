@@ -974,6 +974,17 @@ impl Comm {
         Ok((mode, pos, aborted != 0))
     }
 
+    /// Switch-aware hierarchical TP4 AllReduce status:
+    /// `(mode, exact, position, aborted)`; mode 0 = off (flat path),
+    /// 1 = level 2 via pinned host RAM, 2 = level 2 via cross-switch P2P.
+    pub fn hier_status(&self) -> Result<(i32, bool, i32, bool)> {
+        let (mut mode, mut exact, mut pos, mut aborted) = (0i32, 0i32, -1i32, 0u32);
+        check(unsafe {
+            ffi::onecat_comm_hier_status(self.raw, &mut mode, &mut exact, &mut pos, &mut aborted)
+        })?;
+        Ok((mode, exact != 0, pos, aborted != 0))
+    }
+
     /// # Safety
     /// `send_buf` and `recv_buf` must point to valid device buffers of `count` elements of `dtype`.
     pub unsafe fn all_reduce(

@@ -77,6 +77,7 @@ pub(super) fn rank_worker_main(
         return;
     }
     ops_comm::hier_gather_log(ctx.comm.as_ref(), rank, "start");
+    ops_comm::hier_log(ctx.comm.as_ref(), rank, "start");
 
     let primary_stream = ctx.sess.compute_stream();
     let mut main_restricted: Option<SmPartition> = None;
@@ -107,8 +108,10 @@ pub(super) fn rank_worker_main(
 
     let mut cmd_pacer = super::single_node_dispatch::WorkerCmdPacer::new(world_size > 1);
     let mut hier_gather_beat = std::time::Instant::now();
+    let mut hier_beat = std::time::Instant::now();
     while let Ok(cmd) = cmd_pacer.recv(&cmd_rx) {
         ops_comm::hier_gather_heartbeat(ctx.comm.as_ref(), rank, &mut hier_gather_beat);
+        ops_comm::hier_heartbeat(ctx.comm.as_ref(), rank, &mut hier_beat);
         match cmd {
             WorkerCmd::Adapter(update) => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
@@ -242,6 +245,7 @@ pub(super) fn rank_worker_main(
                 };
                 let res =
                     res.and_then(|r| ops_comm::hier_gather_check(ctx.comm.as_ref()).map(|()| r));
+                let res = res.and_then(|r| ops_comm::hier_check(ctx.comm.as_ref()).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -265,6 +269,7 @@ pub(super) fn rank_worker_main(
                 };
                 let res =
                     res.and_then(|r| ops_comm::hier_gather_check(ctx.comm.as_ref()).map(|()| r));
+                let res = res.and_then(|r| ops_comm::hier_check(ctx.comm.as_ref()).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -288,6 +293,7 @@ pub(super) fn rank_worker_main(
                 };
                 let res =
                     res.and_then(|r| ops_comm::hier_gather_check(ctx.comm.as_ref()).map(|()| r));
+                let res = res.and_then(|r| ops_comm::hier_check(ctx.comm.as_ref()).map(|()| r));
                 // Drop `Arc<MtpRoundDispatch>` before waking coordinator so the final rank
                 // recycles the 32-512 KiB `block_table` buffer strictly before next `schedule_next()`.
                 drop(dispatch);
@@ -343,6 +349,7 @@ pub(super) fn rank_worker_main(
         }
     }
     ops_comm::hier_gather_log(ctx.comm.as_ref(), rank, "end");
+    ops_comm::hier_log(ctx.comm.as_ref(), rank, "end");
 }
 
 fn execute_rank_embed_chunk(
