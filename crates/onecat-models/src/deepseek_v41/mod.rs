@@ -20,6 +20,7 @@ mod dspark;
 mod dspark_load;
 mod embed_vp;
 mod engram;
+mod engram_dump;
 mod engram_host;
 mod engram_io;
 mod engram_peer;
@@ -43,6 +44,8 @@ mod weights;
 mod dense_gpu_check;
 #[cfg(test)]
 mod engram_tests;
+#[cfg(test)]
+mod engram_v9c_check;
 #[cfg(test)]
 mod exl3_gpu_check;
 #[cfg(test)]

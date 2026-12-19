@@ -299,7 +299,7 @@ impl DeepseekV41Rank {
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
             if let Some(engram) = &layer.engram {
                 debug_assert!(!attn_mhc_precomputed);
-                self.run_engram(sess, comm, engram, num_tokens, stream)?;
+                self.run_engram(sess, comm, engram, layer.global_id, num_tokens, stream)?;
             }
 
             // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
@@ -484,6 +484,8 @@ impl ModelRunner for DeepseekV41Rank {
         // Diagnostic captures record the step's first token ids / positions (no-op unless armed).
         super::diag_capture::note_step(self.rank, &input.token_ids, &input.positions);
         self.step_io.validate_step(input)?;
+        // V9c-s dump (diagnostic): no-op unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set.
+        super::engram_dump::note_step(self.rank, input);
         self.step_image_runs.clear();
         if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
             let mut run_start = 0i32;
@@ -520,6 +522,8 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
+        super::engram_dump::note_graph_capture();
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
