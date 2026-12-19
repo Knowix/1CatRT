@@ -48,7 +48,8 @@ PYEOF
 prep(){
   [ -z "$(git -C $W status --porcelain)" ] || { say "prep: $W has uncommitted files"; exit 2; }
   git -C $W rev-parse HEAD > $AB/pushed.sha
-  git -C $W rev-parse HEAD^1 > $AB/pushed-pre.sha
+  # pre-merge tree = first parent of the newest merge of optb/m4 into this branch (the optb/integ commit merged)
+  git -C $W rev-parse "$(git -C $W rev-list --merges -n1 HEAD)^1" > $AB/pushed-pre.sha
   mirror all $AB_PROMPTS
   for k in $AB_PROMPTS; do mirror $k $k; done
   say "prep: merged tree $W at $(cat $AB/pushed.sha) (pre-merge parent $(cat $AB/pushed-pre.sha)); evalh.py $(sha256sum < $EVAL/evalh.py | cut -c1-16); prompts: $AB_PROMPTS"
