@@ -63,7 +63,7 @@ V9c-s in-situ dump). Each step's launch line prints all `ONECAT_*` variables; th
 hooks are inert when unset, and the load fails if a dump variable is set while graphs are on
 (`deepseek_v41/diag_capture.rs`).
 
-## Amendment 3 (2026-12-19, CHECKPOINT-8 section 1): GRAPHS=1 and ONECAT_DSV41_HOSTGAP=1
+## Amendment 3 (2026-12-19, CHECKPOINT-8 section 1): GRAPHS=1 and ONECAT_DSV41_HOSTGAP=1 - graphs part withdrawn, see "Amendment 3, revised"
 
 The "fast configuration": CUDA graphs on and the Engram host fetch hidden between decode steps. Code: optb/integ
 0f0bd3261 fast-forwarded to f42822c16 (the merge of optb/decode-hostgap 111cd11e6; 6 files, +71/-9, all in
@@ -109,3 +109,25 @@ prompt len16376-g16 = v1b-r3 and A3-5; A3-5 the crossing prompt eager. Results: 
 Under this amendment: V1a is re-established by FC-1, V2 is replaced by G-a and G-b, V7 / V1b / V4 are re-run as
 A3-3 / A3-4 / A3-1, every other M3 result stands. V1c, V5 and V6 run once after adoption; V5 runs all arms eager
 (GRAPHS=0, 16,384 context). Graphs equal eager up to 65,967 tokens; V1c at 249,870 tokens has no eager reference.
+
+## Amendment 3, revised (2026-12-19, CHECKPOINT-8 section 1 fall-back 3): host gap alone, GRAPHS back to 0
+
+The graphs part of amendment 3 failed its first run on a87123022 (stop rule of CHECKPOINT-8 section 1):
+- A3-1 (V4 run A, both settings on, `eval/runs/a3-v4a`) against `v4r-a`: 4,351 of 4,481 rows identical. Only the
+  greedy decode rows of the two prompts above 4,096 tokens differ: 19-long-8k from row 3 (context 7,591; 125 of
+  128 rows), 20-needle from row 4 (context 6,054; 5 of 9), max |dlogprob| 0.5625; tokens unchanged. Forced rows
+  616 of 616 and PPL rows 1,530 of 1,530 identical; 18 of 20 prompts fully identical.
+- Bisect A3-1b (graphs only, `ONECAT_DSV41_HOSTGAP=0`, `eval/runs/a3-v4a-gonly`): the same rows differ (max 0.5703),
+  so the cause is the graphs. A3-1 and A3-1b also differ from each other on prompt 19 from row 3 (4,357 of 4,481):
+  graph decode above 4,096 tokens is not reproducible run to run. The window gates G-a and G-b used prompts 01 and 03
+  only (under 4,096 tokens), where graphs are bit-identical.
+- Graphs stay off (the V2 verdict stands) and come back later as their own amendment with its own re-runs.
+
+What stays: `ONECAT_DSV41_HOSTGAP=1` (code f42822c16, 6 files in `deepseek_v41/`, no `csrc/` change).
+- Gate HG (perf window, QUIET on): HG-off-p01 = v1a-p01; HG-on = HG-off on prompts 01 and 03, 48 of 48 each;
+  hostgap=true logged on 4 of 4 ranks (`perf/runlist.log` lines 277, 304, 357, 362).
+- Speed (same window, 6 samples per arm and tier): TPOT 40.88 -> 40.73 ms at 512 and 41.02 -> 40.89 ms at 3,968
+  (median, -0.3 % / -0.4 %), ranges overlap: within noise, no measured gain (`perf/runlist.log`).
+- Runs on this commit (`m3/a3/a3-runlist.sh MODE=hg`): V4 run A = v4r-a on 4,481 of 4,481 rows; V7 sweep (pass 2 =
+  pass 1 on 104 lengths, finite, pass 1 = v7-sweep at <= 4,096 tokens). pushed.sha moves only after both pass. V1b is
+  not repeated: chunks above 32 tokens already took the background path.
