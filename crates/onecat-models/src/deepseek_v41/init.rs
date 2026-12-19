@@ -30,6 +30,9 @@ use super::types::{
 use super::weights::{
     BoundStageLayers, StageKvTopology, bind_stage_layers, open_exl3_source, prepack_stage_weights,
 };
+use super::win_rings::{
+    WinRings, kv_bytes_per_phys_block, kv_floor_for, ring_charged_bytes, usable_kv_blocks_for,
+};
 use super::{DeepseekV41Rank, EngramChannel};
 use onecat_weights::official_dense::{Dsv41DenseSource, OfficialDenseSource};
 
@@ -725,11 +728,15 @@ impl DeepseekV41Rank {
         // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
         let prefix_snapshots_on =
             std::env::var("ONECAT_DSV41_PREFIX_SNAPSHOTS").map_or(true, |v| v.trim() != "0");
+        // DSpark reserve active: prefix slots leave one full context of KV, rings pooled (win_rings.rs).
+        let ring_pooled = drafter_reserve.total() > 0;
+        let bytes_per_phys_block = kv_bytes_per_phys_block(&comp_cache_ratios, block_size as usize);
+        let kv_floor = kv_floor_for(ring_pooled, plan, dcp_size, bytes_per_phys_block);
         let num_prefix_slots = prefix_snapshots_on as usize
             * resolve_dsv41_prefix_snapshot_slots(
                 plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
                 pre_ring_info.free_vram_bytes,
-                headroom_bytes,
+                headroom_bytes + kv_floor,
                 active_state_slots,
                 layers.len(),
                 num_c2_states,
@@ -741,30 +748,21 @@ impl DeepseekV41Rank {
             c2_partial_states.push(sess.alloc_zeroed(total_state_slots * 2 * 512 * 4, stream)?);
         }
         let win_ring_bytes_per_layer = total_state_slots * (DSV41_WIN_RING_LEN as usize) * 512 * 2;
-        let mut win_ring_caches = Vec::with_capacity(layers.len());
-        for _ in 0..layers.len() {
-            win_ring_caches.push(sess.alloc_zeroed(win_ring_bytes_per_layer, stream)?);
-        }
+        let ring_layers = layers.len();
+        let win_ring_caches = WinRings::alloc(
+            sess,
+            ring_layers,
+            win_ring_bytes_per_layer,
+            ring_pooled,
+            stream,
+        )?;
         vt.mark("prefix snapshot rings + c2 states");
 
-        // Per-physical-block INT8 compressed KV (512B + 32B scales = 544B/row) +
-        // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row.
-        let mut bytes_per_phys_block = 0usize;
-        for &r in &comp_cache_ratios {
-            let comp_bs = (block_size / r.max(1)) as usize;
-            bytes_per_phys_block += comp_bs * (512 + 8 * 4 + 128 + 2 * 4);
-        }
+        // Size INT8+DCP KV directly to actual post-load free VRAM (up to 2.25M blocks = 36M tokens),
+        // aligned to a multiple of `dcp_size` so all shards are balanced (`usable_kv_blocks_for`).
         let dev_info = device_query(sess.device_id())?;
         let avail_for_kv = dev_info.free_vram_bytes.saturating_sub(headroom_bytes);
-        let max_safe_phys = (avail_for_kv as usize)
-            .checked_div(bytes_per_phys_block)
-            .unwrap_or(65_536);
-        let max_safe_virt = max_safe_phys.saturating_sub(1).saturating_mul(dcp_size);
-        // Size INT8+DCP KV directly to actual post-load free VRAM (up to 2.25M blocks = 36M tokens),
-        // rather than clamping down to the conservative pre-load weight estimate.
-        let raw_usable_virt = max_safe_virt.min(2_250_000);
-        // Align usable virtual blocks to a multiple of `dcp_size` so all shards are balanced.
-        let usable_kv_blocks = (raw_usable_virt / dcp_size) * dcp_size;
+        let usable_kv_blocks = usable_kv_blocks_for(avail_for_kv, bytes_per_phys_block, dcp_size);
         info!(
             rank,
             free_mib = dev_info.free_vram_bytes >> 20,
@@ -774,6 +772,9 @@ impl DeepseekV41Rank {
             num_prefix_slots,
             active_state_slots,
             ring_mib_per_layer = win_ring_bytes_per_layer >> 20,
+            ring_charged_mib =
+                ring_charged_bytes(total_state_slots, ring_layers, ring_pooled) >> 20,
+            kv_floor_mib = kv_floor >> 20,
             usable_kv_blocks,
             "DeepSeek-V4.1 KV sizing (free after load - ONECAT_DSV41_KV_HEADROOM_MIB)"
         );

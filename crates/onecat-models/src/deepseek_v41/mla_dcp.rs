@@ -592,7 +592,7 @@ impl DeepseekV41Rank {
                         tp_comm,
                         &OnecatMlaDcpInt8AttnDesc {
                             q_fp16: q_chunk.as_ptr(),
-                            win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
+                            win_ring_fp16: self.win_ring_caches.ptr(layer.win_cache_slot),
                             kv_normed_fp16: kv_normed_ptr,
                             comp_cache_i8: comp_i8_ptr.as_ptr(),
                             comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
@@ -704,7 +704,7 @@ impl DeepseekV41Rank {
                 sess,
                 &OnecatMlaDcpInt8AttnDesc {
                     q_fp16: q_for_attn.as_ptr(),
-                    win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
+                    win_ring_fp16: self.win_ring_caches.ptr(layer.win_cache_slot),
                     kv_normed_fp16: kv_normed_ptr,
                     comp_cache_i8: comp_i8_ptr.as_ptr(),
                     comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
