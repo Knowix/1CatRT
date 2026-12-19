@@ -113,6 +113,17 @@ impl DeepseekV41Rank {
         let kv_lora_rank = wkv_0.out_features();
         let head_dim = kv_lora_rank; // 512
         let local_q_heads = (wq_b_0.out_features() / head_dim).max(1);
+        // The MLA decode/verify kernels (`onecat_attn_mla_dcp_int8`, its P2P and DSpark
+        // variants) process exactly one 16-head group per rank, i.e. 64 heads at TP4. Fail
+        // here with the real cause instead of an "invalid args" during CUDA Graph capture.
+        if local_q_heads != 16 {
+            bail!(
+                "DeepseekV41Rank: {local_q_heads} local query heads at tp={tp_size} (wq_b out={}); \
+                 the SM70 MLA attention kernels require exactly 16 per rank, so DeepSeek-V4.1 \
+                 runs only at TP4 (PP x TP4 for pipeline parallelism)",
+                wq_b_0.out_features()
+            );
+        }
         let hc_count = (hc_fn_0.in_features() / hidden_size).max(1);
         let wo_a_in_dim = wo_a_0.in_features();
         let wo_a_out_dim = wo_a_0.out_features();
