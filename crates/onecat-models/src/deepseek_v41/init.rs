@@ -704,6 +704,16 @@ impl DeepseekV41Rank {
             } else {
                 2_147_483_648
             });
+        // `ONECAT_DSV41_DETERMINISTIC_TOPK=1`: the indexer's local top-k never takes the multi-CTA path (rows <= 32,
+        // score stride > 4096), whose above-pivot output order depends on CTA scheduling. Default: off.
+        let idx_topk_flags: i32 = if std::env::var("ONECAT_DSV41_DETERMINISTIC_TOPK")
+            .map_or(false, |v| v.trim() == "1")
+        {
+            1 // ONECAT_MLA_TOPK_FLAG_DETERMINISTIC (ops_attention_mla.h)
+        } else {
+            0
+        };
+        info!(rank, idx_topk_flags, "DeepSeek-V4.1 indexer top-k flags (ONECAT_DSV41_DETERMINISTIC_TOPK)");
         let pre_ring_info = device_query(sess.device_id())?;
         // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
         // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
@@ -948,6 +958,7 @@ impl DeepseekV41Rank {
             d_idx_blk_max,
             d_idx_owned_lb,
             d_idx_owned_counts,
+            idx_topk_flags,
             d_idx_pairs_local,
             d_idx_pairs_ag,
             d_idx_topk,

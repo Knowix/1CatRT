@@ -35,3 +35,22 @@ sent while the engine was still in prefill (DSV41 VRAM "periodic" step=256 at 07
 onecat serve --request-timeout-s defaults to 600 s; eager prefill runs ~99 tok/s, so 66K needs ~670 s. No engine error,
 no non-finite value. The launcher now passes --request-timeout-s REQ_TIMEOUT_S, and m3-config.env sets 7200 s (V1c
 stops at 90 min by B.3). Server-side timeout only: no model, memory or numerical setting changes.
+
+## Amendment 2 (2026-12-19, CHECKPOINT-5 A2): ONECAT_DSV41_DETERMINISTIC_TOPK=1
+
+V4 (i) failed past 4,096 tokens of context (4,307 of 4,481 rows identical; prompts 19 and 20 differ). Diagnosis on
+the diag branch optb/diag-4k (5eaac3421, fb3bd987c; never merged), CHECKPOINT-5 A1:
+- Op: the indexer's local top-k (`onecat_attn_mla_index_topk_local`, `mla_indexer_topk.cu`). For decode-sized
+  batches (rows <= 32) and a score stride above 4,096 it runs the 3-launch multi-CTA path
+  (`mla_indexer_topk_mcta.cuh`, 20 CTAs per row). Its emit kernel gives the above-pivot entries their output slots
+  with `idx_warp_alloc`, a global atomicAdd on `meta[5]`, so the order of the local (score, id) pairs depends on CTA
+  scheduling. With DCP 4 the pairs are all-gathered and the exact merge takes tied entries in input order, so the
+  selected set changes when the 512th score is tied. The score stride equals the compressed length on the ratio-1
+  layers 20-39, so the switch happens exactly past 4,096 tokens.
+- Class and set D: see the M3 report (A1).
+
+This amendment adds `OnecatMlaTopkLocalDesc.flags` (C ABI, appended; 0 = the old behaviour) with
+`ONECAT_MLA_TOPK_FLAG_DETERMINISTIC`, which keeps the single-CTA kernels (fixed scan order). The engine sets it on
+every indexer top-k call when `ONECAT_DSV41_DETERMINISTIC_TOPK=1` is in the environment at load and logs the value per
+rank ("indexer top-k flags"). m3-config.env sets it. Not read in any kernel; no other numerical or memory change.
+Re-runs (CHECKPOINT-5 A2): set D, V4 (A and B), the carry-over check against the old V4-A, V1b, and the speed cost.

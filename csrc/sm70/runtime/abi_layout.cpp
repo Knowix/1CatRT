@@ -1153,6 +1153,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMlaTopkLocalDesc, max_owned_blocks), ONECAT_ABI_FIELD(OnecatMlaTopkLocalDesc, page_size_comp),
     ONECAT_ABI_FIELD(OnecatMlaTopkLocalDesc, ratio), ONECAT_ABI_FIELD(OnecatMlaTopkLocalDesc, elem_group_size),
     ONECAT_ABI_FIELD(OnecatMlaTopkLocalDesc, num_cand_blocks), ONECAT_ABI_FIELD(OnecatMlaTopkLocalDesc, topk),
+    ONECAT_ABI_FIELD(OnecatMlaTopkLocalDesc, flags),
     ONECAT_ABI_SIZE(OnecatMlaTopkMergeDesc),
     ONECAT_ABI_FIELD(OnecatMlaTopkMergeDesc, gathered_pairs_u64), ONECAT_ABI_FIELD(OnecatMlaTopkMergeDesc, out_topk_i32),
     ONECAT_ABI_FIELD(OnecatMlaTopkMergeDesc, num_rows), ONECAT_ABI_FIELD(OnecatMlaTopkMergeDesc, dcp_size),

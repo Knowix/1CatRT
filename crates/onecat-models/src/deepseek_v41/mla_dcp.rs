@@ -393,6 +393,7 @@ impl DeepseekV41Rank {
                     page_size_comp,
                     ratio,
                     elem_group_size: 1,
+                    flags: self.idx_topk_flags,
                     num_cand_blocks: if use_cand_prune {
                         DSV41_CAND_TOPK_BLOCKS
                     } else {
@@ -457,6 +458,7 @@ impl DeepseekV41Rank {
                         page_size_comp,
                         ratio,
                         elem_group_size: 8,
+                        flags: self.idx_topk_flags,
                         num_cand_blocks: 0,
                         topk: DSV41_CAND_TOPK_BLOCKS,
                     },

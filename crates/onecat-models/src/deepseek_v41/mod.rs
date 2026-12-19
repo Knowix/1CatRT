@@ -196,6 +196,7 @@ pub struct DeepseekV41Rank {
     d_idx_blk_max: DeviceBuffer, // [idx_score_chunk_rows, idx_score_stride / 8] FP16
     d_idx_owned_lb: DeviceBuffer, // [max_batch, max_blocks_per_seq_cap] INT32
     d_idx_owned_counts: DeviceBuffer, // [max_batch] INT32
+    idx_topk_flags: i32, // OnecatMlaTopkLocalDesc::flags (ONECAT_DSV41_DETERMINISTIC_TOPK=1 -> DETERMINISTIC)
     d_idx_pairs_local: DeviceBuffer, // [idx_score_chunk_rows, 2048] UINT64
     d_idx_pairs_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, 2048] UINT64
     d_idx_topk: DeviceBuffer, // [max_tokens, 512] INT32

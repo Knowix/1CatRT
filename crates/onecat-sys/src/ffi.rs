@@ -5470,7 +5470,11 @@ pub struct OnecatMlaTopkLocalDesc {
     pub elem_group_size: i32,
     pub num_cand_blocks: i32,
     pub topk: i32,
+    pub flags: i32,
 }
+
+/// `OnecatMlaTopkLocalDesc::flags`: never take the multi-CTA local top-k (see ops_attention_mla.h).
+pub const ONECAT_MLA_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 
 impl Default for OnecatMlaTopkLocalDesc {
     fn default() -> Self {
@@ -5491,6 +5495,7 @@ impl Default for OnecatMlaTopkLocalDesc {
             elem_group_size: 1,
             num_cand_blocks: 0,
             topk: 512,
+            flags: 0,
         }
     }
 }

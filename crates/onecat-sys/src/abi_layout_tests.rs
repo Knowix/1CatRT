@@ -10341,6 +10341,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMlaTopkLocalDesc, topk),
     ),
     (
+        "OnecatMlaTopkLocalDesc",
+        Some("flags"),
+        offset_of!(ffi::OnecatMlaTopkLocalDesc, flags),
+    ),
+    (
         "OnecatMlaTopkMergeDesc",
         None,
         size_of::<ffi::OnecatMlaTopkMergeDesc>(),
