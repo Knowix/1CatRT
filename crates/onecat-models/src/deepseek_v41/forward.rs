@@ -450,6 +450,7 @@ impl ModelRunner for DeepseekV41Rank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.spec_phase_no_gap();
         match self.spec_map_step(input)? {
             Some(mapped) => self.spec_prepare_step(&mapped, stream),
             None => self.prepare_step_phys(input, stream),
@@ -492,6 +493,7 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.spec_phase_no_gap();
         let mapped = self.spec_map_step(input)?;
         let input = mapped.as_ref().unwrap_or(input);
         self.spec_graph_decode_replay(input, bucket_size, stream)?;
@@ -749,7 +751,7 @@ impl ModelRunner for DeepseekV41Rank {
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
-        self.spec_execute_sync(sess, comm, graph_cache, sync, stream)
+        self.spec_execute_sync_timed(sess, comm, graph_cache, sync, stream)
     }
 
     fn accel_profile(&self) -> Option<&AccelerationProfile> {

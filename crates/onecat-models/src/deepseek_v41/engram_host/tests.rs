@@ -176,3 +176,81 @@ fn fifo_queue_prevents_tp_desync_when_rank0_runs_next_microbatch_before_rank3() 
     assert!(st.pending.is_empty());
     assert_eq!(&st.rank_seq[..tp], [3, 3, 3, 3].as_slice());
 }
+
+fn verify_step(tokens: &[i32], pos: i32, slot: i32) -> StepInput {
+    let n = tokens.len() as i32;
+    let mut s = make_single_token_step(tokens[0], pos, slot);
+    s.token_ids = tokens.to_vec();
+    s.positions = (pos..pos + n).collect();
+    s.slot_mapping = vec![0; tokens.len()];
+    s.seq_lens = vec![pos + n];
+    s.query_start_loc = vec![0, n];
+    s.logit_token_indices = (0..n).collect();
+    s.num_tokens = n;
+    s.max_q_len = n;
+    s.max_kv_len = pos + n;
+    s
+}
+
+#[test]
+fn prewarm_rows_are_the_verify_steps_first_rows() {
+    let (host, _g) = make_synthetic_host("prewarm_ids");
+    let rb = host.codec.row_bytes();
+    // Two plain steps build slot 2's history, then a verify step [7, 9, 11] follows.
+    for (tok, pos) in [(3, 4), (5, 5)] {
+        let t = host
+            .start_fetch_for_step(0, 1, &make_single_token_step(tok, pos, 2), 1, false)
+            .unwrap();
+        read_ticket_bytes(&t);
+    }
+    let hist_before = host.cache.lock().unwrap().histories.clone();
+    let ids = host.first_row_ids(&[2], &[7]);
+    assert_eq!(ids.len(), DSV41_ENGRAM_HEADS);
+    // Read-only: histories and the ticket queue are untouched.
+    assert_eq!(host.cache.lock().unwrap().histories, hist_before);
+    let mut warm = vec![0u8; ids.len() * rb];
+    fill_engram_rows_cached(
+        &host.pread_pool,
+        &host.ram_cache,
+        &host.ram_pool,
+        &host.rows,
+        &ids,
+        &mut warm,
+    )
+    .unwrap();
+    let t = host
+        .start_fetch_for_step(0, 1, &verify_step(&[7, 9, 11], 6, 2), 3, false)
+        .unwrap();
+    let step_rows = read_ticket_bytes(&t);
+    assert_eq!(&step_rows[..DSV41_ENGRAM_HEADS * rb], &warm[..]);
+    // Out-of-range slots are skipped; an unknown token hashes as the pad id, as in a step.
+    assert!(host.first_row_ids(&[-1, 99], &[7, 7]).is_empty());
+    assert_eq!(host.first_row_ids(&[2], &[1000]).len(), DSV41_ENGRAM_HEADS);
+}
+
+#[test]
+fn warm_rows_fill_the_ram_cache_only() {
+    let (host, _g) = make_synthetic_host("prewarm_cache");
+    let ids = host.first_row_ids(&[4], &[6]);
+    assert!(
+        ids.iter()
+            .all(|&r| host.ram_cache.lock().unwrap().get(r).is_none())
+    );
+    warm_engram_rows(
+        &host.pread_pool,
+        &host.ram_cache,
+        &host.ram_pool,
+        &host.rows,
+        &ids,
+    )
+    .unwrap();
+    let cache = host.ram_cache.lock().unwrap();
+    for &r in &ids {
+        let row = cache.get(r).unwrap();
+        assert_eq!(&row[..8], &r.to_le_bytes());
+    }
+    drop(cache);
+    let guard = host.cache.lock().unwrap();
+    assert!(guard.pending.is_empty());
+    assert_eq!(guard.rank_seq, [0u64; 8]);
+}

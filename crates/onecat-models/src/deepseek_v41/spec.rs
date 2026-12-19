@@ -36,6 +36,7 @@ use crate::{ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 use super::DeepseekV41Rank;
 use super::spec_graph::{ENV_SPEC_GRAPHS, SpecGraphState, parse_spec_graphs};
 use super::spec_phase::{ENV_SPEC_PHASES, Phase, PhaseTimer};
+use super::spec_prefetch::{ENV_SPEC_ENGRAM_PREFETCH, parse_engram_prefetch};
 use super::types::{DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K};
 
 pub const ENV_SPEC: &str = "ONECAT_DSV41_SPEC";
@@ -464,6 +465,8 @@ pub struct Dsv41Spec {
     pub graphs: Option<SpecGraphState>,
     /// `ONECAT_DSV41_SPEC_PHASES=1`: per-phase round time (`spec_phase.rs`); off by default.
     pub phases: PhaseTimer,
+    /// `ONECAT_DSV41_SPEC_ENGRAM_PREFETCH=1` (`spec_prefetch.rs`); off by default.
+    pub engram_prefetch: bool,
 }
 
 impl Dsv41Spec {
@@ -527,6 +530,7 @@ impl Dsv41Spec {
         }
         let graphs = (graphs_on && cudagraph).then(SpecGraphState::default);
         let phases = PhaseTimer::parse(get(ENV_SPEC_PHASES).as_deref())?;
+        let engram_prefetch = parse_engram_prefetch(get(ENV_SPEC_ENGRAM_PREFETCH).as_deref())?;
         let slots = SpecSlots::new(max_batch, cfg.k, num_prefix_slots);
         let ngram = NgramLookupDrafter::new(cfg.k, max_batch, max_batch + 2);
         if rank == 0 {
@@ -540,6 +544,7 @@ impl Dsv41Spec {
                 drafter = ?cfg.mode,
                 graphs = graphs.is_some(),
                 phases = phases.on(),
+                engram_prefetch,
                 "DSV41 speculative decoding ON (greedy verify)"
             );
         }
@@ -553,6 +558,7 @@ impl Dsv41Spec {
             pending_prefill_ctx: None,
             graphs,
             phases,
+            engram_prefetch,
         }))
     }
 

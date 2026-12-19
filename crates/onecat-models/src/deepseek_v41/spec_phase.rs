@@ -12,15 +12,25 @@
 //               only) so the span covers the GPU work and not just the enqueue;
 // - finish:     the c2 snapshot, the greedy argmax (with its TP gather) and the tokens D2H.
 //
-// The spans sum to the round time of `mean_round_ms`. Comm inside the verify forward is not split
-// out: the collectives run inside the captured verify graph and `onecat_ops` has no event timer.
-// With the timer off every hook is one branch on a `bool` and no extra sync is issued.
+// The five spans sum to the round time of `mean_round_ms` (`total=`). Two more spans cover the time
+// between rounds, attributed to the kind of the round before them:
+//
+// - sync: `execute_mtp_sync` of that round (slot hand-over, c2 + Engram commit, the drafter ctx
+//         commit graph or its eager twin), ended by one extra stream sync (timer on only);
+// - gap:  the rest of the time from the end of that round to the start of the next one (engine
+//         and scheduler). A normal (prefill / decode) step in between drops the gap.
+//
+// Comm inside the verify forward is not split out: the collectives run inside the captured verify
+// graph and `onecat_ops` has no event timer. With the timer off every hook is one branch on a
+// `bool` and no extra sync is issued.
 
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use onecat_ops::OnecatStream;
 use onecat_ops::mem as ops_mem;
+use onecat_ops::{Comm, GraphCache, OnecatStream, Session};
+
+use crate::MtpSyncInput;
 
 use super::DeepseekV41Rank;
 
@@ -33,18 +43,36 @@ pub enum Phase {
     HostMid = 2,
     VerifyFwd = 3,
     Finish = 4,
+    Sync = 5,
+    Gap = 6,
 }
 
-pub const NUM_PHASES: usize = 5;
-const PHASE_NAMES: [&str; NUM_PHASES] = ["host_pre", "draft", "host_mid", "verify_fwd", "finish"];
+/// Spans inside a round (`total=` sums these).
+pub const ROUND_PHASES: usize = 5;
+pub const NUM_PHASES: usize = 7;
+const PHASE_NAMES: [&str; NUM_PHASES] = [
+    "host_pre",
+    "draft",
+    "host_mid",
+    "verify_fwd",
+    "finish",
+    "sync",
+    "gap",
+];
 
-/// Sums of the phase spans per round kind (`[eager, graph]`).
+/// Sums and counts of the phase spans per round kind (`[eager, graph]`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PhaseTimer {
     on: bool,
     last: Option<Instant>,
     sums_ms: [[f64; NUM_PHASES]; 2],
+    counts: [[u64; NUM_PHASES]; 2],
     rounds: [u64; 2],
+    /// Kind and end time of the last counted round, until the next round starts (gap).
+    after_round: Option<(bool, Instant)>,
+    /// Sync time spent since that round ended (taken out of the gap).
+    sync_since_ms: f64,
+    sync_t0: Option<Instant>,
 }
 
 impl PhaseTimer {
@@ -66,12 +94,21 @@ impl PhaseTimer {
         self.on
     }
 
-    /// Starts a round (the first span begins now).
+    /// Starts a round (the first span begins now) and closes the gap after the previous one.
     #[inline]
     pub fn start(&mut self) {
         if self.on {
-            self.last = Some(Instant::now());
+            self.start_at(Instant::now());
         }
+    }
+
+    fn start_at(&mut self, now: Instant) {
+        if let Some((graph, t)) = self.after_round.take() {
+            let gap = ((now - t).as_secs_f64() * 1e3 - self.sync_since_ms).max(0.0);
+            self.add_ms(Phase::Gap, graph, gap);
+        }
+        self.sync_since_ms = 0.0;
+        self.last = Some(now);
     }
 
     /// Closes the span of `p` (from the previous mark or the start) and opens the next one.
@@ -87,27 +124,61 @@ impl PhaseTimer {
     /// Ends a started round (counts it); a round that failed midway is never counted.
     #[inline]
     pub fn end_round(&mut self, graph: bool) {
-        if self.last.take().is_some() {
+        if let Some(t) = self.last.take() {
             self.rounds[usize::from(graph)] += 1;
+            self.after_round = Some((graph, t));
+            self.sync_since_ms = 0.0;
         }
     }
 
+    #[inline]
+    pub fn sync_start(&mut self) {
+        if self.on {
+            self.sync_t0 = Some(Instant::now());
+        }
+    }
+
+    /// Closes a sync span; it counts for the kind of the round it follows (none yet: dropped).
+    #[inline]
+    pub fn sync_end(&mut self) {
+        if let Some(t0) = self.sync_t0.take() {
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            if let Some((graph, _)) = self.after_round {
+                self.add_ms(Phase::Sync, graph, ms);
+                self.sync_since_ms += ms;
+            }
+        }
+    }
+
+    /// A normal step ran: the time since the last round is no gap between two rounds.
+    #[inline]
+    pub fn no_gap(&mut self) {
+        self.after_round = None;
+        self.sync_since_ms = 0.0;
+    }
+
     pub fn add_ms(&mut self, p: Phase, graph: bool, ms: f64) {
-        self.sums_ms[usize::from(graph)][p as usize] += ms;
+        let (k, i) = (usize::from(graph), p as usize);
+        self.sums_ms[k][i] += ms;
+        self.counts[k][i] += 1;
     }
 
     pub fn rounds(&self, graph: bool) -> u64 {
         self.rounds[usize::from(graph)]
     }
 
-    /// Mean ms per round of each phase for one round kind (zeros before the first round).
-    pub fn means_ms(&self, graph: bool) -> [f64; NUM_PHASES] {
-        let i = usize::from(graph);
-        let n = self.rounds[i].max(1) as f64;
-        self.sums_ms[i].map(|s| s / n)
+    pub fn count(&self, p: Phase, graph: bool) -> u64 {
+        self.counts[usize::from(graph)][p as usize]
     }
 
-    /// `graph rounds=N host_pre=.. .. total=.. | eager rounds=M ..`; kinds with no round skipped.
+    /// Mean ms of each phase per span for one round kind (zeros before the first span).
+    pub fn means_ms(&self, graph: bool) -> [f64; NUM_PHASES] {
+        let k = usize::from(graph);
+        std::array::from_fn(|i| self.sums_ms[k][i] / self.counts[k][i].max(1) as f64)
+    }
+
+    /// `graph rounds=N host_pre=.. finish=.. total=.. sync=.. gap=.. syncs=S gaps=G | eager ..`;
+    /// `total` sums the five round spans only. Kinds with no round are skipped.
     pub fn summary(&self) -> String {
         let mut parts = Vec::new();
         for (graph, kind) in [(true, "graph"), (false, "eager")] {
@@ -117,10 +188,21 @@ impl PhaseTimer {
             }
             let means = self.means_ms(graph);
             let mut s = format!("{kind} rounds={n}");
-            for (name, m) in PHASE_NAMES.iter().zip(means) {
+            for (name, m) in PHASE_NAMES.iter().zip(means).take(ROUND_PHASES) {
                 s.push_str(&format!(" {name}={m:.3}"));
             }
-            s.push_str(&format!(" total={:.3}", means.iter().sum::<f64>()));
+            s.push_str(&format!(
+                " total={:.3}",
+                means.iter().take(ROUND_PHASES).sum::<f64>()
+            ));
+            for (name, m) in PHASE_NAMES.iter().zip(means).skip(ROUND_PHASES) {
+                s.push_str(&format!(" {name}={m:.3}"));
+            }
+            s.push_str(&format!(
+                " syncs={} gaps={}",
+                self.count(Phase::Sync, graph),
+                self.count(Phase::Gap, graph)
+            ));
             parts.push(s);
         }
         if parts.is_empty() {
@@ -153,6 +235,14 @@ impl DeepseekV41Rank {
         }
     }
 
+    /// A normal (prefill / decode) step is being prepared: no gap until the next round ends.
+    #[inline]
+    pub(super) fn spec_phase_no_gap(&mut self) {
+        if let Some(s) = self.spec.as_mut() {
+            s.phases.no_gap();
+        }
+    }
+
     /// Timer on: waits for the queued GPU work so the span closed next covers it. Off: no-op.
     #[inline]
     pub(super) fn spec_phase_sync(&self, stream: OnecatStream) -> Result<()> {
@@ -161,82 +251,28 @@ impl DeepseekV41Rank {
         }
         Ok(())
     }
+
+    /// `spec_execute_sync` inside the timer's sync span (with its GPU work when the timer is on).
+    pub(super) fn spec_execute_sync_timed(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if let Some(s) = self.spec.as_mut() {
+            s.phases.sync_start();
+        }
+        self.spec_execute_sync(sess, comm, graph_cache, sync, stream)?;
+        self.spec_phase_sync(stream)?;
+        if let Some(s) = self.spec.as_mut() {
+            s.phases.sync_end();
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_is_off_by_default_and_strict() {
-        for v in [None, Some(""), Some("0"), Some(" off ")] {
-            assert!(!PhaseTimer::parse(v).unwrap().on(), "{v:?}");
-        }
-        for v in [Some("1"), Some("on")] {
-            assert!(PhaseTimer::parse(v).unwrap().on(), "{v:?}");
-        }
-        assert!(PhaseTimer::parse(Some("2")).is_err());
-    }
-
-    #[test]
-    fn off_timer_records_nothing() {
-        let mut t = PhaseTimer::parse(None).unwrap();
-        t.start();
-        t.mark(Phase::Draft, true);
-        t.end_round(true);
-        assert_eq!(t, PhaseTimer::default());
-        assert_eq!(t.summary(), "no timed rounds");
-    }
-
-    #[test]
-    fn on_timer_counts_rounds_per_kind() {
-        let mut t = PhaseTimer::parse(Some("1")).unwrap();
-        for graph in [true, true, false] {
-            t.start();
-            for p in [
-                Phase::HostPre,
-                Phase::Draft,
-                Phase::HostMid,
-                Phase::VerifyFwd,
-                Phase::Finish,
-            ] {
-                t.mark(p, graph);
-            }
-            t.end_round(graph);
-        }
-        assert_eq!((t.rounds(true), t.rounds(false)), (2, 1));
-        // A mark without a start (failed round) adds nothing and is not counted.
-        t.mark(Phase::Draft, true);
-        t.end_round(true);
-        assert_eq!(t.rounds(true), 2);
-    }
-
-    #[test]
-    fn means_and_summary_match_the_sums() {
-        let mut t = PhaseTimer::parse(Some("1")).unwrap();
-        let spans = [1.0, 4.6, 1.5, 64.0, 0.9];
-        for _ in 0..2 {
-            t.start();
-            for (p, ms) in [
-                Phase::HostPre,
-                Phase::Draft,
-                Phase::HostMid,
-                Phase::VerifyFwd,
-                Phase::Finish,
-            ]
-            .into_iter()
-            .zip(spans)
-            {
-                t.add_ms(p, true, ms);
-            }
-            t.end_round(true);
-        }
-        assert_eq!(t.means_ms(true), spans);
-        assert_eq!(t.means_ms(false), [0.0; NUM_PHASES]);
-        assert_eq!(
-            t.summary(),
-            "graph rounds=2 host_pre=1.000 draft=4.600 host_mid=1.500 verify_fwd=64.000 \
-             finish=0.900 total=72.000"
-        );
-    }
-}
+#[path = "spec_phase_tests.rs"]
+mod tests;
