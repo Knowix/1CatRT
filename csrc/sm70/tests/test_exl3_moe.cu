@@ -12,6 +12,11 @@
 //   4. onecat_moe_exl3_forward (mixed rates, -1 slots, swiglu clamp) vs host.
 //   5. Optional: `test_exl3_moe --real <dir>` repeats 2-4 on real checkpoint
 //      tensors; `--bench` (or `--bench-only`) times the fused gemv / forward on one V100.
+//   6. onecat_moe_exl3_forward_grouped (prefill): bit-identical to the per-slot
+//      forward on every case of 4 / 5 (same bars vs host) and on skewed
+//      routing, EP -1 slots, all-remote steps, uniform rates, ksplit 1 / 2 / 4
+//      and a small workspace (token-range halving); `--bench-prefill` times
+//      both paths at T = 512 / 1024 / 2048 with 96 local experts.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero getenv().
 
 #include "onecat/ops.h"
@@ -689,6 +694,32 @@ std::vector<double> ref_forward(const MoeWeights& m, const std::vector<uint16_t>
   return out;
 }
 
+size_t bit_diffs(const std::vector<float>& a, const std::vector<float>& b) {
+  if (a.size() != b.size()) return std::max(a.size(), b.size());
+  size_t n = 0;
+  for (size_t i = 0; i < a.size(); ++i) n += std::memcmp(&a[i], &b[i], sizeof(float)) != 0;
+  return n;
+}
+
+// d through onecat_moe_exl3_forward_grouped into a fresh output; ws_bytes 0 =
+// the no-halving size, else that many bytes (exercises the range halving).
+bool run_grouped(const OnecatMoeExl3Desc& d0, size_t ws_bytes, std::vector<float>& out,
+                 OnecatSession sess, OnecatStream stream) {
+  OnecatMoeExl3Desc d = d0;
+  if (ws_bytes == 0) CHECK_OK(onecat_moe_exl3_grouped_workspace_size(&d, &ws_bytes));
+  Dev<uint8_t> ws(ws_bytes);
+  Dev<float> dout(static_cast<size_t>(d.num_tokens) * d.hidden_size);
+  CHECK_CUDA(cudaMemset(dout.p, 0xff, dout.n * sizeof(float)));  // NaN: unwritten rows show
+  CHECK_CUDA(cudaDeviceSynchronize());
+  d.workspace = ws.p;
+  d.workspace_bytes = ws_bytes;
+  d.output = dout.p;
+  CHECK_OK(onecat_moe_exl3_forward_grouped(sess, &d, stream));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  out = dout.get();
+  return true;
+}
+
 bool run_forward(const MoeWeights& m, int T, int top_k, float limit, int ksplit,
                  unsigned seed, const char* label, OnecatSession sess, OnecatStream stream) {
   bool ok = true;
@@ -756,6 +787,15 @@ bool run_forward(const MoeWeights& m, int T, int top_k, float limit, int ksplit,
   std::printf("[%s] forward %-14s T=%d top_k=%d ksplit=%d limit=%.1f: vs fp16-staged ref max_abs=%.3g (max|y|=%.3g) norm_rel=%.3g | vs pure fp64 ref max_abs=%.3g norm_rel=%.3g\n",
               pass ? "PASS" : "FAIL", label, T, top_k, ksplit, limit, a.max_abs, a.max_ref,
               a.norm_rel(), b.max_abs, b.norm_rel());
+  // 6: the grouped prefill path on the same inputs must give the same bits.
+  std::vector<float> grp;
+  if (!run_grouped(d, 0, grp, sess, stream)) return false;
+  const size_t diff = bit_diffs(got, grp);
+  EXPECT(diff == 0, "%s grouped forward: %zu of %zu values differ from per-slot", label, diff, got.size());
+  ErrStat c;
+  for (size_t i = 0; i < grp.size(); ++i) c.add(grp[i], ref16[i]);
+  std::printf("[%s] grouped %-14s T=%d top_k=%d ksplit=%d: bit-identical to per-slot (%zu of %zu differ); vs fp16-staged ref max_abs=%.3g norm_rel=%.3g\n",
+              diff ? "FAIL" : "PASS", label, T, top_k, ksplit, diff, got.size(), c.max_abs, c.norm_rel());
   return ok;
 }
 
@@ -979,15 +1019,246 @@ bool bench(OnecatSession sess, OnecatStream stream) {
   return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// 6: grouped prefill path vs per-slot (bit equality) on prefill-shaped routing
+// ---------------------------------------------------------------------------
+
+// Device copies of a MoeWeights and a desc over them (output / workspace unset).
+struct DevMoe {
+  Dev<uint16_t> d1, d3, d2, s1u, s1v, s3u, s3v, s2u, s2v;
+  Dev<int64_t> o13, o2;
+  Dev<int32_t> k13, k2;
+  explicit DevMoe(const MoeWeights& m)
+      : d1(m.w1.words16), d3(m.w3.words16), d2(m.w2.words16), s1u(m.s1u), s1v(m.s1v),
+        s3u(m.s3u), s3v(m.s3v), s2u(m.s2u), s2v(m.s2v), o13(m.w1.offs), o2(m.w2.offs),
+        k13(m.w1.k2), k2(m.w2.k2) {}
+  OnecatMoeExl3Desc desc(const MoeWeights& m, const void* x, const int32_t* ids,
+                         const float* w, int T, int top_k, int ksplit, int uniform_k2,
+                         float limit) const {
+    OnecatMoeExl3Desc d{};
+    d.hidden_states = x; d.expert_ids = ids; d.expert_weights = w;
+    d.w1_trellis = d1.p; d.w3_trellis = d3.p; d.w2_trellis = d2.p;
+    d.w13_offsets = o13.p; d.w13_k2 = uniform_k2 ? nullptr : k13.p;
+    d.w2_offsets = o2.p; d.w2_k2 = uniform_k2 ? nullptr : k2.p;
+    d.w1_suh = s1u.p; d.w1_svh = s1v.p; d.w3_suh = s3u.p; d.w3_svh = s3v.p;
+    d.w2_suh = s2u.p; d.w2_svh = s2v.p;
+    d.num_tokens = T; d.num_experts = m.E; d.top_k = top_k;
+    d.hidden_size = m.H; d.intermediate_size = m.I; d.ksplit = ksplit;
+    d.uniform_k2 = uniform_k2; d.codebook = kCbMul1; d.swiglu_limit = limit;
+    return d;
+  }
+};
+
+MoeWeights make_moe(std::mt19937_64& rng, int H, int I, const std::vector<int>& r13,
+                    const std::vector<int>& r2, bool host_what) {
+  MoeWeights m;
+  m.H = H;
+  m.I = I;
+  m.E = static_cast<int>(r13.size());
+  m.w1 = make_experts(rng, H, I, r13, host_what);
+  m.w3 = make_experts(rng, H, I, r13, host_what);
+  m.w2 = make_experts(rng, I, H, r2, host_what);
+  m.s1u = random_scales(rng, m.E * H, 0.005f, 0.03f);
+  m.s3u = random_scales(rng, m.E * H, 0.005f, 0.03f);
+  m.s1v = random_scales(rng, m.E * I, 0.2f, 1.f);
+  m.s3v = random_scales(rng, m.E * I, 0.2f, 1.f);
+  m.s2u = random_scales(rng, m.E * I, 0.005f, 0.03f);
+  m.s2v = random_scales(rng, m.E * H, 0.2f, 1.f);
+  return m;
+}
+
+// Router-like ids over E_global experts (distinct per token); ids >= E_local
+// belong to other ranks (-1). skew: expert 0 is in every token.
+void make_ids(std::mt19937_64& rng, int T, int top_k, int e_global, int e_local, bool skew,
+              std::vector<int32_t>& ids, std::vector<float>& wts) {
+  ids.assign(static_cast<size_t>(T) * top_k, -1);
+  wts.assign(ids.size(), 0.f);
+  std::vector<int> perm(e_global);
+  for (int t = 0; t < T; ++t) {
+    for (int e = 0; e < e_global; ++e) perm[e] = e;
+    std::shuffle(perm.begin(), perm.end(), rng);
+    if (skew) std::swap(perm[0], *std::find(perm.begin(), perm.end(), 0));
+    for (int j = 0; j < top_k; ++j) {
+      const int g = perm[j % e_global];
+      ids[t * top_k + j] = g < e_local ? g : -1;
+      wts[t * top_k + j] = 0.1f + 0.3f * static_cast<float>(rng() % 1000) / 1000.f;
+    }
+  }
+}
+
+bool run_per_slot(const OnecatMoeExl3Desc& d0, std::vector<float>& out, OnecatSession sess,
+                  OnecatStream stream) {
+  OnecatMoeExl3Desc d = d0;
+  size_t wsb = 0;
+  CHECK_OK(onecat_moe_exl3_workspace_size(&d, &wsb));
+  Dev<uint8_t> ws(wsb);
+  Dev<float> dout(static_cast<size_t>(d.num_tokens) * d.hidden_size);
+  d.workspace = ws.p;
+  d.workspace_bytes = wsb;
+  d.output = dout.p;
+  CHECK_OK(onecat_moe_exl3_forward(sess, &d, stream));
+  CHECK_CUDA(cudaDeviceSynchronize());
+  out = dout.get();
+  return true;
+}
+
+bool test_grouped(OnecatSession sess, OnecatStream stream) {
+  bool ok = true;
+  std::mt19937_64 rng(0x6A0F);
+  const int H = 1024, I = 512;  // whole had128 blocks; small so the cases stay fast
+  const MoeWeights mixed = make_moe(rng, H, I, {2, 3, 4, 5, 3, 2, 5, 4}, {5, 4, 3, 2, 2, 3, 4, 5}, false);
+  const MoeWeights unif = make_moe(rng, H, I, std::vector<int>(8, 3), std::vector<int>(8, 3), false);
+  const DevMoe dm(mixed), du(unif);
+  struct Case {
+    const char* name;
+    int T, top_k, e_global, ksplit, uniform_k2;
+    bool skew;
+    size_t ws_rows;  // 0 = no-halving workspace, else index + this many rows
+  };
+  const Case cases[] = {
+      {"one token", 1, 6, 8, 1, 0, false, 0},
+      {"skew MG4 passes", 37, 6, 8, 1, 0, true, 0},       // expert 0: 37 rows, 2 passes
+      {"EP 1/4 MG2", 13, 4, 32, 1, 0, false, 0},
+      {"EP 3/4 MG8 ksplit2", 200, 6, 11, 2, 0, true, 0},  // expert 0: 200 rows, 4 passes
+      {"ksplit4 uniform", 64, 6, 8, 4, 3, false, 0},
+      {"all remote", 9, 6, 64, 1, 0, false, 0},           // e_local 8 of 64: some tokens 0 rows
+      {"halving", 200, 6, 8, 1, 0, true, 50},            // 50 rows: ranges of <= 8 tokens
+  };
+  for (const Case& c : cases) {
+    std::vector<int32_t> ids;
+    std::vector<float> wts;
+    make_ids(rng, c.T, c.top_k, c.e_global, 8, c.skew, ids, wts);
+    if (!std::strcmp(c.name, "all remote")) {
+      for (int j = 0; j < c.top_k; ++j) ids[j] = -1;  // token 0 entirely on other ranks
+    }
+    const auto x = random_x(rng, static_cast<size_t>(c.T) * H, 1.f);
+    Dev<uint16_t> dx(x);
+    Dev<int32_t> dids(ids);
+    Dev<float> dw(wts);
+    const DevMoe& w = c.uniform_k2 ? du : dm;
+    const MoeWeights& m = c.uniform_k2 ? unif : mixed;
+    const OnecatMoeExl3Desc d = w.desc(m, dx.p, dids.p, dw.p, c.T, c.top_k, c.ksplit, c.uniform_k2, 10.f);
+    std::vector<float> ref, grp;
+    if (!run_per_slot(d, ref, sess, stream)) return false;
+    size_t wsb = 0;
+    if (c.ws_rows) {  // the op's layout: 4 index arrays, then 6 row arrays padded to 256 B
+      auto a256 = [](size_t v) { return (v + 255) / 256 * 256; };
+      const size_t S = static_cast<size_t>(c.T) * c.top_k;
+      const size_t idx = a256((m.E + 1) * 4) + 3 * a256(S * 4);
+      const size_t per_row = 2 * H * 2 + 2 * c.ksplit * I * 4 + I * 2 + c.ksplit * H * 4;
+      wsb = idx + 6 * 256 + c.ws_rows * per_row;
+    }
+    if (!run_grouped(d, wsb, grp, sess, stream)) return false;
+    int rows = 0;
+    for (int32_t e : ids) rows += e >= 0;
+    const size_t diff = bit_diffs(ref, grp);
+    EXPECT(diff == 0, "grouped %s: %zu of %zu values differ", c.name, diff, ref.size());
+    std::printf("[%s] grouped vs per-slot %-20s T=%3d top_k=%d local rows=%4d ksplit=%d %s ws=%s: %zu of %zu values differ\n",
+                diff ? "FAIL" : "PASS", c.name, c.T, c.top_k, rows, c.ksplit,
+                c.uniform_k2 ? "uniform" : "mixed  ", c.ws_rows ? "small" : "full ", diff, ref.size());
+  }
+  // Refusal: a workspace below one token's rows. (The capture refusal uses the
+  // cudaStreamIsCapturing guard of moe_softcap_swiglu.cu; not exercised here.)
+  {
+    std::vector<int32_t> ids;
+    std::vector<float> wts;
+    make_ids(rng, 4, 6, 8, 8, false, ids, wts);
+    Dev<uint16_t> dx(random_x(rng, static_cast<size_t>(4) * H, 1.f));
+    Dev<int32_t> dids(ids);
+    Dev<float> dw(wts), dout(static_cast<size_t>(4) * H);
+    Dev<uint8_t> ws(4096);
+    OnecatMoeExl3Desc d = dm.desc(mixed, dx.p, dids.p, dw.p, 4, 6, 1, 0, 10.f);
+    d.output = dout.p;
+    d.workspace = ws.p;
+    d.workspace_bytes = 4096;
+    const OnecatStatus st = onecat_moe_exl3_forward_grouped(sess, &d, stream);
+    EXPECT(st == ONECAT_ERR_INVALID_ARG, "grouped: tiny workspace not refused (status %d)", static_cast<int>(st));
+    std::printf("[%s] grouped refuses a workspace below one token's rows (status %d)\n",
+                st == ONECAT_ERR_INVALID_ARG ? "PASS" : "FAIL", static_cast<int>(st));
+  }
+  return ok;
+}
+
+// Prefill-shaped timing: 96 local experts of 384 (EP4), top_k 6, DeepSeek-V4.1
+// expert shapes, synthetic rates; per-slot forward vs grouped at T tokens.
+bool bench_prefill() {
+  bool ok = true;
+  std::mt19937_64 rng(0xB0F);
+  const int H = 5120, I = 2304, E = 96, top_k = 6, e_global = 384;
+  std::vector<int> r13(E), r2(E);
+  for (int e = 0; e < E; ++e) {  // synthetic mix around Mia's 1.55 bpw: mostly K2 3
+    r13[e] = (e % 8 == 0) ? 2 : (e % 8 == 1) ? 4 : 3;
+    r2[e] = (e % 8 == 2) ? 2 : (e % 8 == 3) ? 4 : 3;
+  }
+  const MoeWeights m = make_moe(rng, H, I, r13, r2, false);
+  const DevMoe dm(m);
+  double w_bytes = 0;  // trellis bytes of all local experts (one full read)
+  for (int e = 0; e < E; ++e) w_bytes += (2.0 * r13[e] + r2[e]) * H * I / 16.0;
+  cudaEvent_t e0, e1;
+  cudaEventCreate(&e0);
+  cudaEventCreate(&e1);
+  std::printf("\n[BENCH-PREFILL] one V100, E_local=%d of %d, top_k=%d, H=%d I=%d, local trellis %.1f MB; synthetic rates (K2 2/3/4 mix)\n",
+              E, e_global, top_k, H, I, w_bytes / 1e6);
+  for (const int T : {512, 1024, 2048}) {
+    std::vector<int32_t> ids;
+    std::vector<float> wts;
+    make_ids(rng, T, top_k, e_global, E, false, ids, wts);
+    int rows = 0;
+    for (int32_t e : ids) rows += e >= 0;
+    Dev<uint16_t> dx(random_x(rng, static_cast<size_t>(T) * H, 1.f));
+    Dev<int32_t> dids(ids);
+    Dev<float> dw(wts), dout(static_cast<size_t>(T) * H);
+    OnecatMoeExl3Desc d = dm.desc(m, dx.p, dids.p, dw.p, T, top_k, 1, 0, 10.f);
+    d.output = dout.p;
+    size_t ws_slot = 0, ws_grp = 0;
+    CHECK_OK(onecat_moe_exl3_workspace_size(&d, &ws_slot));
+    CHECK_OK(onecat_moe_exl3_grouped_workspace_size(&d, &ws_grp));
+    Dev<uint8_t> ws(std::max(ws_slot, ws_grp));
+    d.workspace = ws.p;
+    d.workspace_bytes = ws.n;
+    float ms[2] = {0, 0};
+    std::vector<float> outs[2];
+    cudaStream_t cs = nullptr;  // as bench(): ops on the legacy stream, events there too
+    for (int path = 0; path < 2; ++path) {
+      const int iters = path ? 10 : 3;
+      for (int w = 0; w < 2; ++w) {
+        CHECK_OK(path ? onecat_moe_exl3_forward_grouped(nullptr, &d, nullptr)
+                      : onecat_moe_exl3_forward(nullptr, &d, nullptr));
+      }
+      CHECK_CUDA(cudaDeviceSynchronize());
+      cudaEventRecord(e0, cs);
+      for (int it = 0; it < iters; ++it) {
+        CHECK_OK(path ? onecat_moe_exl3_forward_grouped(nullptr, &d, nullptr)
+                      : onecat_moe_exl3_forward(nullptr, &d, nullptr));
+      }
+      cudaEventRecord(e1, cs);
+      CHECK_CUDA(cudaEventSynchronize(e1));
+      cudaEventElapsedTime(&ms[path], e0, e1);
+      ms[path] /= iters;
+      outs[path] = dout.get();
+    }
+    const size_t diff = bit_diffs(outs[0], outs[1]);
+    EXPECT(diff == 0, "bench T=%d: grouped differs from per-slot in %zu values", T, diff);
+    std::printf("[BENCH-PREFILL] T=%4d local rows=%5d (%.1f per expert) | per-slot %8.2f ms (%6.1f us/token) | grouped %7.2f ms (%6.1f us/token, %6.1f GB/s of one trellis read) | x%.1f | bits %s\n",
+                T, rows, static_cast<double>(rows) / E, ms[0], ms[0] * 1e3 / T, ms[1],
+                ms[1] * 1e3 / T, w_bytes / ms[1] / 1e6, ms[0] / ms[1], diff ? "DIFFER" : "identical");
+  }
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string real_dir;
-  bool do_bench = false, bench_only = false;
+  bool do_bench = false, bench_only = false, do_bench_prefill = false;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--real") && i + 1 < argc) real_dir = argv[++i];
     else if (!std::strcmp(argv[i], "--bench")) do_bench = true;
     else if (!std::strcmp(argv[i], "--bench-only")) do_bench = bench_only = true;
+    else if (!std::strcmp(argv[i], "--bench-prefill")) do_bench_prefill = bench_only = true;
   }
   OnecatSession sess = nullptr;
   if (onecat_session_create(0, &sess) != ONECAT_OK) {
@@ -1003,9 +1274,11 @@ int main(int argc, char** argv) {
     ok = test_gemv_onehot(stream) && ok;
     ok = test_gemv_random(stream) && ok;
     ok = test_forward(sess, stream) && ok;
+    ok = test_grouped(sess, stream) && ok;
   }
   if (!real_dir.empty()) ok = test_real(real_dir, sess, stream) && ok;
   if (do_bench) ok = bench(sess, stream) && ok;
+  if (do_bench_prefill) ok = bench_prefill() && ok;
   onecat_session_destroy(sess);
   if (ok && g_failures == 0) {
     std::printf("\n[PASS] test_exl3_moe\n");

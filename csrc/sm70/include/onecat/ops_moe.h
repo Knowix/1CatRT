@@ -391,6 +391,22 @@ OnecatStatus onecat_moe_exl3_gemv2(OnecatSession sess,
                                    const int32_t* expert_map, int32_t flags,
                                    OnecatStream stream);
 
+// Prefill variant of onecat_moe_exl3_forward (same desc, same output): slots
+// are grouped per local expert so each decoded tile serves all of an
+// expert's tokens. Each output row is meant to be bit-identical to the
+// per-slot path (same k-split, k order, mma and reductions). Syncs `stream`
+// once per token range to size the rows: NOT graph capturable (returns
+// ONECAT_ERR_UNSUPPORTED while capturing). Any workspace that holds the index
+// arrays plus one token's rows works (larger ranges are halved to fit);
+// onecat_moe_exl3_grouped_workspace_size gives the no-halving size (every
+// slot local).
+OnecatStatus onecat_moe_exl3_grouped_workspace_size(const OnecatMoeExl3Desc* desc,
+                                                    size_t* out_bytes);
+
+OnecatStatus onecat_moe_exl3_forward_grouped(OnecatSession sess,
+                                             const OnecatMoeExl3Desc* desc,
+                                             OnecatStream stream);
+
 // ---- Wave-2.2.1 Native NVFP4 Skinny & Grouped MoE (Decode + Prefill) ----
 typedef struct OnecatMoeNvfp4PrepackDesc {
   const void* raw_codes;   // [num_experts, n_rows, k_cols/2] uint8 RAW E2M1

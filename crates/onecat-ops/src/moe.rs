@@ -128,6 +128,26 @@ pub fn moe_exl3_gemv2(
     Ok(())
 }
 
+/// Workspace bytes for [`moe_exl3_forward_grouped`] without halving (every slot local).
+#[inline]
+pub fn moe_exl3_grouped_workspace_size(desc: &OnecatMoeExl3Desc) -> Result<usize> {
+    let mut bytes = 0usize;
+    check(unsafe { ffi::onecat_moe_exl3_grouped_workspace_size(desc, &mut bytes) })?;
+    Ok(bytes)
+}
+
+/// Prefill variant of [`moe_exl3_forward`]: slots grouped per expert, one tile decode for all
+/// of an expert's rows. Syncs `stream` (not graph capturable).
+#[inline]
+pub fn moe_exl3_forward_grouped(
+    sess: &Session,
+    desc: &OnecatMoeExl3Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_forward_grouped(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn moe_gguf_forward(
     sess: &Session,
