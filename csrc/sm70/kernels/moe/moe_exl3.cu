@@ -31,6 +31,7 @@
 
 #include "../common/sm70_common.cuh"
 #include "../common/exl3_trellis.cuh"
+#include "moe_exl3_layout.h"
 
 #include <algorithm>
 
@@ -43,6 +44,12 @@ using onecat::sm70::exl3::kCbMul1;
 using onecat::sm70::exl3::LaneWin;
 using onecat::sm70::exl3::LaneWords;
 using onecat::sm70::exl3::mma884;
+using onecat::sm70::exl3_layout::FwdLayout;
+using onecat::sm70::exl3_layout::grouped_index_layout;
+using onecat::sm70::exl3_layout::GroupedIdx;
+using onecat::sm70::exl3_layout::rows_capacity;
+using onecat::sm70::exl3_layout::rows_layout;
+static_assert(sizeof(half) == onecat::sm70::exl3_layout::kHalfBytes, "fp16 size");
 
 constexpr int kWarps = 4;      // gemv: warps per block, each a k-slice
 constexpr int kMinBlocks = 8;  // gemv: blocks per SM (caps regs at 64; no spill)
@@ -767,26 +774,6 @@ OnecatStatus check_gemm_shape(int k, int n, int ksplit, int ny, bool two) {
   return ONECAT_OK;
 }
 
-size_t align256(size_t v) { return (v + 255u) & ~static_cast<size_t>(255u); }
-
-struct FwdLayout {
-  size_t xg, xu, yg, yu, h, yd, total;
-};
-
-// Per-row buffers for S rows (slots, or compact rows on the grouped path).
-FwdLayout rows_layout(size_t S, size_t H, size_t I, size_t Z) {
-  FwdLayout L{};
-  size_t off = 0;
-  L.xg = off; off += align256(S * H * sizeof(half));
-  L.xu = off; off += align256(S * H * sizeof(half));
-  L.yg = off; off += align256(Z * S * I * sizeof(float));
-  L.yu = off; off += align256(Z * S * I * sizeof(float));
-  L.h = off;  off += align256(S * I * sizeof(half));
-  L.yd = off; off += align256(Z * S * H * sizeof(float));
-  L.total = off;
-  return L;
-}
-
 FwdLayout forward_layout(const OnecatMoeExl3Desc& d) {
   return rows_layout(static_cast<size_t>(d.num_tokens) * d.top_k, d.hidden_size,
                      d.intermediate_size, d.ksplit);
@@ -856,29 +843,6 @@ OnecatStatus launch_rows(const RowsArgs& g, int uniform_k2, int rows, bool two,
   if (mean <= 16) return launch_rows_mg<2>(g, uniform_k2, two, st);
   if (mean <= 32) return launch_rows_mg<4>(g, uniform_k2, two, st);
   return launch_rows_mg<8>(g, uniform_k2, two, st);
-}
-
-// Index arrays at the head of the workspace, sized for all S slots.
-struct GroupedIdx {
-  size_t offs, slot_row, row_slot, row_expert, total;
-};
-
-GroupedIdx grouped_index_layout(size_t S, size_t E) {
-  GroupedIdx g{};
-  size_t off = 0;
-  g.offs = off;       off += align256((E + 1) * sizeof(int32_t));
-  g.slot_row = off;   off += align256(S * sizeof(int32_t));
-  g.row_slot = off;   off += align256(S * sizeof(int32_t));
-  g.row_expert = off; off += align256(S * sizeof(int32_t));
-  g.total = off;
-  return g;
-}
-
-// Rows that fit in `bytes` (rows_layout pads each of its 6 arrays by < 256 B).
-size_t rows_capacity(size_t bytes, size_t H, size_t I, size_t Z) {
-  const size_t per_row = 2 * H * sizeof(half) + 2 * Z * I * sizeof(float) +
-                         I * sizeof(half) + Z * H * sizeof(float);
-  return bytes > 6 * 256 ? (bytes - 6 * 256) / per_row : 0;
 }
 
 bool stream_capturing(cudaStream_t cs) {
@@ -1072,9 +1036,11 @@ extern "C" OnecatStatus onecat_moe_exl3_grouped_workspace_size(
   }
   const OnecatStatus st = check_forward(desc);
   if (st != ONECAT_OK) return st;
-  const size_t S = static_cast<size_t>(desc->num_tokens) * desc->top_k;
-  *out_bytes = grouped_index_layout(S, desc->num_experts).total +
-               rows_layout(S, desc->hidden_size, desc->intermediate_size, desc->ksplit).total;
+  // Exactly what the forward needs for every slot: rows_capacity() of the
+  // bytes after the index arrays is then >= num_tokens * top_k (no halving).
+  *out_bytes = onecat::sm70::exl3_layout::grouped_workspace_bytes(
+      static_cast<size_t>(desc->num_tokens) * desc->top_k, desc->num_experts,
+      desc->hidden_size, desc->intermediate_size, desc->ksplit);
   return ONECAT_OK;
 }
 
