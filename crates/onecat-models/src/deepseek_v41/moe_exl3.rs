@@ -88,7 +88,7 @@ impl Exl3MoeExperts {
 
     /// Descriptor for `num_tokens` tokens starting at token `t0` (pointers into the block buffers).
     #[allow(clippy::too_many_arguments)]
-    fn desc(
+    pub(super) fn desc(
         &self,
         hidden: DevicePtr,
         ids: DevicePtr,
@@ -278,52 +278,80 @@ impl DeepseekV41Rank {
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let hidden = DevicePtr::from_buf(&self.d_block_in);
-        let mut ids = DevicePtr::from_buf(&self.d_expert_ids);
-        let weights = DevicePtr::from_buf(&self.d_expert_weights);
-        let out = DeviceMutPtr::from_buf(&self.d_moe_out_fp32);
-        let (mut ws, mut ws_bytes) = (ws, ws_bytes);
-        if let Some(g2l) = &ex.g2l {
-            // EP: local ids in the first bytes of the workspace (graph-safe: D2D copy + remap).
-            let count = num_tokens as usize * top_k as usize;
-            let ids_bytes = (count * 4).div_ceil(256) * 256;
-            ensure!(
-                ws_bytes > ids_bytes,
-                "EXL3 MoE (EP): workspace {ws_bytes} B < local ids {ids_bytes} B"
-            );
-            ops_mem::memcpy_d2d_async(ws, ids, count * 4, stream)?;
-            ops_lm_head::remap_ids_i32(ws, DevicePtr::from_buf(g2l), count as i32, stream)?;
-            ids = ws.as_const();
-            ws = ws.byte_add(ids_bytes);
-            ws_bytes -= ids_bytes;
-        }
-        // Bytes of one token's slots (host-only size query, no CUDA call).
-        let per_tok = ops_moe::moe_exl3_workspace_size(
-            &ex.desc(hidden, ids, weights, out, ws, 0, 0, 1, top_k),
-        )?;
-        let fit = (ws_bytes / per_tok.max(1)) as i32;
-        ensure!(
-            fit >= 1,
-            "EXL3 MoE: workspace {ws_bytes} B < one token ({per_tok} B)"
-        );
-        let chunk = fit.min(exl3_token_chunk()).max(1);
-        let mut t0 = 0i32;
-        while t0 < num_tokens {
-            let nt = chunk.min(num_tokens - t0);
-            let d = ex.desc(
-                hidden,
-                ids,
-                weights,
-                out,
-                ws,
-                ws_bytes,
-                t0 as usize,
-                nt,
-                top_k,
-            );
-            ops_moe::moe_exl3_forward(sess, &d, stream)?;
-            t0 += nt;
-        }
-        Ok(())
+        exl3_routed_forward(
+            sess,
+            ex,
+            DevicePtr::from_buf(&self.d_block_in),
+            DevicePtr::from_buf(&self.d_expert_ids),
+            DevicePtr::from_buf(&self.d_expert_weights),
+            DeviceMutPtr::from_buf(&self.d_moe_out_fp32),
+            top_k,
+            num_tokens,
+            ws,
+            ws_bytes,
+            stream,
+        )
     }
+}
+
+/// The routed EXL3 MoE of one layer: `hidden` FP16 `[T, H]`, router `ids` (global, `[T, top_k]`
+/// i32) and `weights` (`[T, top_k]` f32) -> `out` FP32 `[T, H]` (overwritten; partial over the
+/// rank's experts). EP: the ids are copied into the head of `ws` and remapped to local ids there.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exl3_routed_forward(
+    sess: &Session,
+    ex: &Exl3MoeExperts,
+    hidden: DevicePtr,
+    ids: DevicePtr,
+    weights: DevicePtr,
+    out: DeviceMutPtr,
+    top_k: i32,
+    num_tokens: i32,
+    ws: DeviceMutPtr,
+    ws_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    let mut ids = ids;
+    let (mut ws, mut ws_bytes) = (ws, ws_bytes);
+    if let Some(g2l) = &ex.g2l {
+        // EP: local ids in the first bytes of the workspace (graph-safe: D2D copy + remap).
+        let count = num_tokens as usize * top_k as usize;
+        let ids_bytes = (count * 4).div_ceil(256) * 256;
+        ensure!(
+            ws_bytes > ids_bytes,
+            "EXL3 MoE (EP): workspace {ws_bytes} B < local ids {ids_bytes} B"
+        );
+        ops_mem::memcpy_d2d_async(ws, ids, count * 4, stream)?;
+        ops_lm_head::remap_ids_i32(ws, DevicePtr::from_buf(g2l), count as i32, stream)?;
+        ids = ws.as_const();
+        ws = ws.byte_add(ids_bytes);
+        ws_bytes -= ids_bytes;
+    }
+    // Bytes of one token's slots (host-only size query, no CUDA call).
+    let per_tok =
+        ops_moe::moe_exl3_workspace_size(&ex.desc(hidden, ids, weights, out, ws, 0, 0, 1, top_k))?;
+    let fit = (ws_bytes / per_tok.max(1)) as i32;
+    ensure!(
+        fit >= 1,
+        "EXL3 MoE: workspace {ws_bytes} B < one token ({per_tok} B)"
+    );
+    let chunk = fit.min(exl3_token_chunk()).max(1);
+    let mut t0 = 0i32;
+    while t0 < num_tokens {
+        let nt = chunk.min(num_tokens - t0);
+        let d = ex.desc(
+            hidden,
+            ids,
+            weights,
+            out,
+            ws,
+            ws_bytes,
+            t0 as usize,
+            nt,
+            top_k,
+        );
+        ops_moe::moe_exl3_forward(sess, &d, stream)?;
+        t0 += nt;
+    }
+    Ok(())
 }
