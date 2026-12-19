@@ -32,6 +32,7 @@ mod moe;
 mod moe_exl3;
 mod pd_kv;
 mod pp_io;
+mod spec;
 mod types;
 mod verify;
 mod vram_trace;
@@ -166,6 +167,8 @@ pub struct DeepseekV41Rank {
     h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     verify_save_c2: bool,
     dspark: Option<DsparkDrafter>,
+    /// Single-node speculative decoding (`ONECAT_DSV41_SPEC`, off by default).
+    spec: Option<spec::Dsv41Spec>,
 
     // FP32 4-stream mHC state & coefficients
     d_hidden_fp32: DeviceBuffer, // [max_tokens, 4, H] FP32 (in-place expanded!)

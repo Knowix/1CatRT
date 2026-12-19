@@ -847,6 +847,15 @@ impl DeepseekV41Rank {
             "initialized exact DeepseekV41Rank (INT8+DCP+Ring+L20Prune)"
         );
 
+        let spec = super::spec::Dsv41Spec::build(
+            super::spec::SpecConfig::from_env()?,
+            rank,
+            max_batch,
+            num_prefix_slots,
+            pp_size <= 1,
+            plan.enable_cudagraph,
+        )?;
+
         let mut accel = plan.accel.clone();
         if accel.spec.policy == SpecAccelPolicy::DSparkMarkov {
             // Downgrade until DSpark sidecar weights are actually loaded via `load_dspark`.
@@ -932,6 +941,7 @@ impl DeepseekV41Rank {
             h_kv_copy_dst,
             verify_save_c2: false,
             dspark: None,
+            spec,
             d_hidden_fp32,
             d_pre_a,
             d_pre_b,

@@ -11,13 +11,14 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatHcCollapseExpandDesc,
+    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
 use crate::{
-    ForwardOutcome, GraphCaptureDims, LayerCancelPacer, ModelRunner, StepCancelContext, StepInput,
+    ForwardOutcome, GraphCaptureDims, LayerCancelPacer, ModelRunner, MtpRoundInput, MtpSyncInput,
+    StepCancelContext, StepInput,
 };
 
 use super::DeepseekV41Rank;
@@ -471,10 +472,10 @@ impl DeepseekV41Rank {
     }
 }
 
-impl ModelRunner for DeepseekV41Rank {
-    fn prepare_step(
+impl DeepseekV41Rank {
+    /// `prepare_step` on physical state slots (spec mode maps the scheduler's slots first).
+    pub(super) fn prepare_step_phys(
         &mut self,
-        _sess: &Session,
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -509,6 +510,20 @@ impl ModelRunner for DeepseekV41Rank {
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
+}
+
+impl ModelRunner for DeepseekV41Rank {
+    fn prepare_step(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        match self.spec_map_step(input)? {
+            Some(mapped) => self.prepare_step_phys(&mapped, stream),
+            None => self.prepare_step_phys(input, stream),
+        }
+    }
 
     fn prepare_graph_capture(
         &mut self,
@@ -542,6 +557,8 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        let mapped = self.spec_map_step(input)?;
+        let input = mapped.as_ref().unwrap_or(input);
         self.vram_rt.before_step(input.num_tokens);
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
@@ -646,7 +663,9 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn usable_gdn_slots(&self) -> usize {
-        self.step_io.max_batch
+        self.spec
+            .as_ref()
+            .map_or(self.step_io.max_batch, |s| s.slots.logical_usable())
     }
 
     fn num_gdn_prefix_slots(&self) -> usize {
@@ -654,15 +673,74 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn gdn_prefix_slot_start(&self) -> i32 {
-        self.prefix_slot_start
+        self.spec
+            .as_ref()
+            .map_or(self.prefix_slot_start, |s| s.slots.logical_prefix_start())
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.copy_prefix_state_slots(copies, stream)
+        let copies = self.spec_map_copies(copies, true)?;
+        self.copy_prefix_state_slots(&copies, stream)
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.copy_prefix_state_slots(copies, stream)
+        let copies = self.spec_map_copies(copies, false)?;
+        self.copy_prefix_state_slots(&copies, stream)
+    }
+
+    fn release_gdn_slots(&mut self, slots: &[i32]) {
+        self.spec_release(slots);
+    }
+
+    fn has_mtp(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    fn mtp_steps(&self) -> usize {
+        self.spec.as_ref().map_or(0, |s| s.cfg.k)
+    }
+
+    fn mtp_max_batch(&self) -> usize {
+        self.spec.as_ref().map_or(0, |s| s.max_batch)
+    }
+
+    fn spec_capture_widths(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    fn mtp_prefill_sync(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        input: &StepInput,
+        sampled_tokens: &[i32],
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        self.spec_prefill_sync(input, sampled_tokens);
+        Ok(())
+    }
+
+    fn execute_mtp_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        _bucket_size: Option<usize>,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.spec_execute_round(sess, comm, round, stream)
+    }
+
+    fn execute_mtp_sync(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        _graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.spec_execute_sync(sync, stream)
     }
 
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
