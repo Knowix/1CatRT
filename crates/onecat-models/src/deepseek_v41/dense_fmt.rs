@@ -12,7 +12,7 @@ use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, Session};
 use onecat_weights::WeightArena;
-use onecat_weights::dense_requant::{FP8_BLOCK, quant_fp8_block32_f16};
+use onecat_weights::dense_requant::{FP8_BLOCK, Fp8Block32, quant_fp8_block32_f16};
 use tracing::info;
 
 use crate::LinearWeight;
@@ -90,9 +90,33 @@ pub fn keeps_fp16(prefix: &str) -> bool {
         || prefix == "lm_head"
 }
 
-/// Format actually used for `prefix` under `format`.
+/// The indexer query projection (`attn.indexer.wq_b`, K6 in Mia, ~84 MB FP16 for the whole model) feeds the
+/// top-512 KV selection. It stays FP16 unless `ONECAT_DSV41_DENSE_INDEXER_QUANT=1` (auditor CHECKPOINT-1 C.4:
+/// quantise it only once the top-512 selection is shown to agree with the FP16 run).
+pub fn is_indexer_wq_b(prefix: &str) -> bool {
+    prefix.ends_with(".attn.indexer.wq_b")
+}
+
+/// `ONECAT_DSV41_DENSE_INDEXER_QUANT=1` lets `indexer.wq_b` take the store format.
+pub fn quant_indexer_from_env() -> bool {
+    std::env::var("ONECAT_DSV41_DENSE_INDEXER_QUANT").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Format actually used for `prefix` under `format` (default policy: indexer `wq_b` kept FP16).
 pub fn effective_format(format: Dsv41DenseFormat, prefix: &str) -> Dsv41DenseFormat {
-    if keeps_fp16(prefix) || format == Dsv41DenseFormat::Fp8Official {
+    effective_format_ex(format, prefix, false)
+}
+
+/// [`effective_format`] with the indexer `wq_b` opt-in.
+pub fn effective_format_ex(
+    format: Dsv41DenseFormat,
+    prefix: &str,
+    quant_indexer: bool,
+) -> Dsv41DenseFormat {
+    if keeps_fp16(prefix)
+        || format == Dsv41DenseFormat::Fp8Official
+        || (is_indexer_wq_b(prefix) && !quant_indexer)
+    {
         Dsv41DenseFormat::Fp16
     } else {
         format
@@ -120,6 +144,7 @@ pub struct DenseStoreStats {
 pub struct DenseStore {
     format: Dsv41DenseFormat,
     wo_a_group_rows: usize,
+    quant_indexer: bool,
     weights: BTreeMap<String, LinearWeight>,
     owned: Vec<DeviceBuffer>,
     scratch: Option<DeviceBuffer>,
@@ -131,6 +156,7 @@ impl DenseStore {
         Self {
             format,
             wo_a_group_rows,
+            quant_indexer: quant_indexer_from_env(),
             weights: BTreeMap::new(),
             owned: Vec::new(),
             scratch: None,
@@ -141,6 +167,12 @@ impl DenseStore {
     #[inline]
     pub fn format(&self) -> Dsv41DenseFormat {
         self.format
+    }
+
+    /// Overrides `ONECAT_DSV41_DENSE_INDEXER_QUANT` (tests, offline checks).
+    pub fn with_quant_indexer(mut self, on: bool) -> Self {
+        self.quant_indexer = on;
+        self
     }
 
     #[inline]
@@ -180,7 +212,7 @@ impl DenseStore {
         let (n, k) = (i32::try_from(rows)?, i32::try_from(cols)?);
         self.stats.tensors += 1;
         self.stats.fp16_bytes_in += rows * cols * 2;
-        let w = match effective_format(self.format, prefix) {
+        let w = match effective_format_ex(self.format, prefix, self.quant_indexer) {
             Dsv41DenseFormat::Fp16 | Dsv41DenseFormat::Fp8Official => {
                 let w = LinearWeight::Fp16 {
                     weight: DevicePtr::from_buf(&buf),
@@ -233,36 +265,82 @@ impl DenseStore {
                 drop(buf);
                 let (codes_h, scales_h) = quant_fp8_block32_parallel(&host, rows, cols)?;
                 drop(host);
-                let codes = sess.alloc_buffer(rows * cols)?;
-                let scales = sess.alloc_buffer(scales_h.len() * 4)?;
-                codes.copy_from_host_slice(&codes_h, stream)?;
-                scales.copy_from_host_slice(&scales_h, stream)?;
-                let mut w = LinearWeight::Fp8 {
-                    codes: DevicePtr::from_buf(&codes),
-                    scales: DevicePtr::from_buf(&scales),
-                    layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
-                    block_n: FP8_BLOCK as i32,
-                    block_k: FP8_BLOCK as i32,
-                    n,
-                    k,
-                };
-                // Prepack to FP8-QPN8 here (once), so every later copy of this LinearWeight has the right layout.
-                let need = rows * cols;
-                if self.scratch.as_ref().is_none_or(|s| s.len() < need) {
-                    self.scratch = None;
-                    self.scratch = Some(sess.alloc_buffer(need)?);
-                }
-                let scratch = self.scratch.as_ref().expect("scratch allocated above");
-                prepack_fp8_qpn8_in_place(&mut w, scratch, stream)?;
-                ops_mem::stream_sync(stream)?; // host vectors and the scratch reuse
-                self.stats.bytes_kept += codes.len() + scales.len();
-                self.owned.push(codes);
-                self.owned.push(scales);
-                w
+                self.upload_fp8_block32(sess, rows, cols, &codes_h, &scales_h, stream)?
             }
         };
         self.weights.insert(prefix.to_string(), w);
         Ok(())
+    }
+
+    /// Option X (official dense weights, no second rounding): takes the official FP8_BLOCK32 bytes of one tensor,
+    /// already TP-sliced on the host (`onecat_weights::dense_requant::slice_fp8_block32`; scales converted with
+    /// `e8m0_to_f32`), uploads them and prepacks to FP8-QPN8 exactly like the `.1cw` path. Independent of the
+    /// store format (the bytes are used as they are).
+    pub fn insert_fp8_block32(
+        &mut self,
+        sess: &Session,
+        prefix: &str,
+        q: &Fp8Block32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.weights.contains_key(prefix) {
+            bail!("dense '{prefix}' inserted twice");
+        }
+        if q.codes.len() != q.n * q.k
+            || q.scales.len() != (q.n / FP8_BLOCK) * (q.k / FP8_BLOCK)
+            || !q.n.is_multiple_of(FP8_BLOCK)
+            || !q.k.is_multiple_of(FP8_BLOCK)
+        {
+            bail!(
+                "dense '{prefix}': bad FP8_BLOCK32 tensor [{}, {}]",
+                q.n,
+                q.k
+            );
+        }
+        self.stats.tensors += 1;
+        let w = self.upload_fp8_block32(sess, q.n, q.k, &q.codes, &q.scales, stream)?;
+        self.weights.insert(prefix.to_string(), w);
+        Ok(())
+    }
+
+    /// Host FP8_BLOCK32 codes + f32 scales -> device, prepacked to FP8-QPN8 (once, so every later copy of the
+    /// `LinearWeight` has the right layout).
+    fn upload_fp8_block32(
+        &mut self,
+        sess: &Session,
+        rows: usize,
+        cols: usize,
+        codes_h: &[u8],
+        scales_h: &[f32],
+        stream: OnecatStream,
+    ) -> Result<LinearWeight> {
+        let codes = sess.alloc_buffer(rows * cols)?;
+        let scales = sess.alloc_buffer(scales_h.len() * 4)?;
+        codes.copy_from_host_slice(codes_h, stream)?;
+        scales.copy_from_host_slice(scales_h, stream)?;
+        let mut w = LinearWeight::Fp8 {
+            codes: DevicePtr::from_buf(&codes),
+            scales: DevicePtr::from_buf(&scales),
+            layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32,
+            block_n: FP8_BLOCK as i32,
+            block_k: FP8_BLOCK as i32,
+            n: i32::try_from(rows)?,
+            k: i32::try_from(cols)?,
+        };
+        let need = rows * cols;
+        if self.scratch.as_ref().is_none_or(|s| s.len() < need) {
+            self.scratch = None;
+            self.scratch = Some(sess.alloc_buffer(need)?);
+        }
+        let scratch = self.scratch.as_ref().expect("scratch allocated above");
+        if !prepack_fp8_qpn8_in_place(&mut w, scratch, stream)? {
+            bail!("FP8-QPN8 prepack refused [{rows}, {cols}]");
+        }
+        ops_mem::stream_sync(stream)?; // host vectors and the scratch reuse
+        self.stats.bytes_kept += codes.len() + scales.len();
+        self.owned.push(codes);
+        self.owned.push(scales);
+        Ok(w)
     }
 
     /// Frees the FP8 prepack scratch and logs a summary (call after the last `insert_fp16`).
@@ -393,6 +471,7 @@ mod dense_fmt_tests {
             "layers.2.attn.compressor.wkv",
             "layers.2.attn.compressor.wgate",
             "layers.2.attn.indexer.wk",
+            "layers.2.attn.indexer.wq_b",
             "lm_head",
         ] {
             assert_eq!(
@@ -404,9 +483,24 @@ mod dense_fmt_tests {
                 Dsv41DenseFormat::Fp16
             );
         }
+        assert_eq!(
+            effective_format_ex(
+                Dsv41DenseFormat::Int8Qpn8,
+                "layers.2.attn.indexer.wq_b",
+                true
+            ),
+            Dsv41DenseFormat::Int8Qpn8
+        );
+        assert_eq!(
+            effective_format_ex(
+                Dsv41DenseFormat::Fp8Block32,
+                "layers.2.attn.indexer.wk",
+                true
+            ),
+            Dsv41DenseFormat::Fp16
+        );
         for p in [
             "layers.2.attn.wq_a",
-            "layers.2.attn.indexer.wq_b",
             "layers.2.ffn.shared_experts.gate_up_proj",
         ] {
             assert_eq!(
