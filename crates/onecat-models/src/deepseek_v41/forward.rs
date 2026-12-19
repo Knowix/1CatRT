@@ -212,15 +212,26 @@ impl DeepseekV41Rank {
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
         if run_ingress {
             if self.is_first_stage() {
-                ops_tensor::embedding_lookup_fp16(
-                    DevicePtr::from_buf(&self.step_io.d_token_ids),
-                    self.embed_tokens,
-                    DeviceMutPtr::from_buf(&self.d_block_in),
-                    num_tokens,
-                    self.hidden_size,
-                    self.vocab_size,
-                    stream,
-                )?;
+                if let Some(vp) = &self.embed_vp {
+                    vp.lookup(
+                        comm,
+                        DevicePtr::from_buf(&self.step_io.d_token_ids),
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        self.hidden_size,
+                        stream,
+                    )?;
+                } else {
+                    ops_tensor::embedding_lookup_fp16(
+                        DevicePtr::from_buf(&self.step_io.d_token_ids),
+                        self.embed_tokens,
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        self.hidden_size,
+                        self.vocab_size,
+                        stream,
+                    )?;
+                }
                 if let Some(dv) = self.dsv41_vision.as_mut() {
                     let staged = self.step_io.take_staged_vision_inputs();
                     if !staged.is_empty() {
@@ -467,6 +478,7 @@ impl ModelRunner for DeepseekV41Rank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vram_rt.before_step(input.num_tokens);
         self.step_io.validate_step(input)?;
         self.step_image_runs.clear();
         if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
@@ -530,6 +542,7 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vram_rt.before_step(input.num_tokens);
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         self.prepare_engram_rows(input, bucket_size, false, stream)?;

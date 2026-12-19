@@ -285,6 +285,24 @@ pub struct DeviceBuffer {
     sess_raw: ffi::OnecatSession,
     ptr: *mut c_void,
     nbytes: usize,
+    device_id: i32,
+}
+
+/// Bytes currently held by live `DeviceBuffer`s, per CUDA device (diagnostics only: lets a
+/// VRAM trace split `cudaMemGetInfo` usage into "requested by us" and "everything else"
+/// (CUDA context, cuBLAS handles, allocation rounding, foreign allocators)).
+static LIVE_DEVICE_BUFFER_BYTES: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+fn live_bytes_slot(device_id: i32) -> Option<&'static std::sync::atomic::AtomicU64> {
+    usize::try_from(device_id)
+        .ok()
+        .and_then(|d| LIVE_DEVICE_BUFFER_BYTES.get(d))
+}
+
+/// Sum of the sizes of all live `DeviceBuffer`s on `device_id` (requested bytes, not rounded).
+pub fn live_device_buffer_bytes(device_id: i32) -> u64 {
+    live_bytes_slot(device_id).map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 unsafe impl Send for DeviceBuffer {}
@@ -301,14 +319,20 @@ impl DeviceBuffer {
                 sess_raw: sess.raw(),
                 ptr: ptr::null_mut(),
                 nbytes: 0,
+                device_id: -1,
             });
         }
         let mut ptr: *mut c_void = ptr::null_mut();
         check(unsafe { ffi::onecat_vram_alloc(sess.raw(), nbytes, &mut ptr) })?;
+        let device_id = sess.device_id();
+        if let Some(a) = live_bytes_slot(device_id) {
+            a.fetch_add(nbytes as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(Self {
             sess_raw: sess.raw(),
             ptr,
             nbytes,
+            device_id,
         })
     }
 
@@ -397,6 +421,9 @@ impl Drop for DeviceBuffer {
         if !self.ptr.is_null() {
             unsafe { ffi::onecat_vram_free(self.sess_raw, self.ptr) };
             self.ptr = ptr::null_mut();
+            if let Some(a) = live_bytes_slot(self.device_id) {
+                a.fetch_sub(self.nbytes as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 }

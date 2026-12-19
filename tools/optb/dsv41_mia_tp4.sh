@@ -15,6 +15,14 @@
 # tensors from $OFFICIAL_DENSE_DIR, the EXL3 hook only fills what option X does not cover, e.g. lm_head).
 # A/B at first token: run first-token once per source.
 #
+# Memory switches (GATE 2 follow-up; all default off = engine defaults):
+#   LMHEAD_COPIES=all|int8|none   -> ONECAT_DSV41_LMHEAD_COPIES (INT8/INT4 head copies only feed speculative
+#                                    decoding; none saves ~241 MiB per GPU at TP4)
+#   PREFIX_SNAPSHOTS=1|0          -> ONECAT_DSV41_PREFIX_SNAPSHOTS (0: no prefix-snapshot state rings)
+#   VP_EMBED=1                    -> vocab-parallel embedding: `pack` writes embed_tokens.vp.weight
+#                                    (ONECAT_PACK_DSV41_VOCAB_PARALLEL_EMBED=1) into $PACK (default
+#                                    .../mia-tp4-vp); the engine detects it (-0.92 GiB per GPU, THEORETICAL)
+#   ONECAT_DSV41_VRAM_TRACE=1 (default here): per-stage cudaMemGetInfo lines from rank init.
 # GATE 2 first-token sequence (layer checks, 3 prompts, unpatched comm lib, official dense): tools/optb/first-token/ft-all.sh
 # GPU modes refuse to start unless OPTB_GPU_GATE=APPROVED and some process already holds ~/ai-lab/optb/gpu.lock.
 # They take no lock themselves: run them under the eval harness, which holds the lock, waits for idle GPUs and does
@@ -27,7 +35,15 @@ MODE=${1:-plan}
 REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 MIA=${MIA:-/srv/models/DeepSeek-V4.1-Flash-1214/mia-exl3}
 DL_LOG=${DL_LOG:-$HOME/ai-lab/bench/2026-12-18-optb/audit/dl.log}
-PACK=${PACK:-$HOME/ai-lab/optb/integ-packs/mia-tp4}
+VP_EMBED=${VP_EMBED:-0}
+if [ "$VP_EMBED" = 1 ]; then
+    PACK=${PACK:-$HOME/ai-lab/optb/integ-packs/mia-tp4-vp}
+    export ONECAT_PACK_DSV41_VOCAB_PARALLEL_EMBED=1
+else
+    PACK=${PACK:-$HOME/ai-lab/optb/integ-packs/mia-tp4}
+fi
+LMHEAD_COPIES=${LMHEAD_COPIES:-all}
+PREFIX_SNAPSHOTS=${PREFIX_SNAPSHOTS:-1}
 ENGRAM_DIR=${ENGRAM_DIR:-$HOME/ai-lab/optb/engram-sidecar}
 ONECAT=${ONECAT:-$REPO/crates/target/release/onecat}
 PLAN_BIN=${PLAN_BIN:-$HOME/ai-lab/optb/target-integ-exl3/release/dsv41_exl3_plan}
@@ -51,11 +67,16 @@ export ONECAT_EXL3_MOE_TOKEN_CHUNK=${ONECAT_EXL3_MOE_TOKEN_CHUNK:-256}
 export ONECAT_DSV41_DENSE_FORMAT=${ONECAT_DSV41_DENSE_FORMAT:-fp8}
 export ONECAT_ENGRAM_DIR=$ENGRAM_DIR
 export ONECAT_ENGRAM_CACHE_BITS=${ONECAT_ENGRAM_CACHE_BITS:-24}
-export ONECAT_DSV41_KV_HEADROOM_MIB=${ONECAT_DSV41_KV_HEADROOM_MIB:-2304}   # GATE 2: 1024 would fill cards to ~31.8 GiB
+# GATE 3: cudaMemGetInfo total is 32,494 MiB per card, so the 30,720 MiB bar needs >= 1,774 MiB free at all times;
+# the bar-run headroom = 1,774 + (allocated after the KV pool + largest run-time dip, from the VRAM trace) + 64.
+# Default kept at 2,304 (safe side); ft-gate3.sh passes the value per run.
+export ONECAT_DSV41_KV_HEADROOM_MIB=${ONECAT_DSV41_KV_HEADROOM_MIB:-2304}
 unset ONECAT_HIER_TP4   # GATE 5: stays off until m4's defects are fixed
 export NCCL_P2P_DISABLE=1   # TP4 uses no NCCL; set anyway (GATE condition 3)
 export LD_LIBRARY_PATH=$REPO/build/cpp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-4}
+export ONECAT_DSV41_LMHEAD_COPIES=$LMHEAD_COPIES ONECAT_DSV41_PREFIX_SNAPSHOTS=$PREFIX_SNAPSHOTS
+export ONECAT_DSV41_VRAM_TRACE=${ONECAT_DSV41_VRAM_TRACE:-1}
 
 say() { echo "[$(date -u +%FT%TZ)] $*"; }
 die() { echo "REFUSED: $*" >&2; exit 2; }
@@ -80,7 +101,8 @@ check() {
     done
     if [ -f "$PACK/stage_info.json" ]; then say "pack        $PACK ok"; else say "pack        $PACK not built"; fi
     say "dense       format=$ONECAT_DSV41_DENSE_FORMAT source=$DENSE_SOURCE (official dir: $([ -d "$OFFICIAL_DENSE_DIR" ] && echo present || echo missing))"
-    say "context     MAX_CONTEXT=$MAX_CONTEXT PREFILL_CHUNK=$PREFILL_CHUNK"
+    say "context     MAX_CONTEXT=$MAX_CONTEXT PREFILL_CHUNK=$PREFILL_CHUNK headroom=${ONECAT_DSV41_KV_HEADROOM_MIB} MiB"
+    say "savers      LMHEAD_COPIES=$LMHEAD_COPIES PREFIX_SNAPSHOTS=$PREFIX_SNAPSHOTS VP_EMBED=$VP_EMBED (pack $PACK)"
     say "gpu gate    OPTB_GPU_GATE=${OPTB_GPU_GATE:-unset} (GPU modes need APPROVED)"
 }
 
@@ -101,6 +123,8 @@ run_tp4() {
     local sub=$1; shift
     local tag; tag=$(date -u +%Y%m%dT%H%M%SZ)
     say "$sub (dense $ONECAT_DSV41_DENSE_FORMAT, source $DENSE_SOURCE) -> $LOGDIR/$sub-tp4-$DENSE_SOURCE-$tag.log"
+    say "ONECAT_* for the engine: $(env | grep '^ONECAT_' | sort | tr '\n' ' ')"
+    say "context MAX_CONTEXT=$MAX_CONTEXT PREFILL_CHUNK=$PREFILL_CHUNK headroom=$ONECAT_DSV41_KV_HEADROOM_MIB MiB LMHEAD_COPIES=$LMHEAD_COPIES PREFIX_SNAPSHOTS=$PREFIX_SNAPSHOTS VP_EMBED=$VP_EMBED pack=$PACK"
     set +e
     "$ONECAT" "$sub" --model "$MIA" --pack-dir "$PACK" --tp 4 --devices 0,1,2,3 --max-context "$MAX_CONTEXT" \
         --prefill-chunk "$PREFILL_CHUNK" --gpu-memory-util "$GMU" --mtp-steps 0 --no-cudagraph "$@" \
@@ -116,7 +140,8 @@ plan)
     [ -x "$PLAN_BIN" ] || die "planner missing: cargo build --release -p onecat-exl3 --bin dsv41_exl3_plan"
     "$PLAN_BIN" --exl3-dir "$MIA" --headers-dir "$HEADERS" --layer-split 40 --tp 4 --split ep \
         --dense "$ONECAT_DSV41_DENSE_FORMAT" --engram-cache-bits "$ONECAT_ENGRAM_CACHE_BITS" \
-        --max-context "${PLAN_MAX_CONTEXT:-$MAX_CONTEXT}" --max-step-tokens "$PREFILL_CHUNK" --slots "${PLAN_SLOTS:-8}"
+        --max-context "${PLAN_MAX_CONTEXT:-$MAX_CONTEXT}" --max-step-tokens "$PREFILL_CHUNK" \
+        --headroom-mib "$ONECAT_DSV41_KV_HEADROOM_MIB" --lmhead-copies "$LMHEAD_COPIES" --vocab-parallel-embed "$VP_EMBED"
     ;;
 check) check ;;
 pack)
@@ -124,7 +149,7 @@ pack)
     [ -x "$ONECAT" ] || die "onecat binary missing: $ONECAT"
     mkdir -p "$(dirname "$PACK")" "$LOGDIR"
     say "pack -> $PACK"
-    nice -n 10 "$ONECAT" pack --model "$MIA" --out "$PACK" --tp 4 2>&1 | tee "$LOGDIR/pack-tp4.log"
+    nice -n 10 "$ONECAT" pack --model "$MIA" --out "$PACK" --tp 4 2>&1 | tee "$LOGDIR/pack-$(basename "$PACK").log"
     du -sh "$PACK"
     ;;
 first-token)

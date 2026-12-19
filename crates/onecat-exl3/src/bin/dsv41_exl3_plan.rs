@@ -39,7 +39,16 @@ struct Args {
     engram_cache_bits: u32,
     max_context: u64,
     max_step_tokens: u64,
-    slots: u64,
+    /// `ONECAT_DSV41_KV_HEADROOM_MIB` of the run (KV + prefix rings get free - headroom).
+    headroom_mib: u64,
+    /// `cudaMemGetInfo` total of one card (V100-PCIE-32GB: 31.73 GiB in the engine's plan line).
+    cuda_total_mib: u64,
+    /// CUDA context + cuBLAS/cuBLASLt handles (THEORETICAL until the VRAM trace measures it).
+    ctx_mib: u64,
+    /// `ONECAT_DSV41_LMHEAD_COPIES`: all | int8 | none.
+    lmhead_copies: String,
+    /// `ONECAT_PACK_DSV41_VOCAB_PARALLEL_EMBED=1` pack.
+    vocab_parallel_embed: bool,
 }
 
 fn parse_args() -> Result<Args> {
@@ -83,7 +92,14 @@ fn parse_args() -> Result<Args> {
         engram_cache_bits: get("engram-cache-bits", "24").parse()?,
         max_context: get("max-context", "262144").parse()?,
         max_step_tokens: get("max-step-tokens", "2048").parse()?,
-        slots: get("slots", "8").parse()?,
+        headroom_mib: get("headroom-mib", "2304").parse()?,
+        cuda_total_mib: get("cuda-total-mib", "32494").parse()?,
+        ctx_mib: get("ctx-mib", "400").parse()?,
+        lmhead_copies: match get("lmhead-copies", "all").as_str() {
+            v @ ("all" | "int8" | "none") => v.to_string(),
+            other => bail!("--lmhead-copies {other}: expected all|int8|none"),
+        },
+        vocab_parallel_embed: get("vocab-parallel-embed", "0") == "1",
     })
 }
 
@@ -145,23 +161,55 @@ fn kv_per_token(cfg: &Value, layers: &std::ops::Range<usize>) -> f64 {
 }
 
 /// Activations + workspaces at `tok` step tokens (vram_plan.py `act_bytes`).
+/// Step buffers `deepseek_v41/init.rs` allocates between the weights and KV sizing (TP `tp`,
+/// `tok` = max step tokens, 1 active sequence, 16K-32K context), from the code (optb/integ
+/// GATE 2 follow-up; the previous formula missed the indexer, DCP, Engram and RoPE buffers,
+/// ~210 MiB at 512 tokens). The MoE workspace has a 160 MiB floor; the indexer score buffer a
+/// 32M-element FP16 floor.
 fn act_bytes(tok: u64, tp: u64) -> u64 {
-    let (h, ql, qflat, top, inter) = (5120u64, 1280u64, 64 * 512 / tp, 6u64, 2304 / tp);
-    let mut b = tok
-        * (4 * h * 4
-            + 4 * 4 * 3
-            + 16 * 4
-            + h * 2 * 2
-            + h * 4
-            + ql * 2
-            + qflat * 2 * 2
-            + 512 * 2 * 2
-            + 512 * 4 * 2
-            + (8 / tp * 1024) * 2);
-    b += tok * top * 4 * 2 + tok * h * 4 + tok * 2 * inter * 2 + tok * inter * 2 + tok * h * 2;
-    b += (160 * MIB).max((tok * top * (inter + h.max(2 * inter)) * 2 + 8 * MIB).min(320 * MIB))
-        + 16 * MIB;
+    let (h, ql, qflat, top, sh) = (5120u64, 1280u64, 64 * 512 / tp, 6u64, 2304 / tp);
+    let (wo, idx_heads, rows) = (8 / tp * 1024, 32 / tp, 240u64.min(tok));
+    let c2 = 18u64; // ratio-2 KV-source layers with a C2 partial state
+    let mut b = tok * 4 * h * 4 // mHC residual stream (FP32, 4 streams)
+        + tok * (16 * 3 + 64) + tok.max(1) * 4 * 160 // HC pre/post/comb/mixes (upper bound)
+        + tok * h * (2 + 2 + 4) // block in / out FP16 / out FP32
+        + tok * (ql + qflat + 2 * 512) * 2 // q latent, q full, kv + comp latent
+        + 2 * tok * 512 * 4 // C2 kv / score FP32
+        + c2 * (80 * 2 * 512 * 4 + 2 * 6 * 2 * 512 * 4) // C2 verify + slot histories
+        + tok * (qflat + wo) * 2; // attention out, o_mid
+    let idx_qw = idx_heads * 128 * 2 + idx_heads * 4;
+    b += tok * (idx_qw + 128 * 2 + idx_heads * 4) + tp * rows * (idx_qw + idx_heads * 4) // indexer q/k/w + AG
+        + (32 << 20) * 2 + (4 << 20) * 2 // indexer scores + block max (floors)
+        + rows * 2048 * 8 * (1 + tp) // top-k pairs local + AG
+        + tok * (512 + 2048) * 4; // top-k ids + candidate blocks
+    let o_slice = rows * (64 / tp) * 512 * 2;
+    b += tp * o_slice + 2 * tp * (o_slice + rows * (64 / tp) * 4); // DCP Q AG + O/LSE send/recv
+    b += (tok * 4).max(512) * 384 + tok * top * 8 + tok * h * 4 + tok * sh * 3 * 2 + tok * h * 2; // MoE
+    b += tok * 6144 * 2
+        + tok * (5 * h / tp) * 2
+        + tp * 256.min(tok) * (5 * h / tp) * 2
+        + 2 * tok * 24 * 264; // Engram
+    b += 2 * 16384 * 64 * 4; // RoPE caches
+    b += 80 * (129_280 / tp) * 4 + 129_280 * 8; // lm_head logits buffers (approx.)
+    b +=
+        (160 * MIB).max((tok * top * (sh + h.max(2 * sh)) * 2 + 8 * MIB).min(320 * MIB)) + 16 * MIB;
+    b += 2 * (40 * 144 * 512 * 2 + c2 * 2 * 512 * 4); // active state rings (2 slots)
     b
+}
+
+/// Applies the GATE 2 follow-up memory switches to one rank's weight bytes.
+fn apply_savers(a: &Args, b: &mut onecat_exl3::plan::RankBytes) {
+    let vocab_local = b.head / (5120 * 2);
+    match a.lmhead_copies.as_str() {
+        "none" => b.head_copies = 0,
+        // keep the INT8 copy + its g128 scales, drop INT4 + g64 scales (plan::lm_head_copy_bytes)
+        "int8" => b.head_copies = b.head_copies.min(vocab_local * 5120 + 40 * vocab_local * 2),
+        _ => {}
+    }
+    if a.vocab_parallel_embed && a.tp > 1 && b.embed > 0 {
+        let row = 5120 * 2;
+        b.embed = (b.embed / row / a.tp as u64 + 1) * row + 129_280 * 4; // rows + zero row + id map
+    }
 }
 
 fn main() -> Result<()> {
@@ -228,38 +276,54 @@ fn main() -> Result<()> {
         a.dense, a.split
     );
     println!(
-        "| GPU | stage | layers | routed+tables | dense | raw | embed | lm_head | head copies | **weights** | KV | rings | act+ws | CUDA ctx | **total** | to 30 GiB |"
+        "lm_head copies: {}; vocab-parallel embedding: {}; KV headroom {} MiB of {} MiB (cudaMemGetInfo total); CUDA ctx {} MiB (THEORETICAL)",
+        a.lmhead_copies, a.vocab_parallel_embed, a.headroom_mib, a.cuda_total_mib, a.ctx_mib
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!(
+        "| GPU | stage | layers | routed+tables | dense | engram wkv | raw | embed | lm_head | head copies | **weights** | act+ws | CUDA ctx | **pre-KV** | free at KV sizing | **above headroom** | KV needed ({} tok, DCP) |",
+        a.max_context
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
     for (si, stg) in topo.stages.iter().enumerate() {
-        let kv = kv_per_token(&cfg, &stg.layers) * a.max_context as f64;
-        let rings = (stg.layers.len() as u64 * 144 * 512 * 2 * (a.slots + 1)) as f64;
+        // The compressed KV is sharded over the DCP group (= TP group here) by tokens.
+        let kv = kv_per_token(&cfg, &stg.layers) * a.max_context as f64 / a.tp as f64;
         let act = act_bytes(a.max_step_tokens, a.tp as u64) as f64;
-        let ctx = (400 * MIB) as f64;
+        let ctx = (a.ctx_mib * MIB) as f64;
         for (r, b) in rb[si].iter().enumerate() {
+            let mut b = b.clone();
+            apply_savers(&a, &mut b);
             let w = b.total() as f64;
-            let tot = w + kv + rings + act + ctx;
+            let pre = w + act + ctx;
+            let free = (a.cuda_total_mib * MIB) as f64 - pre;
+            let above = free - (a.headroom_mib * MIB) as f64;
             println!(
-                "| {} | {si} | {}-{} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | **{:.2}** | {:.2} | {:.2} | {:.2} | {:.2} | **{:.2}** | {:+.2} |",
+                "| {} | {si} | {}-{} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | **{:.2}** | {:.2} | {:.2} | **{:.2}** | {:.2} | **{:+.2}** | {:.2} |",
                 stg.gpus[r],
                 stg.layers.start,
                 stg.layers.end - 1,
                 (b.routed + b.routed_tables) as f64 / GIB,
                 b.dense as f64 / GIB,
+                b.engram as f64 / GIB,
                 b.raw as f64 / GIB,
                 b.embed as f64 / GIB,
                 b.head as f64 / GIB,
                 b.head_copies as f64 / GIB,
                 w / GIB,
-                kv / GIB,
-                rings / GIB,
                 act / GIB,
                 ctx / GIB,
-                tot / GIB,
-                30.0 - tot / GIB
+                pre / GIB,
+                free / GIB,
+                above / GIB,
+                kv / GIB
             );
         }
     }
+    println!(
+        "The engine gives KV + prefix-snapshot rings everything above the headroom (init.rs). With prefix \
+         snapshots on, rings take ~50 % of it (at least min(64 slots x {:.1} MiB, 55 %)); the KV pool needs >= 16 \
+         blocks to start. Card usage after init ~= total - headroom + post-KV allocations (staging, lazy cuBLAS).",
+        (40 * 144 * 512 * 2 + 18 * 2 * 512 * 4) as f64 / MIB as f64
+    );
 
     println!("\n## Load plan per rank (what the engine will do, in order)");
     for (si, stg) in topo.stages.iter().enumerate() {

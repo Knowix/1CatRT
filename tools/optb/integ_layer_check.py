@@ -9,7 +9,10 @@
 #           max abs error, relative error.
 #   routed: y[t] = sum over the rank's local slots j of w[t,j] * W2_e (silu(min(W1_e x, L)) * clamp(W3_e x, -L, L))
 #           in float64, vs the GPU FP32 output -> relative error; also the same sum over ALL slots, to
-#           show that the other ranks' experts were skipped.
+#           show that the other ranks' experts were skipped. With the 4-rank dump (moe_y_r{0..3}.f32,
+#           `local_experts_by_rank`): every rank vs its own local-expert reference (< 2e-3), the local sets
+#           must partition the 384 experts, and SUM over ranks vs the all-expert reference < 1e-3
+#           (auditor CHECKPOINT-3 A, "the 4 ranks' outputs add up").
 # Usage: python3 -I integ_layer_check.py --mia DIR --dump DIR --ref-module .../dense_ref.py [--json out.json]
 import argparse
 import importlib.util
@@ -99,9 +102,11 @@ def main():
     w = np.fromfile(os.path.join(a.dump, 'moe_w.f32'), np.float32).reshape(T, K).astype(np.float64)
     y = np.fromfile(os.path.join(a.dump, 'moe_y.f32'), np.float32).reshape(T, H).astype(np.float64)
     local = set(m['local_experts'])
+    by_rank = {int(r): set(v) for r, v in m.get('local_experts_by_rank', {}).items()}
     lp = f"layers.{m['layer']}.ffn.experts"
     y_local = np.zeros((T, H))
     y_all = np.zeros((T, H))
+    y_rank_ref = {r: np.zeros((T, H)) for r in by_rank}
     for e in sorted({int(v) for v in ids.flat}):  # one expert decoded at a time (~0.3 GB float64)
         w1, w3, w2 = (decode(R, st, f"{lp}.{e}.{p}") for p in ('w1', 'w3', 'w2'))
         for t, j in zip(*np.nonzero(ids == e)):
@@ -112,6 +117,9 @@ def main():
             y_all[t] += c
             if e in local:
                 y_local[t] += c
+            for r, loc in by_rank.items():
+                if e in loc:
+                    y_rank_ref[r][t] += c
         del w1, w3, w2
     rel_local = float(np.linalg.norm(y - y_local) / np.linalg.norm(y_local))
     rel_all = float(np.linalg.norm(y - y_all) / np.linalg.norm(y_all))
@@ -123,6 +131,30 @@ def main():
                   'max_abs_err': float(np.abs(y - y_local).max()), 'norm_ref': float(np.linalg.norm(y_local))}
     print(f"MOE layer {m['layer']} EP4 rank {m['rank']}: {n_local}/{T * K} local slots, rel err vs local-expert "
           f"ref {rel_local:.3e}, vs all-expert ref {rel_all:.3e} (must be large) {'OK' if good else 'FAIL'}")
+    if by_rank:
+        parts = sorted(e for v in by_rank.values() for e in v)
+        partition = sorted(by_rank) == [0, 1, 2, 3] and parts == list(range(384))
+        ys = {r: np.fromfile(os.path.join(a.dump, f'moe_y_r{r}.f32'), np.float32).reshape(T, H).astype(np.float64)
+              for r in by_rank}
+        per = {}
+        for r in sorted(ys):
+            nrm = np.linalg.norm(y_rank_ref[r])
+            n_r = int(sum(int(e) in by_rank[r] for e in ids.flat))
+            rel_r = float(np.linalg.norm(ys[r] - y_rank_ref[r]) / nrm) if nrm > 0 else float(np.abs(ys[r]).max())
+            g = rel_r < 2e-3
+            per[r] = {'local_slots': n_r, 'rel_err_vs_rank_local_ref': rel_r, 'ok': g}
+            ok &= g
+            print(f"MOE rank {r}: {n_r}/{T * K} local slots, rel err vs its local-expert ref {rel_r:.3e} "
+                  f"{'OK' if g else 'FAIL'}")
+        y_sum = sum(ys.values())
+        rel_sum = float(np.linalg.norm(y_sum - y_all) / np.linalg.norm(y_all))
+        g = partition and rel_sum < 1e-3
+        ok &= g
+        res['moe']['ranks'] = per
+        res['moe']['experts_partitioned'] = partition
+        res['moe']['rel_err_sum_of_4_ranks_vs_all_experts_ref'] = rel_sum
+        print(f"MOE 4-rank sum vs all-expert ref: rel err {rel_sum:.3e} (bar 1e-3), local sets partition "
+              f"0..383: {partition} {'OK' if g else 'FAIL'}")
     res['pass'] = bool(ok)
     if a.json:
         json.dump(res, open(a.json, 'w'), indent=1)

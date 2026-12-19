@@ -7,7 +7,9 @@
 // dequantised to FP16 via `exl3_dense.rs` and converted by optb/dense's `DenseStore`).
 // This pack holds only the raw (non-EXL3) tensors the engine resolves from its `WeightArena`,
 // converted exactly like `pack_dsv41.rs` does for the official checkpoint:
-//   stage 0  : embed_tokens.weight (BF16 -> FP16)
+//   stage 0  : embed_tokens.weight (BF16 -> FP16); with ONECAT_PACK_DSV41_VOCAB_PARALLEL_EMBED=1 and
+//              tp > 1 instead `embed_tokens.vp.weight`: each rank's vocab/tp rows + one zero row
+//              (TP rows; the engine looks up remapped ids and sums the ranks with one FP16 all-reduce)
 //   per layer: norms, hc_{attn,ffn}_{fn,base,scale}, ffn.gate.{weight,bias,bias_vl},
 //              attn.compressor.norm.weight, attn.indexer.k_norm.weight            (replicated)
 //              attn.attn_sink (FP32), attn.indexer.weights_proj.weight (FP16)       (TP rows)
@@ -124,6 +126,23 @@ fn row_split(
     })
 }
 
+/// `embed_tokens.vp.weight`: rank r gets rows `[r*V/tp, (r+1)*V/tp)` of the embedding (FP16) plus
+/// one zero row at index V/tp, the lookup target of every id another rank owns.
+fn vocab_parallel_embed_entry(
+    store: &RawSafetensorsStore,
+    key: &str,
+    tp: usize,
+) -> Result<PreparedShardedEntry> {
+    let mut e = row_split(store, key, tp, "fp16")?;
+    let hidden = usize::try_from(e.shape[1])?;
+    for b in &mut e.per_rank {
+        b.resize(b.len() + hidden * 2, 0);
+    }
+    e.shape[0] += 1;
+    e.name = "embed_tokens.vp.weight".to_string();
+    Ok(e)
+}
+
 /// Rewrites `out_dir/config.json`: FP8 `original_quantization_config` as `quantization_config`,
 /// plus `onecat_exl3_dir`.
 fn rewrite_config(model_dir: &Path, out_dir: &Path) -> Result<()> {
@@ -212,7 +231,9 @@ pub fn pack_deepseek_v41_exl3_aux_stage(
         })
         .collect::<Result<Vec<_>>>()?;
 
-    if is_first {
+    let vocab_parallel_embed = tp > 1
+        && std::env::var("ONECAT_PACK_DSV41_VOCAB_PARALLEL_EMBED").is_ok_and(|v| v.trim() == "1");
+    if is_first && !vocab_parallel_embed {
         let ek = store
             .resolve_key(&["embed.weight", "model.embed_tokens.weight"])
             .ok_or_else(|| anyhow::anyhow!("missing embed weight"))?;
@@ -245,6 +266,17 @@ pub fn pack_deepseek_v41_exl3_aux_stage(
     }
     for w in &mut writers {
         w.finish_replicated_phase()?;
+    }
+    if is_first && vocab_parallel_embed {
+        let ek = store
+            .resolve_key(&["embed.weight", "model.embed_tokens.weight"])
+            .ok_or_else(|| anyhow::anyhow!("missing embed weight"))?;
+        write_sharded_entries_parallel(
+            &mut writers,
+            &[vocab_parallel_embed_entry(&store, &ek, tp)?],
+            opts.checksum,
+        )?;
+        info!(tp, "packed vocab-parallel embedding embed_tokens.vp.weight");
     }
     for l in start_layer..end_layer {
         let lp = format!("layers.{l}");

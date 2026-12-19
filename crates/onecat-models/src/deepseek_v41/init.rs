@@ -55,6 +55,7 @@ impl DeepseekV41Rank {
         super::engram_peer::maybe_start_engram_peer_server();
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
+        let mut vt = super::vram_trace::VramTrace::new(sess, rank);
         let (pp_recv_comm, pp_send_comm, pp_recv_peer, pp_send_peer, pp_stage, pp_size) =
             match pp_cfg {
                 Some(cfg) => (
@@ -166,6 +167,7 @@ impl DeepseekV41Rank {
             )?;
         }
         dense_store.finish(rank);
+        vt.mark("dense store (EXL3 -> dense format, incl. lm_head FP16 shard)");
         let dense = &dense_store;
 
         // Derive runtime dimensions directly from loaded arena weights.
@@ -231,9 +233,18 @@ impl DeepseekV41Rank {
         let block_size = plan.block_size as i32;
 
         // Stage boundary weights
-        let embed_tokens = arena
-            .get_opt("embed_tokens.weight")
-            .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
+        let embed_vp_src = arena.get_opt("embed_tokens.vp.weight").map(|(m, p)| {
+            (
+                DevicePtr::from_raw(p),
+                m.shape.first().copied().unwrap_or(0) as usize,
+            )
+        });
+        let embed_tokens = match embed_vp_src {
+            Some((p, _)) => p,
+            None => arena
+                .get_opt("embed_tokens.weight")
+                .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p)),
+        };
         let final_norm = arena
             .get_opt("norm.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
@@ -320,6 +331,7 @@ impl DeepseekV41Rank {
                 });
             }
         }
+        vt.mark("engram channels");
 
         let BoundStageLayers {
             mut layers,
@@ -345,6 +357,7 @@ impl DeepseekV41Rank {
             &mut kv_source_to_slot,
             stream,
         )?;
+        vt.mark("bind_stage_layers (routed EXL3 experts, indexer, compressor, hc)");
 
         // Dual RoPE caches: window (base=10k) and compressed (base=160k YaRN).
         let max_rope_pos = plan.max_context.max(16384) as i32;
@@ -580,6 +593,32 @@ impl DeepseekV41Rank {
             sess.alloc_buffer(0)?
         };
 
+        vt.mark("step activations (attention, indexer, DCP, MoE, Engram, PP)");
+        let embed_vp = match embed_vp_src {
+            Some((table, rows)) => {
+                if plan.mtp_steps > 0 {
+                    bail!(
+                        "vocab-parallel embedding (embed_tokens.vp.weight) is not wired for MTP / DSpark"
+                    );
+                }
+                let vp = super::embed_vp::EmbedVocabParallel::new(
+                    sess,
+                    table,
+                    rows,
+                    vocab_size as usize,
+                    tp_size,
+                    rank % tp_size,
+                    max_step_tokens,
+                    stream,
+                )?;
+                info!(
+                    rank,
+                    rows, "DeepSeek-V4.1 vocab-parallel embedding (TP rows + zero row)"
+                );
+                Some(vp)
+            }
+            None => None,
+        };
         let has_lm_head = !lm_head_ptr.is_null();
         let mut lm_head = UnifiedLmHead::new(
             sess,
@@ -610,9 +649,22 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        vt.mark("lm_head buffers");
+        // `ONECAT_DSV41_LMHEAD_COPIES=all (default) | int8 | none`: the INT8 (QPN8) and INT4 (QPN4)
+        // packed copies of the FP16 head shard are read only by the speculative candidate selector
+        // (`blocks/spec_selector.rs`; QPN4 only at hidden 2048/2560, never at 5120). With MTP / DSpark
+        // off, `none` saves ~245 MiB per rank at TP4 (32,320 x 5,120); `int8` drops the INT4 copy.
         if has_lm_head {
-            lm_head.init_qpn8_qpn4_heads(sess, true, stream)?;
+            match std::env::var("ONECAT_DSV41_LMHEAD_COPIES").as_deref() {
+                Ok("none") => info!(rank, "DeepSeek-V4.1 lm_head QPN8/QPN4 copies skipped"),
+                Ok("int8") => lm_head.init_qpn8_qpn4_heads(sess, false, stream)?,
+                Ok("all") | Err(_) => lm_head.init_qpn8_qpn4_heads(sess, true, stream)?,
+                Ok(other) => {
+                    bail!("ONECAT_DSV41_LMHEAD_COPIES={other}: expected all | int8 | none")
+                }
+            }
         }
+        vt.mark("lm_head QPN8/QPN4 copies");
         let moe_ws_need = max_step_tokens
             * (top_k as usize)
             * ((moe_inter_local as usize)
@@ -625,6 +677,7 @@ impl DeepseekV41Rank {
         let shared_stream = Stream::new(sess, false)?;
         let ev_shared_start = Event::new(sess, false)?;
         let ev_shared_done = Event::new(sess, false)?;
+        vt.mark("MoE workspace + shared workspace");
 
         let qpn8_prepacked_count = prepack_stage_weights(
             sess,
@@ -637,6 +690,7 @@ impl DeepseekV41Rank {
             moe_inter_local,
             stream,
         )?;
+        vt.mark("prepack (in place)");
 
         // Size prefix snapshot slots dynamically from post-load free VRAM before INT8 KV.
         // `ONECAT_DSV41_KV_HEADROOM_MIB` overrides the KV-sizing reserve: the 5 GiB / 2 GiB defaults
@@ -651,15 +705,20 @@ impl DeepseekV41Rank {
                 2_147_483_648
             });
         let pre_ring_info = device_query(sess.device_id())?;
-        let num_prefix_slots = resolve_dsv41_prefix_snapshot_slots(
-            plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
-            pre_ring_info.free_vram_bytes,
-            headroom_bytes,
-            active_state_slots,
-            layers.len(),
-            num_c2_states,
-            plan.scheduler.prefix_state_vram_ratio,
-        );
+        // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
+        // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
+        let prefix_snapshots_on =
+            std::env::var("ONECAT_DSV41_PREFIX_SNAPSHOTS").map_or(true, |v| v.trim() != "0");
+        let num_prefix_slots = prefix_snapshots_on as usize
+            * resolve_dsv41_prefix_snapshot_slots(
+                plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
+                pre_ring_info.free_vram_bytes,
+                headroom_bytes,
+                active_state_slots,
+                layers.len(),
+                num_c2_states,
+                plan.scheduler.prefix_state_vram_ratio,
+            );
         let total_state_slots = active_state_slots + num_prefix_slots;
         let mut c2_partial_states = Vec::with_capacity(num_c2_states);
         for _ in 0..num_c2_states {
@@ -670,6 +729,7 @@ impl DeepseekV41Rank {
         for _ in 0..layers.len() {
             win_ring_caches.push(sess.alloc_zeroed(win_ring_bytes_per_layer, stream)?);
         }
+        vt.mark("prefix snapshot rings + c2 states");
 
         // Per-physical-block INT8 compressed KV (512B + 32B scales = 544B/row) +
         // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row.
@@ -689,6 +749,18 @@ impl DeepseekV41Rank {
         let raw_usable_virt = max_safe_virt.min(2_250_000);
         // Align usable virtual blocks to a multiple of `dcp_size` so all shards are balanced.
         let usable_kv_blocks = (raw_usable_virt / dcp_size) * dcp_size;
+        info!(
+            rank,
+            free_mib = dev_info.free_vram_bytes >> 20,
+            headroom_mib = headroom_bytes >> 20,
+            avail_for_kv_mib = avail_for_kv >> 20,
+            bytes_per_phys_block,
+            num_prefix_slots,
+            active_state_slots,
+            ring_mib_per_layer = win_ring_bytes_per_layer >> 20,
+            usable_kv_blocks,
+            "DeepSeek-V4.1 KV sizing (free after load - ONECAT_DSV41_KV_HEADROOM_MIB)"
+        );
         onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
         let dummy_kv_block = usable_kv_blocks as i32;
         let phys_usable_blocks = usable_kv_blocks / dcp_size;
@@ -711,6 +783,7 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        vt.mark("step staging");
         let (has_vision, dsv41_vision) = if start_layer == 0 {
             let mut hv = step_io.attach_vision_from_arena(sess, &arena, hidden_size, stream)?;
             let dv = onecat_vision::deepseek_vit::DeepseekV41VisionTower::try_load_from_model_dir(
@@ -739,6 +812,7 @@ impl DeepseekV41Rank {
         }
 
         ops_mem::stream_sync(stream)?;
+        vt.mark("vision + KV pool");
         info!(
             rank,
             pp_stage,
@@ -824,6 +898,8 @@ impl DeepseekV41Rank {
             dummy_kv_block,
             phys_dummy_kv_block,
             embed_tokens,
+            embed_vp,
+            vram_rt: super::vram_trace::VramRuntime::new(sess, rank),
             final_norm,
             lm_head,
             step_io,

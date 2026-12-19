@@ -159,7 +159,7 @@ fn mia_metadata_inventory_and_budget() {
                     chunks += ch.len();
                 }
                 let fp16: u64 = canon.values().map(|(r, c)| (r * c * 2) as u64).sum();
-                let want = b16.dense + b16.head;
+                let want = b16.dense + b16.engram + b16.head;
                 println!(
                     "DENSE_HOOK {title} stage={s} rank={r} jobs={} tensors={} chunks={chunks} trellis={:.3} GiB max_chunk={:.2} Mi elems fp16={:.3} GiB planner_fp16={:.3} GiB",
                     jobs.len(),

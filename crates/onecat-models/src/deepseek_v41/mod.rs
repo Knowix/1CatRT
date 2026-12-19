@@ -17,6 +17,7 @@
 pub mod dense_fmt;
 mod dspark;
 mod dspark_load;
+mod embed_vp;
 mod engram;
 mod engram_host;
 mod engram_io;
@@ -33,6 +34,7 @@ mod pd_kv;
 mod pp_io;
 mod types;
 mod verify;
+mod vram_trace;
 mod weights;
 
 #[cfg(test)]
@@ -73,6 +75,8 @@ struct EngramChannel {
 }
 
 pub struct DeepseekV41Rank {
+    /// First field: dropped first, so its end-of-run VRAM sample sees every buffer still alive.
+    vram_rt: vram_trace::VramRuntime,
     _arena: WeightArena,
     /// Converted dense projections of non-FP8 checkpoints (kept alive; empty on the official path).
     _dense_store: dense_fmt::DenseStore,
@@ -133,6 +137,9 @@ pub struct DeepseekV41Rank {
 
     // Stage boundary weights & shared runtime blocks
     embed_tokens: DevicePtr,
+    /// Vocab-parallel embedding (pack has `embed_tokens.vp.weight`); `embed_tokens` then points at
+    /// the local table so `is_first_stage` still holds.
+    embed_vp: Option<embed_vp::EmbedVocabParallel>,
     final_norm: DevicePtr,
     lm_head: UnifiedLmHead,
     step_io: StepDeviceStaging,

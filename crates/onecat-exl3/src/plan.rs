@@ -119,6 +119,9 @@ pub struct RankBytes {
     pub routed: u64,
     pub routed_tables: u64,
     pub dense: u64,
+    /// Engram `wkv` projections (dense format; the engine takes them from the sidecar, not the
+    /// dense store). Separate from `dense` so `dense` compares with the dense store's `kept_mib`.
+    pub engram: u64,
     pub raw: u64,
     pub embed: u64,
     pub head: u64,
@@ -132,6 +135,7 @@ impl RankBytes {
         self.routed
             + self.routed_tables
             + self.dense
+            + self.engram
             + self.raw
             + self.embed
             + self.head
@@ -310,6 +314,8 @@ pub fn rank_weight_bytes(
                 if dense != DenseMode::Exl3 {
                     r.head_copies += lm_head_copy_bytes(n / tpu, k);
                 }
+            } else if m.canonical.contains(".engram.") {
+                r.engram += per_rank;
             } else {
                 r.dense += per_rank;
             }
