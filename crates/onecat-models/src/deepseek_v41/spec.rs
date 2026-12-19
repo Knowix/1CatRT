@@ -35,6 +35,7 @@ use crate::{ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::DeepseekV41Rank;
 use super::spec_graph::{ENV_SPEC_GRAPHS, SpecGraphState, parse_spec_graphs};
+use super::spec_phase::{ENV_SPEC_PHASES, Phase, PhaseTimer};
 use super::types::{DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K};
 
 pub const ENV_SPEC: &str = "ONECAT_DSV41_SPEC";
@@ -461,6 +462,8 @@ pub struct Dsv41Spec {
     pub pending_prefill_ctx: Option<(Vec<i32>, Vec<i32>)>,
     /// dspark with `ONECAT_DSV41_SPEC_GRAPHS=1` and CUDA graphs on (`spec_graph.rs`).
     pub graphs: Option<SpecGraphState>,
+    /// `ONECAT_DSV41_SPEC_PHASES=1`: per-phase round time (`spec_phase.rs`); off by default.
+    pub phases: PhaseTimer,
 }
 
 impl Dsv41Spec {
@@ -523,6 +526,7 @@ impl Dsv41Spec {
             warn!("{ENV_SPEC_GRAPHS}=1 ignored: CUDA graphs are off (eager rounds)");
         }
         let graphs = (graphs_on && cudagraph).then(SpecGraphState::default);
+        let phases = PhaseTimer::parse(get(ENV_SPEC_PHASES).as_deref())?;
         let slots = SpecSlots::new(max_batch, cfg.k, num_prefix_slots);
         let ngram = NgramLookupDrafter::new(cfg.k, max_batch, max_batch + 2);
         if rank == 0 {
@@ -535,6 +539,7 @@ impl Dsv41Spec {
                 log_every = cfg.log_every,
                 drafter = ?cfg.mode,
                 graphs = graphs.is_some(),
+                phases = phases.on(),
                 "DSV41 speculative decoding ON (greedy verify)"
             );
         }
@@ -547,6 +552,7 @@ impl Dsv41Spec {
             rank,
             pending_prefill_ctx: None,
             graphs,
+            phases,
         }))
     }
 
@@ -578,6 +584,9 @@ impl Dsv41Spec {
             && self.stats.rounds.is_multiple_of(every)
         {
             info!(stats = %self.stats.summary(), "DSV41 spec acceptance");
+            if self.phases.on() {
+                info!(phases = %self.phases.summary(), "DSV41 spec phases (mean ms per round)");
+            }
         }
         Ok(commit)
     }
@@ -589,6 +598,9 @@ impl Drop for Dsv41Spec {
             info!(stats = %self.stats.summary(), "DSV41 spec acceptance (final)");
             if let Some(g) = &self.graphs {
                 info!(graphs = %g.summary(), "DSV41 spec graph rounds (final)");
+            }
+            if self.phases.on() {
+                info!(phases = %self.phases.summary(), "DSV41 spec phases (final, mean ms)");
             }
         }
     }
@@ -638,6 +650,7 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
         let t0 = Instant::now();
+        self.spec_phase_start();
         let b = round.num_seqs.max(0) as usize;
         let k = round.mtp_steps.max(0) as usize;
         let max_batch = self.step_io.max_batch;
@@ -651,6 +664,7 @@ impl DeepseekV41Rank {
         let dspark = spec.cfg.mode == SpecMode::Dspark;
         let (drafts, phys) = if dspark {
             let phys = spec.slots.begin_round(round)?;
+            self.spec_phase(Phase::HostPre, false);
             (
                 self.spec_dspark_draft(sess, comm, round, &phys, stream)?,
                 phys,
@@ -659,9 +673,11 @@ impl DeepseekV41Rank {
             let drafts = spec.draft(round);
             (drafts, spec.slots.begin_round(round)?)
         };
+        self.spec_phase(Phase::Draft, false);
         let step = build_verify_step(round, &drafts, &phys)?;
 
         self.prepare_step_phys(&step, stream)?;
+        self.spec_phase(Phase::HostMid, false);
         self.verify_save_c2 = true;
         if dspark {
             self.spec_dspark_verify_capture(step.num_tokens);
@@ -673,10 +689,14 @@ impl DeepseekV41Rank {
             self.dspark_clear_aux_capture();
         }
         fwd?;
+        self.spec_phase_sync(stream)?;
+        self.spec_phase(Phase::VerifyFwd, false);
         let k1 = k + 1;
         self.snapshot_verify_c2_by_slot(&phys, k1, stream)?;
 
         let verify = self.spec_finish_verify(sess, comm, round, b * k1, stream)?;
+        self.spec_phase(Phase::Finish, false);
+        self.spec_phase_end(false);
         let spec = self.spec_mut()?;
         spec.stats.rounds += 1;
         spec.stats.round_ms_sum += t0.elapsed().as_secs_f64() * 1e3;

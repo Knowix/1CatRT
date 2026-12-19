@@ -36,6 +36,7 @@ mod pd_kv;
 mod pp_io;
 mod spec;
 mod spec_graph;
+mod spec_phase;
 mod stage_graph;
 mod types;
 mod verify;
