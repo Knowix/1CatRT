@@ -60,6 +60,18 @@ DEF_GOAL = BENCH / "goal"
 DEF_LEDGER = DEF_GOAL / "ledger.jsonl"
 DEF_DECODE = "512:6,4096:6,16384:6,65536:6"
 DEF_PREFILL = "2048:3,16384:3,65536:2"
+# plan presets: "default" = quick checks; "final" = the numbers reported to the user (coordinator 2026-12-19:
+# final ledger numbers come from "final" runs only; 3 cold 64K samples so a CCC can judge 64K prefill)
+PRESETS = {"default": {"decode": DEF_DECODE, "prefill": DEF_PREFILL},
+           "final": {"decode": DEF_DECODE, "prefill": "2048:3,16384:3,65536:3"}}
+
+
+def resolve_plan(a):
+    """--preset, then explicit --decode / --prefill override it (a run with an override is not "final")"""
+    pr = PRESETS[a.preset]
+    a.decode = a.decode or pr["decode"]
+    a.prefill = a.prefill or pr["prefill"]
+    a.plan_name = a.preset if (a.decode, a.prefill) == (pr["decode"], pr["prefill"]) else a.preset + "+override"
 EOS_TEXT = "<｜end▁of▁sentence｜>"
 log = evalh.log
 
@@ -236,6 +248,8 @@ def plan_estimate(plan, gen, pf=99.0, dec=24.0, granule=512):
 
 
 def cmd_plan(a):
+    resolve_plan(a)
+    print("preset %s: decode %s, prefill %s" % (a.plan_name, a.decode, a.prefill))
     plan = speed_plan(parse_lens(a.decode), parse_lens(a.prefill), a.warm_ttft)
     for p in plan:
         print("ctx %6d  cold %d  warm %d" % (p["ctx"], p["cold"], p["warm"]))
@@ -563,7 +577,11 @@ def build_line(suite, cfg_name, cfg, R, run_dir, rc, metrics, flags, quality, ex
     line = {"ts": utc(), "suite": suite, "config": cfg_name, "config_file": (cfg or {}).get("_path"),
             "lossless": (cfg or {}).get("lossless"), "notes": (cfg or {}).get("notes"),
             "repo": repo, "branch": branch_of(repo, head, (cfg or {}).get("branch")), "commit": head,
-            "lib_sha256": pin.get("lib1cat_sm70.so"), "onecat_sha256": pin.get("onecat"),
+            "lib_sha256": pin.get("lib1cat_sm70.so"),
+            # a config may run a binary from a shared cargo target dir (env ONECAT=...): hash that file
+            "onecat_sha256": sha256((cfg or {}).get("_env", {}).get("ONECAT")) if ((cfg or {}).get("_env") or {}).get(
+                "ONECAT") else pin.get("onecat"),
+            "onecat_path": ((cfg or {}).get("_env") or {}).get("ONECAT"),
             "env": (cfg or {}).get("_env"), "env_file_sha256": (cfg or {}).get("_env_file_sha256"),
             "env_onecat": R.get("env_onecat"), "launch": R.get("launch"), "run_started": R.get("started"),
             "run_finished": R.get("finished"), "load_s": R.get("load_s"), "rc": rc, "refused": R.get("refused"),
@@ -582,6 +600,7 @@ def build_line(suite, cfg_name, cfg, R, run_dir, rc, metrics, flags, quality, ex
                      "launcher_logdir": str(run_dir / "launcher"), "gate3_log": str(run_dir / "gate3.log"),
                      "vram_csv": str(run_dir / "vram-100ms.csv"), "memavail": str(run_dir / "memavail.txt")}}
     line["verdict"] = (quality or {}).get("verdict", {}).get("verdict") if quality else None
+    line["plan"] = (R.get("goal") or {}).get("plan")      # "final" rows are the numbers for the user
     if extra:
         line.update(extra)
     return line
@@ -602,7 +621,8 @@ def one_run(a, cfg, name, suite, ref=None, extra_line=None):
     why = rules_check(cfg, a)
     if why:
         raise SystemExit("REFUSED: " + why)
-    goal = {"suite": suite, "config": cfg["name"]}
+    goal = {"suite": suite, "config": cfg["name"], "plan": getattr(a, "plan_name", None),
+            "decode": a.decode, "prefill": a.prefill}
     # environment check before taking the lock (wait up to --env-wait-s for the box to calm down)
     t0 = time.time()
     while True:
@@ -722,8 +742,10 @@ def metric_len(k):
 
 
 def cmd_run(a):
+    resolve_plan(a)
     cfg = load_config(a.config)
-    rc, _ = one_run(a, cfg, a.name, a.suite, a.ref)
+    ref = a.ref or (os.path.expanduser(cfg["ref"]) if cfg.get("ref") else None)   # config default reference
+    rc, _ = one_run(a, cfg, a.name, a.suite, ref)
     return rc
 
 
@@ -760,6 +782,7 @@ def ccc_compare(m1, mc, m2, min_effect, min_n=3):
 
 
 def cmd_ccc(a):
+    resolve_plan(a)
     A, B = load_config(a.control), load_config(a.candidate)
     group = a.name
     order = [("control1", A), ("candidate", B), ("control2", A)]
@@ -864,8 +887,10 @@ def main():
         p.add_argument("--gpu-approved", action="store_true", help="add OPTB_GPU_GATE=APPROVED (coordinator gate)")
         p.add_argument("--max-load", type=float, default=3.0)
         p.add_argument("--env-wait-s", type=int, default=0, help="before the lock: wait this long for a calm box")
-        p.add_argument("--decode", default=DEF_DECODE, help="ctx:samples,... (decode c1)")
-        p.add_argument("--prefill", default=DEF_PREFILL, help="ctx:cold samples,... (prefill + cold TTFT)")
+        p.add_argument("--preset", choices=sorted(PRESETS), default="default",
+                       help="speed plan: default (quick checks) or final (numbers for the user)")
+        p.add_argument("--decode", help="ctx:samples,... (decode c1); overrides the preset")
+        p.add_argument("--prefill", help="ctx:cold samples,... (prefill + cold TTFT); overrides the preset")
         p.add_argument("--warm-ttft", type=int, default=1, help="warm samples at a prefill-only length")
         p.add_argument("--gen", type=int, default=128, help="decode intervals per speed sample (writes gen+1)")
         p.add_argument("--forced-n", type=int, default=32)
@@ -902,8 +927,9 @@ def main():
     i.add_argument("--compare-out")
     i.add_argument("--no-ledger", action="store_true")
     p = sub.add_parser("plan")
-    p.add_argument("--decode", default=DEF_DECODE)
-    p.add_argument("--prefill", default=DEF_PREFILL)
+    p.add_argument("--preset", choices=sorted(PRESETS), default="default")
+    p.add_argument("--decode")
+    p.add_argument("--prefill")
     p.add_argument("--warm-ttft", type=int, default=1)
     p.add_argument("--gen", type=int, default=128)
     e = sub.add_parser("envcheck")

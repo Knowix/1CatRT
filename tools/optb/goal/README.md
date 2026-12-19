@@ -43,10 +43,12 @@ REPO/LAUNCHER serve`. Refused: a config that sets OPTB_GPU_GATE, LOGDIR, PORT or
 NCCL_P2P_DISABLE to anything but 1, or turns ONECAT_HIER_TP4 on without `--rules-ok ONECAT_HIER_TP4` (only after a
 posted gate). `pin`: evalh refuses a dirty tree or HEAD != pin (rc 96 here). `lossless` picks the quality verdict.
 
-**Note (2026-12-19 13:2x):** optb/integ moved from 463039e71 to 0f0bd3261 (hygiene merge, "no behaviour change";
-csrc unchanged, onecat hash changed) and `~/ai-lab/optb/wt-integ` follows it, so `configs/m3-eager.json` (pin
-463039e71) is refused there until the coordinator picks the baseline pin (re-pin to 0f0bd3261, or a built worktree
-at 463039e71).
+Configs (2026-12-19, coordinator): `m3-eager` = baseline, pinned to optb/integ **0f0bd3261** in `wt-integ` (the
+hygiene merge of 463039e71); `fast-graphs-hostgap` = candidate, `wt-hostgap` at f42822c16, GRAPHS=1,
+ONECAT_DSV41_HOSTGAP=1, onecat from `~/ai-lab/optb/target-hostgap` (env ONECAT; its sha256 is hashed into the
+ledger, since evalh's pin only hashes REPO/crates/target), lossless claim; `option-x` = M3 config with the official
+FP8 dense (launcher variables DENSE_SOURCE=official, OFFICIAL_DENSE_DIR=.../official-dense), lossy arm. All three
+have `"ref": v4r-a` (used when `--ref` is not given). A config's optional `"ref"` is the default quality reference.
 
 ## Commands
 
@@ -55,19 +57,27 @@ cd ~/ai-lab/optb/wt-goal/tools/optb/goal; PY=~/ai-lab/scratch/maya-ds/.venv/bin/
 $PY -I goal.py plan                                   # sample plan + THEORETICAL duration
 $PY -I goal.py envcheck                               # rc 0, or 96 with the reason
 # one config, speed suite (GPU: only with the coordinator's gate)
-$PY -I goal.py run --config configs/m3-eager.json --name base-s1 --suite speed --gpu-approved
+$PY -I goal.py run --config configs/m3-eager.json --name base-s1 --suite speed --gpu-approved   # quick
+$PY -I goal.py run --config configs/m3-eager.json --name base-f1 --suite speed --preset final --gpu-approved
 # quality suite against a reference run (V4-format run.json: correct/forced/ppl rows; e.g. the official-model
 # reference of W10, or the control config's own quality run)
 $PY -I goal.py run --config CAND.json --name cand-q1 --suite quality --ref ~/ai-lab/bench/2026-12-18-optb/goal/runs/base-q1 --gpu-approved
 # control - candidate - control (three launches, speed suite)
-$PY -I goal.py ccc --control configs/m3-eager.json --candidate CAND.json --name ccc-graphs1 --gpu-approved
+$PY -I goal.py ccc --control configs/m3-eager.json --candidate configs/fast-graphs-hostgap.json --name ccc-fgh1 --preset final --gpu-approved
+$PY -I goal.py run --config configs/option-x.json --name optx-q1 --suite quality --gpu-approved     # ref v4r-a from the config
 # a row from an existing evalh run (no GPU)
 $PY -I goal.py ingest ~/ai-lab/bench/2026-12-18-optb/eval/runs/v4r-b --config-name m3-eager --suite quality --ref ~/ai-lab/bench/2026-12-18-optb/eval/runs/v4r-a --lossless
 $PY -I goal_summary.py                                # best-so-far table of the real ledger
 bash test_goal.sh                                     # all CPU checks (~15 min)
 ```
 
-Useful options: `--decode 512:6,4096:6,16384:6,65536:6`, `--prefill 2048:3,16384:3,65536:2`, `--gen 128`,
+Plan presets: `--preset default` (quick checks: prefill 2048:3,16384:3,65536:2) and `--preset final` (prefill
+2048:3,16384:3,65536:3, so a CCC can judge 64K prefill; THEORETICAL ~47 min + load per launch). **Final ledger
+numbers for the user come from `final` runs only**: every ledger line has `plan` (`default`, `final`, or
+`...+override` when `--decode/--prefill` were given), and `goal_summary.py` prints a FINAL best-so-far table from
+`plan == "final"` rows before the all-plans table.
+
+Other options: `--decode 512:6,4096:6,16384:6,65536:6`, `--prefill ...` (override the preset), `--gen 128`,
 `--max-load 3.0`, `--env-wait-s 0`, `--min-effect 0.02` and `--ccc-min-n 3` (CCC), `--bars kl_mean=0.01,top1=0.97,ppl_delta=0.005`,
 `--sanity-slack 1`, `--forced-n 32`, `--needle-set needle-m3/v1b`, `--port 8095`, `--ledger`, `--out-root`
 (default `~/ai-lab/bench/2026-12-18-optb/goal/runs`). Test-only: `--no-lock --no-gate3 --gate3-root --gate3-dir

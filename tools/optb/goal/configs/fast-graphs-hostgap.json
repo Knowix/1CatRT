@@ -1,0 +1,11 @@
+{
+ "name": "fast-graphs-hostgap",
+ "notes": "candidate (lossless claim): optb/decode-hostgap f42822c16 (hostgap 111cd11e6 + optb/integ 0f0bd3261), CUDA graphs on, Engram host fetch hidden between decode steps; M3 config otherwise. onecat from the shared target dir ~/ai-lab/optb/target-hostgap (built 13:45 UTC after the 13:31 merge; its sha256 goes into the ledger). Note: M3 V2 found graphs vs eager not bit-identical on the old pin; the lossless verdict tests that again.",
+ "repo": "~/ai-lab/optb/wt-hostgap",
+ "pin": "f42822c162292b27e5bbf154b7bace7100f8dd14",
+ "launcher": "tools/optb/dsv41_mia_tp4.sh",
+ "env_file": "tools/optb/m3val/m3-config.env",
+ "env": {"GRAPHS": "1", "ONECAT_DSV41_HOSTGAP": "1", "ONECAT": "/home/knowix/ai-lab/optb/target-hostgap/release/onecat"},
+ "lossless": true,
+ "ref": "~/ai-lab/bench/2026-12-18-optb/eval/runs/v4r-a"
+}

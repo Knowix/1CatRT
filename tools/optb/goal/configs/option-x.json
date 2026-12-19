@@ -1,0 +1,11 @@
+{
+ "name": "option-x",
+ "notes": "lossy-quality arm: the M3 config with the official FP8 dense weights (Option X). The launcher maps DENSE_SOURCE=official + OFFICIAL_DENSE_DIR to ONECAT_DSV41_DENSE_SOURCE=official and ONECAT_DSV41_OFFICIAL_DENSE_DIR (setting the ONECAT_ names alone would be overridden by m3-config.env's DENSE_SOURCE=mia in the launcher's case statement).",
+ "repo": "~/ai-lab/optb/wt-integ",
+ "pin": "0f0bd32616ffdd8c76d6a18d717ab01144a65ffb",
+ "launcher": "tools/optb/dsv41_mia_tp4.sh",
+ "env_file": "tools/optb/m3val/m3-config.env",
+ "env": {"DENSE_SOURCE": "official", "OFFICIAL_DENSE_DIR": "/srv/models/DeepSeek-V4.1-Flash-1214/official-dense"},
+ "lossless": false,
+ "ref": "~/ai-lab/bench/2026-12-18-optb/eval/runs/v4r-a"
+}

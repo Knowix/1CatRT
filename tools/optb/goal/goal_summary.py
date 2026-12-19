@@ -3,7 +3,8 @@
 
 Prints markdown:
   1. best so far per speed metric (higher tok/s, lower TTFT), counting only runs with rc 0, not refused, no speed
-     flag about request errors, and whose config+commit has no quality line with a FAIL verdict;
+     flag about request errors, and whose config+commit has no quality line with a FAIL verdict: first from plan
+     "final" runs only (the numbers for the user), then over every plan (quick checks, ingests);
   2. the latest speed row and the latest quality row per config+commit;
   3. control-candidate-control verdicts.
 Every number is read from the ledger; the run directory of each row is printed so it can be checked.
@@ -40,22 +41,28 @@ def main():
     ok = [x for x in runs if x.get("rc") == 0 and not x.get("refused") and key(x) not in failed and
           not any("request error" in fl for fl in x.get("speed_flags") or [])]
     print("# W11 goal ledger summary (%s, %d lines: %d runs, %d CCC)\n" % (a.ledger, len(L), len(runs), len(ccc)))
-    print("## Best so far (speed; rc 0, not refused, no quality FAIL for the same config+commit)\n")
-    names = sorted({k for x in ok for k in (x.get("metrics") or {})}, key=lambda k: (k.split("@")[0], mlen(k)))
-    if not names:
-        print("(no speed rows yet)\n")
-    else:
-        print("| metric | best (median) | n | config | commit | quality verdict | run |")
-        print("|---|---:|---:|---|---|---|---|")
+    def best_table(rows, title):
+        print(title + "\n")
+        names = sorted({k for x in rows for k in (x.get("metrics") or {})}, key=lambda k: (k.split("@")[0], mlen(k)))
+        if not names:
+            print("(no speed rows yet)\n")
+            return
+        print("| metric | best (median) | n | config | commit | plan | quality verdict | run |")
+        print("|---|---:|---:|---|---|---|---|---|")
         for k in names:
-            have = [x for x in ok if k in (x.get("metrics") or {})]
+            have = [x for x in rows if k in (x.get("metrics") or {})]
             lower = k.startswith("ttft")
             b = (min if lower else max)(have, key=lambda x: x["metrics"][k]["median"])
             qv = [y.get("verdict") for y in runs if key(y) == key(b) and y.get("quality")]
-            print("| %s | %s%s | %d | %s | %s | %s | %s |" % (
+            print("| %s | %s%s | %d | %s | %s | %s | %s | %s |" % (
                 k, f(b["metrics"][k]["median"], 3), " s" if lower else " tok/s", b["metrics"][k]["n"], b["config"],
-                (b.get("commit") or "-")[:9], qv[-1] if qv else "no quality row", b["logs"]["run_dir"]))
+                (b.get("commit") or "-")[:9], b.get("plan"), qv[-1] if qv else "no quality row", b["logs"]["run_dir"]))
         print()
+
+    best_table([x for x in ok if x.get("plan") == "final"],
+               "## FINAL best so far (plan \"final\" only: the numbers for the user; rc 0, not refused, no quality "
+               "FAIL for the same config+commit)")
+    best_table(ok, "## Best so far, all plans (quick checks and ingests included; not for the user)")
     print("## Latest speed row per config + commit (latest with rc 0 when there is one)\n")
     sp = {}
     for x in runs:              # the latest rc-0 row; a config with only failed rows shows its latest failed row
@@ -65,11 +72,11 @@ def main():
     cols += sorted({k for x in sp.values() for k in x["metrics"] if k not in cols}, key=lambda k: (k.split("@")[0],
                                                                                                     mlen(k)))
     if sp:
-        print("| config | commit | rc | " + " | ".join(cols) + " | flags | run |")
-        print("|---|---|---:|" + "---:|" * len(cols) + "---|---|")
+        print("| config | commit | plan | rc | " + " | ".join(cols) + " | flags | run |")
+        print("|---|---|---|---:|" + "---:|" * len(cols) + "---|---|")
         for x in sp.values():
-            print("| %s | %s | %s | %s | %d | %s |" % (
-                x["config"], (x.get("commit") or "-")[:9], x.get("rc"),
+            print("| %s | %s | %s | %s | %s | %d | %s |" % (
+                x["config"], (x.get("commit") or "-")[:9], x.get("plan"), x.get("rc"),
                 " | ".join(f((x["metrics"].get(c) or {}).get("median"), 2) for c in cols),
                 len(x.get("speed_flags") or []), x["logs"]["run_dir"]))
         print()
