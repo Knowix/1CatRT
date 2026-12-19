@@ -502,6 +502,7 @@ impl ModelRunner for DeepseekV41Rank {
             // Both channels fetch in parallel behind the step_io uploads; both uploads are still enqueued on
             // `stream` before the caller's graph launch.
             self.prepare_engram_rows(input, bucket_size, true, stream)?;
+            self.localkv_prepare(input, stream)?;
             self.step_io.prepare_decode_graph_replay(
                 input,
                 bucket_size,
