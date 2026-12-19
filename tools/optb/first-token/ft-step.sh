@@ -81,7 +81,7 @@ wait $PID; rc=$?
 # never hand the lock back while anything of this step or any GPU app is alive
 while [ -n "$(ps -o pid= -s $PID 2>/dev/null)" ] || [ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ]; do
   say "waiting for step processes / GPU apps to exit: $(ps -o pid=,comm= -s $PID | tr '\n' ' ') | $(nvidia-smi --query-compute-apps=pid,name --format=csv,noheader | tr '\n' ' ')"
-  kill -KILL -- -$PID 2>/dev/null; sleep 5; done
+  [ -n "$(ps -o pid= -s $PID 2>/dev/null)" ] && kill -KILL -- -$PID 2>/dev/null; sleep 5; done
 journalctl -k -b --after-cursor="$CUR" --no-pager > $O/kernel.txt 2>&1
 VP=""; for i in $(echo "${!vpk[@]}" | tr ' ' '\n' | sort -n); do VP="$VP gpu$i=${vpk[$i]}"; done
 KV=$(grep -a 'KV\] resident' $LOG | head -1)
