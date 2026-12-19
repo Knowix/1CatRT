@@ -358,6 +358,8 @@ impl DeepseekV41Rank {
 
             let gl = layer.global_id as i64; // DIAG (optb/diag-4k)
             self.diag_hash(gl, "idx_scores", sc_src, rows * active_score_stride * 2, stream)?;
+            self.diag_hash_rows(gl, "idx_scores_valid", sc_src, rows, active_score_stride * 2,
+                (max_comp_len as usize).min(active_score_stride) * 2, stream)?;
             // Token Top-512 selection (local radix + NVLink AllGather + exact merge when DCP > 1).
             ops_mla::attn_mla_index_topk_local(
                 &OnecatMlaTopkLocalDesc {
@@ -434,6 +436,9 @@ impl DeepseekV41Rank {
                 self.diag_hash_ids(gl, "idx_pairs_gathered", pa_src, rows * dcp, self.idx_topk as usize, 8, stream)?;
             }
             self.diag_hash_ids(gl, "idx_topk", tk_out.as_const(), rows, self.idx_topk as usize, 4, stream)?;
+            if dcp > 1 { // DIAG: CHECKPOINT-5 A1 class evidence
+                self.diag_topk_class(gl, pa_src, tk_out.as_const(), rows, dcp, self.idx_topk as usize, max_comp_len as i64, stream)?;
+            }
             // Layer 20 also extracts top-2048 8-token candidate blocks for Layers 24/28/32/36!
             if emit_blk_max {
                 let cand_out = DeviceMutPtr::from_buf_offset(

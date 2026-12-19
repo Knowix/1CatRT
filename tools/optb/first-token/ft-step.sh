@@ -28,7 +28,8 @@
 #   * never returns while a step process or any GPU compute app is still alive (evalh then releases the lock).
 set -u
 NAME=$1; shift; COMM=0; [ "${1:-}" = comm ] && { COMM=1; shift; }; [ "${1:-}" = -- ] && shift
-B=$HOME/ai-lab/bench/2026-12-18-optb/m3/first-token; W=$HOME/ai-lab/optb/wt-integ
+# FT_PIN_DIR / FT_REPO (diag branch): pin file dir and worktree; defaults = first-token pin + wt-integ
+B=${FT_PIN_DIR:-$HOME/ai-lab/bench/2026-12-18-optb/m3/first-token}; W=${FT_REPO:-$HOME/ai-lab/optb/wt-integ}
 O=${FT_STEPS_DIR:-$B/steps}/$NAME; mkdir -p $O; LOG=$O/step.log; : > $LOG
 say(){ echo "[$(date -u +%FT%T.%2NZ)] $*" | tee -a $LOG; }
 export CUDA_DEVICE_ORDER=PCI_BUS_ID NCCL_P2P_DISABLE=1 NCCL_DEBUG=INFO; unset ONECAT_HIER_TP4
