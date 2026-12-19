@@ -222,8 +222,12 @@ struct Dev {
   explicit Dev(size_t count) : n(count) {
     if (cudaMalloc(&p, std::max<size_t>(count, 1) * sizeof(T)) != cudaSuccess) p = nullptr;
   }
+  // The ops run on the session's cudaStreamNonBlocking streams, which do not
+  // order against the legacy stream: a pageable H2D cudaMemcpy may return
+  // before its DMA lands, so finish it before any op can read the buffer.
   explicit Dev(const std::vector<T>& h) : Dev(h.size()) {
     if (p) cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
   }
   ~Dev() { if (p) cudaFree(p); }
   Dev(const Dev&) = delete;
@@ -280,6 +284,12 @@ struct ErrStat {
   }
   double norm_rel() const { return ssr > 0 ? std::sqrt(sse / ssr) : std::sqrt(sse); }
 };
+
+// Bar for an fp32-accumulated dot product of length k against an fp64
+// reference over the same fp16 operands: the rounding error of a k-term fp32
+// sum grows like u * sqrt(k) (u = 2^-24, random-walk model), so the relative
+// norm error must stay below u * sqrt(k) (4.3e-6 at k = 5120).
+double fp32_sum_bound(int k) { return std::ldexp(1.0, -24) * std::sqrt(static_cast<double>(k)); }
 
 // ---------------------------------------------------------------------------
 // 1-2: codebook and dequant
@@ -351,6 +361,10 @@ bool run_dequant(const std::vector<uint16_t>& tr, int k, int n, int k2, int cb,
     for (int c = 0; c < n_count; ++c) {
       const uint16_t g = got[static_cast<size_t>(r) * n_count + c];
       const uint16_t e = ref[static_cast<size_t>(r) * n + n_start + c];
+      if (g != e && bad < 4) {
+        std::fprintf(stderr, "  %s mismatch r=%d c=%d (tile %d,%d elem %d) got %04x want %04x\n", label,
+                     r, n_start + c, r / 16, (n_start + c) / 16, (r % 16) * 16 + (n_start + c) % 16, g, e);
+      }
       bad += g != e;
       max_err = std::max(max_err, static_cast<double>(std::fabs(h2f(g) - h2f(e))));
     }
@@ -418,6 +432,7 @@ bool test_dequant(OnecatStream stream) {
   }
   {  // column slicing (head-style)
     const auto tr = random_trellis(rng, 256, 1024, 12);
+    ok = run_dequant(tr, 256, 1024, 12, kCbMul1, 0, 1024, "slice-full", stream) && ok;
     ok = run_dequant(tr, 256, 1024, 12, kCbMul1, 384, 256, "slice", stream) && ok;
   }
   for (int k2 : {10, 12, 3, 5}) {
@@ -468,6 +483,7 @@ bool run_gemv(const ExpertSet& es, const std::vector<int32_t>& slot_expert,
   Dev<int32_t> dk2(es.k2), dslot(slot_expert);
   Dev<float> dy(static_cast<size_t>(g.ksplit) * S * g.n);
   CHECK_CUDA(cudaMemset(dy.p, 0, dy.n * sizeof(float)));
+  CHECK_CUDA(cudaDeviceSynchronize());  // legacy-stream memset vs non-blocking op stream
   std::vector<int32_t> gexp, grows;
   if (g.grouped) {  // bucket slots by expert, <= 8 rows per group
     for (int e = 0; e < static_cast<int>(es.offs.size()); ++e) {
@@ -586,7 +602,8 @@ bool test_gemv_random(OnecatStream stream) {
         if (!run_gemv(es, slot_expert, x, g, y, stream)) return false;
         ErrStat st;
         for (size_t i = 0; i < y.size(); ++i) st.add(y[i], ref[i]);
-        const bool pass = st.max_abs <= 1e-5 * st.max_ref + 1e-6 && st.norm_rel() <= 1e-6;
+        const bool pass = st.max_abs <= 1e-5 * st.max_ref + 1e-6 &&
+                          st.norm_rel() <= fp32_sum_bound(k);
         EXPECT(pass, "random gemv K2=%d k=%d n=%d: max_abs=%.3g max_ref=%.3g", k2, k, n, st.max_abs, st.max_ref);
         std::printf("[%s] fused gemv vs fp64 matmul over What, K2=%d k=%d n=%d S=%d ksplit=%d %s%s: max_abs=%.3g (max|y|=%.3g) max_rel=%.3g norm_rel=%.3g\n",
                     pass ? "PASS" : "FAIL", k2, k, n, S, g.ksplit, g.grouped ? "grouped" : "per-slot",
@@ -825,8 +842,9 @@ bool test_real(const std::string& dir, OnecatSession sess, OnecatStream stream) 
       if (!run_gemv(es, se, x, GemvRun{k, n, 1, 0, false}, y, stream)) return false;
       ErrStat st;
       for (size_t i = 0; i < y.size(); ++i) st.add(y[i], ref[i]);
-      const bool pass = st.max_abs <= 1e-5 * st.max_ref + 1e-6;
-      EXPECT(pass, "%s real gemv max_abs %.3g", name, st.max_abs);
+      const bool pass = st.max_abs <= 1e-5 * st.max_ref + 1e-6 &&
+                        st.norm_rel() <= fp32_sum_bound(k);
+      EXPECT(pass, "%s real gemv max_abs %.3g norm_rel %.3g", name, st.max_abs, st.norm_rel());
       std::printf("[%s] fused gemv real %-34s K2=%d: max_abs=%.3g (max|y|=%.3g) max_rel=%.3g norm_rel=%.3g\n",
                   pass ? "PASS" : "FAIL", name, k2, st.max_abs, st.max_ref, st.max_rel, st.norm_rel());
     }
