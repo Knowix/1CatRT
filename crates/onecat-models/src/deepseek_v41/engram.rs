@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 GPU Engram weights loader, decode, FP8 wkv, TP4 AllGather, & FP32 gate.
 
+use std::cell::RefCell;
 use std::path::Path;
 use std::ptr;
 
 use anyhow::{Context, Result};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
+use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp8Desc,
     OnecatNgramGateDesc, OnecatQuantLayout, OnecatStream, Session,
@@ -17,6 +20,7 @@ use crate::StepInput;
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::engram_dump;
 use super::engram_host::wait_engram_ticket_and_upload;
 use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, EngramRowCodec};
 use onecat_weights::{SafetensorsSource, SourceDtype, WeightSource};
@@ -177,6 +181,117 @@ pub(super) fn load_engram_gpu_weights(
     })
 }
 
+/// QPN8 prepack of this rank's wkv codes in place (Volta TensorCore layout for `gemm_fp8`), as
+/// `prepack_stage_weights` does at load. Needs `local_cols * 6144` bytes of `workspace`; returns
+/// false (codes left in FP8_BLOCK32) when it does not fit or `local_cols` is not a multiple of 32.
+pub(super) fn engram_prepack_wkv_qpn8(
+    engram: &mut EngramGpuWeights,
+    workspace: &DeviceBuffer,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let nbytes = (engram.local_cols as usize) * DSV41_ENGRAM_WKV_IN;
+    if (engram.local_cols % 32) != 0 || nbytes == 0 || nbytes > workspace.len() {
+        return Ok(false);
+    }
+    ops_moe::moe_fp8_qpn8_prepack(
+        DevicePtr::from_buf(&engram.wkv_codes_fp8),
+        DeviceMutPtr::from_buf(workspace),
+        1,
+        engram.local_cols,
+        DSV41_ENGRAM_WKV_IN as i32,
+        stream,
+    )?;
+    ops_mem::memcpy_d2d_async(
+        DeviceMutPtr::from_buf(&engram.wkv_codes_fp8),
+        DevicePtr::from_buf(workspace),
+        nbytes,
+        stream,
+    )?;
+    engram.wkv_qpn8 = true;
+    Ok(true)
+}
+
+/// `run_engram` step 1: `num_rows` raw table rows (`raw`, codec-sized) -> FP16 `[num_rows, 256]`.
+pub(super) fn engram_decode_rows(
+    engram: &EngramGpuWeights,
+    raw: DevicePtr,
+    emb: DeviceMutPtr,
+    num_rows: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    match engram.codec {
+        EngramRowCodec::Fp8Rows264 => {
+            ops_mhc::ngram_embed_decode_rows_fp16(raw, emb, num_rows, engram.row_bias, stream)
+        }
+        EngramRowCodec::Q5K176 => {
+            ops_mhc::ngram_embed_decode_rows_q5k_fp16(raw, emb, num_rows, stream)
+        }
+    }
+}
+
+/// `run_engram` step 2: this rank's wkv slice, FP16 `emb [num_tokens, 6144]` -> FP16
+/// `local [num_tokens, local_cols]` (FP8 weights, QPN8 or BLOCK32 layout).
+pub(super) fn engram_wkv_gemm(
+    sess: &Session,
+    engram: &EngramGpuWeights,
+    emb: DevicePtr,
+    local: DeviceMutPtr,
+    workspace: &DeviceBuffer,
+    num_tokens: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let wkv_layout = if engram.wkv_qpn8 {
+        OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
+    } else {
+        OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
+    };
+    let wkv_desc = OnecatGemmFp8Desc {
+        input: emb.as_ptr(),
+        weight_codes: engram.wkv_codes_fp8.as_ptr(),
+        weight_scales: engram.wkv_scales_fp32.as_ptr(),
+        bias: ptr::null(),
+        output: local.as_mut_ptr(),
+        workspace: workspace.as_mut_ptr(),
+        workspace_bytes: workspace.len(),
+        m: num_tokens,
+        n: engram.local_cols,
+        k: DSV41_ENGRAM_WKV_IN as i32,
+        block_n: 32,
+        block_k: 32,
+        layout: wkv_layout,
+    };
+    ops_linear::gemm_fp8(sess, &wkv_desc, stream)
+}
+
+/// `run_engram` step 3: gate + residual update of `rows` tokens. `gathered` is the all-gathered
+/// key/value, `[tp_size][rows][local_cols]` FP16 (TP1: `[rows][5H]`); `hidden` is FP32
+/// `[rows, 4, hidden_size]`, updated in place.
+pub(super) fn engram_gate(
+    engram: &EngramGpuWeights,
+    gathered: DevicePtr,
+    hidden: DeviceMutPtr,
+    rows: i32,
+    hidden_size: i32,
+    tp_size: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    ops_mhc::ngram_embed_gate_fp32(
+        &OnecatNgramGateDesc {
+            key: gathered.as_ptr(),
+            q_weight_fp32: DevicePtr::from_buf(&engram.q_weight_fp32).as_typed_ptr::<f32>(),
+            k_weight_fp32: DevicePtr::from_buf(&engram.k_weight_fp32).as_typed_ptr::<f32>(),
+            hidden_inout_fp32: hidden.as_typed_mut_ptr::<f32>(),
+            num_tokens: rows,
+            hidden_size,
+            tp_size: tp_size as i32,
+            local_cols: engram.local_cols,
+            eps: DSV41_RMS_EPS,
+            ..Default::default()
+        },
+        stream,
+    )
+}
+
 impl DeepseekV41Rank {
     pub(super) fn prepare_engram_rows(
         &self,
@@ -242,6 +357,7 @@ impl DeepseekV41Rank {
         sess: &Session,
         comm: Option<&Comm>,
         engram: &EngramGpuWeights,
+        layer_id: usize,
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -261,43 +377,40 @@ impl DeepseekV41Rank {
             )?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
-        match engram.codec {
-            EngramRowCodec::Fp8Rows264 => ops_mhc::ngram_embed_decode_rows_fp16(
-                DevicePtr::from_buf(&channel.raw),
-                DeviceMutPtr::from_buf(&self.d_engram_emb),
-                num_rows,
-                engram.row_bias,
+        engram_decode_rows(
+            engram,
+            DevicePtr::from_buf(&channel.raw),
+            DeviceMutPtr::from_buf(&self.d_engram_emb),
+            num_rows,
+            stream,
+        )?;
+        engram_wkv_gemm(
+            sess,
+            engram,
+            DevicePtr::from_buf(&self.d_engram_emb),
+            DeviceMutPtr::from_buf(&self.d_engram_local),
+            &self.d_workspace,
+            num_tokens,
+            stream,
+        )?;
+        // V9c-s in-situ dump (diagnostic): None unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set; see engram_dump.rs.
+        let dump = RefCell::new(engram_dump::try_arm(
+            self.rank,
+            self.tp_size,
+            layer_id,
+            num_tokens,
+            self.step_image_runs.is_empty(),
+        ));
+        if let Some(d) = dump.borrow_mut().as_mut() {
+            d.capture_pre(
+                &channel.raw,
+                engram.codec.row_bytes(),
+                &self.d_engram_emb,
+                &self.d_hidden_fp32,
+                (self.hc_count as usize) * (self.hidden_size as usize),
                 stream,
-            )?,
-            EngramRowCodec::Q5K176 => ops_mhc::ngram_embed_decode_rows_q5k_fp16(
-                DevicePtr::from_buf(&channel.raw),
-                DeviceMutPtr::from_buf(&self.d_engram_emb),
-                num_rows,
-                stream,
-            )?,
+            )?;
         }
-
-        let wkv_layout = if engram.wkv_qpn8 {
-            OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8
-        } else {
-            OnecatQuantLayout::ONECAT_LAYOUT_FP8_BLOCK32
-        };
-        let wkv_desc = OnecatGemmFp8Desc {
-            input: self.d_engram_emb.as_ptr(),
-            weight_codes: engram.wkv_codes_fp8.as_ptr(),
-            weight_scales: engram.wkv_scales_fp32.as_ptr(),
-            bias: ptr::null(),
-            output: self.d_engram_local.as_mut_ptr(),
-            workspace: self.d_workspace.as_mut_ptr(),
-            workspace_bytes: self.d_workspace.len(),
-            m: num_tokens,
-            n: engram.local_cols,
-            k: 6144,
-            block_n: 32,
-            block_k: 32,
-            layout: wkv_layout,
-        };
-        ops_linear::gemm_fp8(sess, &wkv_desc, stream)?;
 
         let total = num_tokens as usize;
         let local_cols = engram.local_cols as usize;
@@ -347,24 +460,26 @@ impl DeepseekV41Rank {
                 } else {
                     local_ptr
                 };
+                if start == 0
+                    && let Some(d) = dump.borrow_mut().as_mut()
+                {
+                    let how = match (self.tp_size > 1, use_ws_gather) {
+                        (false, _) => "local (TP1)",
+                        (true, true) => "all_gather into d_workspace",
+                        (true, false) => "all_gather into d_engram_gathered",
+                    };
+                    d.capture_kv(gathered_ptr, rows, local_cols, how, stream)?;
+                }
 
                 let hidden_ptr =
                     DeviceMutPtr::from_buf_offset(&self.d_hidden_fp32, start * hidden_stride_bytes);
-                ops_mhc::ngram_embed_gate_fp32(
-                    &OnecatNgramGateDesc {
-                        key: gathered_ptr.as_ptr(),
-                        q_weight_fp32: DevicePtr::from_buf(&engram.q_weight_fp32)
-                            .as_typed_ptr::<f32>(),
-                        k_weight_fp32: DevicePtr::from_buf(&engram.k_weight_fp32)
-                            .as_typed_ptr::<f32>(),
-                        hidden_inout_fp32: hidden_ptr.as_typed_mut_ptr::<f32>(),
-                        num_tokens: rows as i32,
-                        hidden_size: self.hidden_size,
-                        tp_size: self.tp_size as i32,
-                        local_cols: engram.local_cols,
-                        eps: DSV41_RMS_EPS,
-                        ..Default::default()
-                    },
+                engram_gate(
+                    engram,
+                    gathered_ptr,
+                    hidden_ptr,
+                    rows as i32,
+                    self.hidden_size,
+                    self.tp_size,
                     stream,
                 )?;
                 start += rows;
@@ -384,6 +499,16 @@ impl DeepseekV41Rank {
                 let re = ((run_start + run_len).min(num_tokens)) as usize;
                 run_gate_span(rs, re)?;
             }
+        }
+        if let Some(d) = dump.into_inner() {
+            d.finish(
+                &self.d_hidden_fp32,
+                self.hc_count as usize,
+                self.hidden_size as usize,
+                local_cols,
+                &format!("{:?}", engram.codec),
+                stream,
+            )?;
         }
         Ok(())
     }
