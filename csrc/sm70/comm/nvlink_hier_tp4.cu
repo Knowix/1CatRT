@@ -49,6 +49,10 @@ enum HierFmt : int { kFmtH16 = 0, kFmtH16Exact = 1, kFmtF32 = 2 };
 
 constexpr long long kHierSpinCycles = 3000000000LL;  // ~2 s at 1.4-1.5 GHz
 constexpr uint32_t kHierStampMask = 0x3FFEu;          // calls 0,1 mod 16384
+// Multi-word units (FP32: 3 words, exact FP16 on L2: 2 words) are stored planar:
+// word j of unit u at j * kHierPlane + u, so one warp store covers 256 contiguous
+// bytes (a strided layout splits it into scattered 8-byte PCIe writes).
+constexpr size_t kHierPlane = static_cast<size_t>(kHierCapUnits);
 
 __device__ __forceinline__ uint64_t hv_ld(const uint64_t* p) {
   uint64_t v;
@@ -153,9 +157,9 @@ __device__ __forceinline__ void hier_push_unit(uint64_t* dst,
                                                const uint32_t (&b)[3],
                                                uint32_t tag) {
   if constexpr (F32) {
-    hv_st(dst + 0, pack_f1(b[0], tag));
-    hv_st(dst + 1, pack_f1(b[1], tag));
-    hv_st(dst + 2, pack_f1(b[2], tag));
+    hv_st(dst, pack_f1(b[0], tag));
+    hv_st(dst + kHierPlane, pack_f1(b[1], tag));
+    hv_st(dst + 2 * kHierPlane, pack_f1(b[2], tag));
   } else {
     hv_st(dst, pack_h3(b[0], b[1], b[2], tag));
   }
@@ -170,7 +174,7 @@ __device__ __forceinline__ bool hier_recv_unit(const uint64_t* src, uint32_t tag
   if constexpr (F32) {
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-      ok = ok && hier_wait<true>(src + j, tag, abort_flag, w);
+      ok = ok && hier_wait<true>(src + j * kHierPlane, tag, abort_flag, w);
       b[j] = static_cast<uint32_t>(w);
     }
   } else {
@@ -185,8 +189,7 @@ template <int FMT>
 __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel(
     HierTp4Args a) {
   constexpr bool kF32 = (FMT == kFmtF32);
-  constexpr size_t kW13 = kF32 ? 3u : 1u;
-  constexpr size_t kW2 = kF32 ? 3u : (FMT == kFmtH16Exact ? 2u : 1u);
+  constexpr size_t kW2 = kF32 ? 3u : (FMT == kFmtH16Exact ? 2u : 1u);  // L2 planes
 
   const uint32_t seq = hv_ld_u32(a.ctr + blockIdx.x);
   // Sticky abort: one pinned-host read per block, issued now, consumed at the end
@@ -210,14 +213,14 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
 
   // L1 push: partner-owned raw inputs (or a tag refresh of an unused slot).
   if (has_prt || stamp) {
-    hier_push_unit<kF32>(a.l1_peer + base + static_cast<size_t>(u_prt) * kW13, prt, tag);
+    hier_push_unit<kF32>(a.l1_peer + base + static_cast<size_t>(u_prt), prt, tag);
   }
 
   bool ok = true;
   if (has_own) {
     // L1 receive + pair partial (FP32, commutative within the pair).
     uint32_t pr[3];
-    ok = hier_recv_unit<kF32>(a.l1_mine + base + static_cast<size_t>(u_own) * kW13,
+    ok = hier_recv_unit<kF32>(a.l1_mine + base + static_cast<size_t>(u_own),
                               tag, a.abort_flag, pr);
     float s[3];
 #pragma unroll
@@ -226,13 +229,15 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
                   : (h2f(mine[j]) + h2f(pr[j]));
     }
     // L2: exchange pair partials with the cross-switch partner.
-    uint64_t* x = a.l2_cross + base + static_cast<size_t>(u_own) * kW2;
-    const uint64_t* y = a.l2_mine + base + static_cast<size_t>(u_own) * kW2;
+    uint64_t* x = a.l2_cross + base + static_cast<size_t>(u_own);
+    const uint64_t* y = a.l2_mine + base + static_cast<size_t>(u_own);
     uint32_t fin[3];
     if constexpr (kF32) {
       if (ok) {
 #pragma unroll
-        for (int j = 0; j < 3; ++j) hv_st(x + j, pack_f1(__float_as_uint(s[j]), tag));
+        for (int j = 0; j < 3; ++j) {
+          hv_st(x + j * kHierPlane, pack_f1(__float_as_uint(s[j]), tag));
+        }
       }
       uint32_t q[3] = {0u, 0u, 0u};
       if (ok) ok = hier_recv_unit<true>(y, tag, a.abort_flag, q);
@@ -241,11 +246,11 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
     } else if constexpr (FMT == kFmtH16Exact) {
       if (ok) {
         hv_st(x, pack_h3(mine[0], mine[1], mine[2], tag));
-        hv_st(x + 1, pack_h3(pr[0], pr[1], pr[2], tag));
+        hv_st(x + kHierPlane, pack_h3(pr[0], pr[1], pr[2], tag));
       }
       uint32_t qa[3] = {0u, 0u, 0u}, qb[3] = {0u, 0u, 0u};
       if (ok) ok = hier_recv_unit<false>(y, tag, a.abort_flag, qa);
-      if (ok) ok = hier_recv_unit<false>(y + 1, tag, a.abort_flag, qb);
+      if (ok) ok = hier_recv_unit<false>(y + kHierPlane, tag, a.abort_flag, qb);
 #pragma unroll
       for (int j = 0; j < 3; ++j) fin[j] = f2h(s[j] + (h2f(qa[j]) + h2f(qb[j])));
     } else {
@@ -261,20 +266,22 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
     // L3: publish own finals locally and to the in-pair partner.
     if (ok) {
       hier_store_unit<kF32>(a.out, u_own, a.count, fin);
-      hier_push_unit<kF32>(a.l3_peer + base + static_cast<size_t>(u_own) * kW13, fin, tag);
+      hier_push_unit<kF32>(a.l3_peer + base + static_cast<size_t>(u_own), fin, tag);
     }
   } else if (stamp) {
     const uint32_t z[3] = {0u, 0u, 0u};
-    uint64_t* x = a.l2_cross + base + static_cast<size_t>(u_own) * kW2;
+    uint64_t* x = a.l2_cross + base + static_cast<size_t>(u_own);
 #pragma unroll
-    for (size_t j = 0; j < kW2; ++j) hv_st(x + j, kF32 ? pack_f1(0u, tag) : pack_h3(0u, 0u, 0u, tag));
-    hier_push_unit<kF32>(a.l3_peer + base + static_cast<size_t>(u_own) * kW13, z, tag);
+    for (size_t j = 0; j < kW2; ++j) {
+      hv_st(x + j * kHierPlane, kF32 ? pack_f1(0u, tag) : pack_h3(0u, 0u, 0u, tag));
+    }
+    hier_push_unit<kF32>(a.l3_peer + base + static_cast<size_t>(u_own), z, tag);
   }
 
   // L3 receive: finals of the partner-owned unit.
   if (has_prt && ok) {
     uint32_t o[3];
-    ok = hier_recv_unit<kF32>(a.l3_mine + base + static_cast<size_t>(u_prt) * kW13, tag,
+    ok = hier_recv_unit<kF32>(a.l3_mine + base + static_cast<size_t>(u_prt), tag,
                               a.abort_flag, o);
     if (ok) hier_store_unit<kF32>(a.out, u_prt, a.count, o);
   }

@@ -28,6 +28,9 @@
 //               call on every rank must return ONECAT_ERR_ABORTED
 //   K       all-reduces per CUDA graph (default 100)   INPLACE  1 (default) / 0
 //   MAXSEC  stop after this many seconds of replay (0 = run all ITERS)
+// env M4_BUSY_US=N: co-residency test. Next to every graph replay a 160 x 1024-thread
+//   kernel spins N us on a second stream of the same card (all SMs busy), so the
+//   all-reduce blocks must wait for SM slots; there must be no abort and no wrong data.
 // exit: 0 ok, 4 mode not active, 5 wrong data, 6 timeout/abort, 7 negative
 //       control not detected, 9 new uncorrectable AER, 2 bad args, 3 CUDA/API error
 #include "onecat/comm.h"
@@ -76,6 +79,8 @@ static const int kTsn = 1 << 20;
 struct Ref {  // reduction order: (x[a0] + x[a1]) + (x[b0] + x[b1]) in FP32
   int a0, a1, b0, b1;
   int fast;  // FP16-rounded pair partials
+  int flat;  // 1CatRT flat one-shot: elements past the last full 16-byte vector are
+             // summed ((x0 + x1) + x2) + x3 (scalar tail loop), the rest as above
 };
 
 __host__ __device__ inline uint32_t mix32(uint32_t x) {
@@ -102,9 +107,11 @@ __host__ __device__ inline uint32_t input_bits(int f32, int r, uint32_t i, uint3
   if (neg && r == 1 && i == 2u && (s & 63u) == 7u) b = f_bits(f32, bits_f(f32, b) + 1.0f);
   return b;
 }
-__host__ __device__ inline uint32_t ref_bits(int f32, uint32_t i, uint32_t s, Ref q) {
+__host__ __device__ inline uint32_t ref_bits(int f32, uint32_t i, uint32_t s, Ref q, int n) {
   float x[4];
   for (int r = 0; r < 4; ++r) x[r] = bits_f(f32, gen_bits(f32, r, i, s));
+  const int vw = f32 ? 4 : 8;
+  if (q.flat && (int)i >= (n / vw) * vw) return f_bits(f32, ((x[0] + x[1]) + x[2]) + x[3]);
   float a = x[q.a0] + x[q.a1];
   float b = x[q.b0] + x[q.b1];
   if (q.fast && !f32) {
@@ -132,7 +139,7 @@ __global__ void check_k(const void* out, int n, int f32, const unsigned* ctr, in
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const uint32_t got = load_bits(f32, out, i);
-  if (got != ref_bits(f32, (uint32_t)i, s, q)) atomicAdd(bad, 1ull);
+  if (got != ref_bits(f32, (uint32_t)i, s, q, n)) atomicAdd(bad, 1ull);
   atomicAdd(hash + (s % kRing), (u64)mix32(got ^ mix32((uint32_t)i + 77u)) << 1 | 1ull);
 }
 __global__ void ts_k(u64* ts, const unsigned* ctr, int k) {
@@ -141,6 +148,12 @@ __global__ void ts_k(u64* ts, const unsigned* ctr, int k) {
   ts[(*ctr + (unsigned)k) % kTsn] = t;
 }
 __global__ void inc_k(unsigned* c, int k) { *c += (unsigned)k; }
+__global__ void busy_k(long long cycles, unsigned* sink) {
+  const long long t0 = clock64();
+  unsigned x = threadIdx.x;
+  while (clock64() - t0 < cycles) x = x * 1664525u + 1013904223u;
+  if (x == 0x12345678u) *sink = x;
+}
 
 // ---- AER watch (the 12 GPU-path devices of the M1 gate plus 00:03.2 / 0c:00.0) ----
 static std::vector<std::string> g_bdf = {
@@ -260,11 +273,11 @@ int main(int argc, char** argv) {
       return 4;
     }
   }
-  Ref q{0, 2, 1, 3, 0};  // flat host-mapped one-shot order: (r0 + r2) + (r1 + r3)
+  Ref q{0, 2, 1, 3, 0, 1};  // flat host-mapped one-shot order: (r0 + r2) + (r1 + r3)
   if (want_hier) {
     int at[4];
     for (int r = 0; r < W; ++r) at[hpos[r]] = r;
-    q = Ref{at[0], at[1], at[2], at[3], fast ? 1 : 0};
+    q = Ref{at[0], at[1], at[2], at[3], fast ? 1 : 0, 0};
   }
   {
     long f16c = 0, f32c = 0, e16 = 0, e32 = 0;
@@ -337,8 +350,10 @@ int main(int argc, char** argv) {
     _exit(pass ? 0 : 5);  // comm group is unusable after the abort; skip teardown
   }
 
+  const long busy_us = std::getenv("M4_BUSY_US") ? std::atol(std::getenv("M4_BUSY_US")) : 0;
+  if (busy_us > 0) std::printf("# co-residency: %ld us busy kernel (160 x 1024 threads) per replay\n", busy_us);
   struct Rank {
-    cudaStream_t st;
+    cudaStream_t st, st2;
     OnecatStream ost;
     void *in, *out;
     unsigned* ctr;
@@ -354,7 +369,8 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&x.in, (size_t)nmax_bytes));
     x.out = x.in;
     if (!inplace || !check) CK(cudaMalloc(&x.out, (size_t)nmax_bytes));
-    CK(cudaMalloc(&x.ctr, 4)); CK(cudaMemset(x.ctr, 0, 4));
+    CK(cudaMalloc(&x.ctr, 8)); CK(cudaMemset(x.ctr, 0, 4));
+    CK(cudaStreamCreateWithFlags(&x.st2, cudaStreamNonBlocking));
     CK(cudaMalloc(&x.bad, 8)); CK(cudaMemset(x.bad, 0, 8));
     CK(cudaMalloc(&x.hash, (size_t)kRing * 8)); CK(cudaMemset(x.hash, 0, (size_t)kRing * 8));
     CK(cudaMalloc(&x.ts, (size_t)kTsn * 8)); CK(cudaMemset(x.ts, 0, (size_t)kTsn * 8));
@@ -402,8 +418,12 @@ int main(int argc, char** argv) {
       if (r == 0) t0 = std::chrono::steady_clock::now();
       for (long rp = 0; rp < replays; rp += chunk) {
         const long qn = std::min<long>(chunk, replays - rp);
-        for (long j = 0; j < qn; ++j) CK(cudaGraphLaunch(x.g, x.st));
+        for (long j = 0; j < qn; ++j) {
+          if (busy_us > 0) busy_k<<<160, 1024, 0, x.st2>>>(busy_us * 1380LL, x.ctr + 1);
+          CK(cudaGraphLaunch(x.g, x.st));
+        }
         CK(cudaStreamSynchronize(x.st));
+        if (busy_us > 0) CK(cudaStreamSynchronize(x.st2));
         const long s_lo = (rp + 1) * K, s_hi = (rp + 1 + qn) * K;  // calls in this chunk
         const int lk = (int)((s_hi - 1) % K), ln = pn[lk], lf = pf32[lk];
         if (check) {
@@ -435,7 +455,7 @@ int main(int argc, char** argv) {
               for (int p = 1; p < W; ++p) hash_bad += hcopy[p][s - s_lo] != hcopy[0][s - s_lo];
             const uint32_t s_last = (uint32_t)(s_hi - 1);
             for (int i = 0; i < ln; ++i) {
-              const uint32_t want = ref_bits(lf, (uint32_t)i, s_last, q);
+              const uint32_t want = ref_bits(lf, (uint32_t)i, s_last, q, ln);
               for (int p = 0; p < W; ++p) cpu_bad += last[p][i] != want;
             }
             cpu_checked++;
