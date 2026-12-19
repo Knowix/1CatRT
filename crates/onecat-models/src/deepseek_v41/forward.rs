@@ -392,6 +392,8 @@ impl DeepseekV41Rank {
                 fuse_moe_ar,
                 stream,
             )?;
+            // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
+            self.maybe_dump_moe(layer, num_tokens, stream)?;
 
             // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
             if can_fuse_next_attn {
