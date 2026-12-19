@@ -73,7 +73,14 @@ export ONECAT_ENGRAM_CACHE_BITS=${ONECAT_ENGRAM_CACHE_BITS:-24}
 # the bar-run headroom = 1,774 + (allocated after the KV pool + largest run-time dip, from the VRAM trace) + 64.
 # Default kept at 2,304 (safe side); ft-gate3.sh passes the value per run.
 export ONECAT_DSV41_KV_HEADROOM_MIB=${ONECAT_DSV41_KV_HEADROOM_MIB:-2304}
-unset ONECAT_HIER_TP4   # GATE 5: stays off until m4's defects are fixed
+# optb/integ-hier: m4 A/B arm only (CHECKPOINT-3 D, CHECKPOINT-4 C). OPTB_HIER_ARM unset = flat (as on optb/integ),
+# p2p / host = hierarchical TP4 all-reduce, exact modes only (EXACT and DENY never passed through).
+unset ONECAT_HIER_TP4_EXACT ONECAT_HIER_TP4_DENY
+case ${OPTB_HIER_ARM:-} in
+    "") unset ONECAT_HIER_TP4 ;;
+    p2p|host) export ONECAT_HIER_TP4=$OPTB_HIER_ARM ;;
+    *) echo "REFUSED: OPTB_HIER_ARM=$OPTB_HIER_ARM (p2p | host | unset)" >&2; exit 2 ;;
+esac
 export NCCL_P2P_DISABLE=1   # TP4 uses no NCCL; set anyway (GATE condition 3)
 export LD_LIBRARY_PATH=$REPO/build/cpp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-4}
