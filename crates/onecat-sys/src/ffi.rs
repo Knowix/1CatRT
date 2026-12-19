@@ -7028,6 +7028,12 @@ unsafe extern "C" {
         row_bias: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_ngram_embed_decode_rows_q5k_fp16(
+        raw_rows: *const u8,
+        out_fp16: *mut c_void,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_ngram_embed_gate_fp32(
         desc: *const OnecatNgramGateDesc,
         stream: OnecatStream,

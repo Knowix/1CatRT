@@ -137,10 +137,52 @@ pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
 pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
 pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
+/// Bytes of one FP8 sidecar row, the widest codec: per-step upload buffers are sized
+/// with it, so every [`EngramRowCodec`] fits them.
 pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
 pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
 pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
+
+/// How one 256-wide Engram head row is stored on disk, in the RAM cache and in the
+/// per-step upload (after the `EngramRowCodec` of open PR #1939).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EngramRowCodec {
+    /// `onecat engram` sidecar rows: 256 E4M3 codes + 8 E8M0 scales, biased by `row_bias`.
+    Fp8Rows264,
+    /// GGML `block_q5_K` rows read in place from an Engram `.gguf` (unsloth's 1214 GGUFs):
+    /// fp16 d, fp16 dmin, 12 B scales/mins, 32 B high bits, 128 B low nibbles.
+    Q5K176,
+}
+
+impl EngramRowCodec {
+    #[inline]
+    pub(super) const fn row_bytes(self) -> usize {
+        match self {
+            Self::Fp8Rows264 => 264,
+            Self::Q5K176 => 176,
+        }
+    }
+
+    /// `codec` of an `engram-XX.json`; files written before it existed are FP8 rows.
+    pub(super) fn from_meta(codec: Option<&str>) -> Result<Self> {
+        match codec {
+            None | Some("fp8") => Ok(Self::Fp8Rows264),
+            Some("q5_k") => Ok(Self::Q5K176),
+            Some(other) => anyhow::bail!("unknown Engram row codec '{other}'"),
+        }
+    }
+
+    /// Decodes whole rows on the host into the FP16 `[rows, 256]` values the GPU decode
+    /// kernel writes (the tests' reference). FP8 rows are decoded on the GPU only.
+    #[cfg(test)]
+    pub(super) fn decode_rows_f16(self, raw: &[u8], out_f16: &mut [u16]) -> Result<()> {
+        match self {
+            Self::Q5K176 => onecat_weights::dequant_q5_k_to_f16(raw, out_f16),
+            Self::Fp8Rows264 => anyhow::bail!("FP8 Engram rows have no host decoder"),
+        }
+    }
+}
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;

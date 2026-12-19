@@ -38,6 +38,8 @@ mod weights;
 #[cfg(test)]
 mod dense_gpu_check;
 #[cfg(test)]
+mod engram_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::{Arc, Mutex};
