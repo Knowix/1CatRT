@@ -62,3 +62,50 @@ Re-runs (CHECKPOINT-5 A2): set D, V4 (A and B), the carry-over check against the
 V9c-s in-situ dump). Each step's launch line prints all `ONECAT_*` variables; that line is the per-step proof. The
 hooks are inert when unset, and the load fails if a dump variable is set while graphs are on
 (`deepseek_v41/diag_capture.rs`).
+
+## Amendment 3 (2026-12-19, CHECKPOINT-8 section 1): GRAPHS=1 and ONECAT_DSV41_HOSTGAP=1
+
+The "fast configuration": CUDA graphs on and the Engram host fetch hidden between decode steps. Code: optb/integ
+0f0bd3261 fast-forwarded to f42822c16 (the merge of optb/decode-hostgap 111cd11e6; 6 files, +71/-9, all in
+`crates/onecat-models/src/deepseek_v41/`, no `csrc/` change, so lib1cat_sm70.so and the kernels are the pin's).
+
+- `GRAPHS=1`: the decode graph (bucket [1], single-token steps only) is captured at load at MAX_CONTEXT = 262,144.
+  The V2 mismatch of the old pin was the indexer top-k multi-CTA path, which amendment 2 removes; graphs therefore
+  need `ONECAT_DSV41_DETERMINISTIC_TOPK=1`, which stays on.
+- `ONECAT_DSV41_HOSTGAP=1` (read as `== "1"`; 0 or unset = old behaviour): the same Engram rows go into the same
+  buffers on the same stream before the kernel that reads them; only when the host waits changes.
+
+Gates on the perf window (CHECKPOINT-8 section 1; all bit-identical, 48 of 48 per prompt, prompts 01 and 03):
+- G-a PASSED 14:40: GA-p01/p03 (graphs, 16,384 capture) = GAE (eager 16,384) and = P0 (eager 262,144), 48 of 48 each
+  (`perf/runlist.log` lines 193-197, `perf/cmp-GA-p0{1,3}-vs-{GAE,P0}-p0{1,3}.json`).
+- G-b PASSED 14:48: GB-p01/p03 (graphs, 262,144 capture) = P0-p01/p03, 48 of 48 each (`perf/runlist.log` lines 246-248,
+  `perf/cmp-GB-p0{1,3}-vs-P0-p0{1,3}.json`).
+- HG PASSED 15:11: HG-off-p01 = v1a-p01; HG-on = HG-off on prompts 01 and 03; 48 of 48 each; the engine logs
+  hostgap=true on 4 of 4 ranks in the on runs (`perf/runlist.log` lines 277, 304, 357, 362).
+- FC: FC-1 = FCC-1 and = P0-p01; FC-2 = FCC-2 and = P0-p03; FCC-1 = v1a-p01; 48 of 48 each (`perf/runlist.log`
+  lines 389, 473-476). FC binary: `~/ai-lab/optb/target-hostgap/release/onecat` sha256 760c8384b61e6043... (f42822c16).
+- Premise P (only single-token steps run in the graph): YES, from the code path and the capture list, not from a
+  launch count (graph launches are not counted). GB-p01 engine log: `[10] Graphs : buckets=[1]` and READY
+  `buckets=[1]`; graph replay only for pure decode batches (`single_node_dispatch.rs:306`, `is_pure_decode`) and,
+  with MAX_CONC=1, a decode batch has `max_q_len` 1 (`scheduler/batch.rs:757`) (perf agent, relayed by the
+  coordinator 2026-12-19 ~15:45 UTC).
+- Memory: graph growth 10,485,760 B on 4 of 4 ranks (GB, FC-1, FC-2); peaks 30,480-30,488 MiB (FC-1, FC-2, GB);
+  0 samples above 30,720 MiB in every window step; engine lowest free 2,006.2 MiB in GB, FC-1 and FC-2 (bar 1,774)
+  (`perf/runlist.log` lines 214, 238, 398-406, 426-434).
+- Context at load (GB, FC-1, FC-2): effective_max_ctx=262144, kv_full_ctx_slots=3, usable_blocks=59,864,
+  prefix_gdn_slots=76: the same as eager (3, 59,864, 76) (`perf/runlist.log` lines 215, 239, 402-407, 430-435).
+- Speed (QUIET on, FCC controls on both sides, FC; 6 samples per arm and tier; `perf/runlist.log` lines 477-480):
+  tier 512: eager 41.18-41.26 ms (median 41.23) -> fast 30.63-30.76 ms (median 30.69), -25.5 %, 24.3 -> 32.6 tok/s;
+  tier 3,968: 41.34-41.53 (median 41.37) -> 30.79-30.97 (median 30.86), -25.4 %, 24.2 -> 32.4 tok/s; ranges do
+  not overlap; control drift 0.05 ms. Above the 10 % bar of CHECKPOINT-8.
+- Eager 262,144 vs 16,384 gap (CHECKPOINT-8 section 0): quiet eager at 262,144 (FCC-1, FCC-2) is 41.18-41.53 ms,
+  within 5 % of V1a's 41.25 ms; the 44.0-44.6 ms of P0 were not quiet. No escalation (coordinator).
+
+Runs on this commit (CHECKPOINT-8 "lighter route", m3/a3/a3-runlist.sh; pushed.sha moves only after all pass): A3-1
+V4 run A = v4r-a on 4,481 of 4,481 rows; A3-2 prompt 19 x3 = a2-setD-p19x3 and 3 of 3 run to run; A3-3 V7 sweep
+(pass 2 = pass 1 on 104 of 104, finite, pass 1 = v7-sweep at <= 4,096 tokens); A3-4 needle-m3/v1b + the crossing
+prompt len16376-g16 = v1b-r3 and A3-5; A3-5 the crossing prompt eager. Results: M3 report, section "Amendment 3".
+
+Under this amendment: V1a is re-established by FC-1, V2 is replaced by G-a and G-b, V7 / V1b / V4 are re-run as
+A3-3 / A3-4 / A3-1, every other M3 result stands. V1c, V5 and V6 run once after adoption; V5 runs all arms eager
+(GRAPHS=0, 16,384 context). Graphs equal eager up to 65,967 tokens; V1c at 249,870 tokens has no eager reference.
