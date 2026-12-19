@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use onecat_exl3::dense::{DENSE_STAGING_BYTES, dense_chunks, job_cols};
+use onecat_exl3::dense::{DENSE_CHUNK_ELEMS, dense_chunks, job_cols};
 use onecat_exl3::dsv41::{ExpertProj, Role, map_linear, map_tensor};
 use onecat_exl3::engram_gguf::{EngramRowFile, QK_K, RowCache, dequant_q5k_block};
 use onecat_exl3::exl3::{check_mul1, collect_linears};
@@ -147,7 +147,7 @@ fn mia_metadata_inventory_and_budget() {
                 for j in &jobs {
                     let lin = &lins[&j.base];
                     canon.insert(j.canonical.clone(), (j.dst_rows, job_cols(j)));
-                    let ch = match dense_chunks(lin, j, DENSE_STAGING_BYTES) {
+                    let ch = match dense_chunks(lin, j, DENSE_CHUNK_ELEMS) {
                         Ok(ch) => ch,
                         // TP4 cuts 2304-wide shared experts into 576 and the 129280-row head
                         // into 32320 rows: neither is whole had128 blocks (TP2 is fine).
@@ -166,16 +166,15 @@ fn mia_metadata_inventory_and_budget() {
                         Err(e) => panic!("{title} stage {s} rank {r}: {e}"),
                     };
                     for c in &ch {
-                        let b = c.win.tiles() * lin.tile_bytes();
-                        max_chunk = max_chunk.max(b);
-                        trellis += b as u64;
+                        max_chunk = max_chunk.max(c.k() * c.n());
+                        trellis += (c.win.tiles() * lin.tile_bytes()) as u64;
                     }
                     chunks += ch.len();
                 }
                 let fp16: u64 = canon.values().map(|(r, c)| (r * c * 2) as u64).sum();
                 let want = b16.dense + b16.head;
                 println!(
-                    "DENSE_HOOK {title} stage={s} rank={r} jobs={} tensors={} chunks={chunks} trellis={:.3} GiB max_chunk={:.1} MiB fp16={:.3} GiB planner_fp16={:.3} GiB",
+                    "DENSE_HOOK {title} stage={s} rank={r} jobs={} tensors={} chunks={chunks} trellis={:.3} GiB max_chunk={:.2} Mi elems fp16={:.3} GiB planner_fp16={:.3} GiB",
                     jobs.len(),
                     canon.len(),
                     trellis as f64 / GIB,
@@ -184,7 +183,7 @@ fn mia_metadata_inventory_and_budget() {
                     want as f64 / GIB
                 );
                 assert_eq!(fp16, want, "{title} stage {s} rank {r}");
-                assert!(max_chunk <= DENSE_STAGING_BYTES);
+                assert!(max_chunk <= DENSE_CHUNK_ELEMS);
             }
         }
         println!("DENSE_HOOK {title} refused (not had128-aligned): {refused:?}");

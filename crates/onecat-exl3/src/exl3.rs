@@ -218,6 +218,35 @@ pub fn strip_major_window(
     Ok(())
 }
 
+/// Copies `win` out of an exllamav3 trellis `[kt, nt, W]` keeping exllamav3's own tile order:
+///   out `[win.k_tiles, win.n_tiles, W]` (row-major tiles; tile-internal order untouched).
+/// This is the per-expert layout the SM70 EXL3 MoE kernel (optb/m2, `OnecatMoeExl3Desc`) reads.
+pub fn rowmajor_window(
+    src: &[u8],
+    kt: usize,
+    nt: usize,
+    tile_bytes: usize,
+    win: TileWindow,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    ensure!(
+        src.len() == kt * nt * tile_bytes,
+        "trellis buffer is {} B, expected {kt}x{nt}x{tile_bytes}",
+        src.len()
+    );
+    ensure!(
+        win.k_tile0 + win.k_tiles <= kt && win.n_tile0 + win.n_tiles <= nt,
+        "tile window out of range"
+    );
+    out.reserve(win.tiles() * tile_bytes);
+    let row = win.n_tiles * tile_bytes;
+    for tk in win.k_tile0..win.k_tile0 + win.k_tiles {
+        let off = (tk * nt + win.n_tile0) * tile_bytes;
+        out.extend_from_slice(&src[off..off + row]);
+    }
+    Ok(())
+}
+
 /// Inverse of [`strip_major_window`] for a full window (used by tests and debug dumps).
 pub fn strip_major_to_rowmajor(src: &[u8], kt: usize, nt: usize, tile_bytes: usize) -> Vec<u8> {
     let mut out = vec![0u8; src.len()];
@@ -252,6 +281,51 @@ pub fn read_trellis(st: &ShardedSafetensors, lin: &Exl3Linear) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rowmajor_window_keeps_tile_order() {
+        let (kt, nt, tb) = (3usize, 4usize, 6usize);
+        let mut src = vec![0u8; kt * nt * tb];
+        for tk in 0..kt {
+            for tn in 0..nt {
+                let o = (tk * nt + tn) * tb;
+                src[o..o + tb].fill((tk * 16 + tn) as u8);
+            }
+        }
+        let mut full = Vec::new();
+        rowmajor_window(
+            &src,
+            kt,
+            nt,
+            tb,
+            TileWindow {
+                k_tile0: 0,
+                k_tiles: kt,
+                n_tile0: 0,
+                n_tiles: nt,
+            },
+            &mut full,
+        )
+        .unwrap();
+        assert_eq!(full, src);
+        let mut w = Vec::new();
+        rowmajor_window(
+            &src,
+            kt,
+            nt,
+            tb,
+            TileWindow {
+                k_tile0: 1,
+                k_tiles: 2,
+                n_tile0: 2,
+                n_tiles: 2,
+            },
+            &mut w,
+        )
+        .unwrap();
+        let f: Vec<u8> = w.chunks(tb).map(|c| c[0]).collect();
+        assert_eq!(f, vec![18, 19, 34, 35]);
+    }
 
     #[test]
     fn strip_major_roundtrip_and_window() {

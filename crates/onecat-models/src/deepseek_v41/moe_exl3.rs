@@ -5,31 +5,53 @@
 // Modeled on PR #1939's moe_gguf.rs: `MoeWeights.exl3` carries the rank's experts; when set,
 // `run_moe_block` routes through `run_exl3_routed` instead of the MXFP4 paths, and the block's
 // existing FP32 all-reduce sums the partial outputs (TP "Inter": every rank holds a 1/tp slice of
-// each expert's intermediate; "ExpertParallel": every rank holds whole experts).
+// each expert's intermediate).
 //
-// No repack on disk: experts are `pread` from the shards and permuted to strip-major on the host,
-// one expert linear at a time, through a bounded staging buffer (default 64 MiB).
+// No repack on disk: experts are `pread` from the shards; each rank keeps its tile window of every
+// expert in exllamav3's own tile order (what optb/m2's `onecat_moe_exl3_forward` reads), uploaded
+// one expert linear at a time through a bounded staging buffer (default 64 MiB).
 //
-// The SM70 kernels come from branch optb/m2 (port of vLLM's exl3_moe_sm70.cu, mixed-K variant).
-// Until that lands, `UnlinkedExl3Kernels` fails loudly; the interface below is what m3 assumes.
+// The routed MoE runs in token chunks sized to the rank's existing `d_workspace` (m2's workspace
+// is ~52 KB per (token, expert) slot at ksplit 1, i.e. ~0.6 GB for a 2048-token step otherwise).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_exl3::exl3::Exl3Linear;
 use onecat_exl3::expert_pack::{
     ExpertLayerTables, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer, plan_layer,
 };
+use onecat_exl3::plan::ExpertSplit;
 use onecat_exl3::st::ShardedSafetensors;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::moe as ops_moe;
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeExl3Desc, OnecatStream, Session};
 
 use super::DeepseekV41Rank;
 use super::types::DSV41_SWIGLU_LIMIT;
 
 /// Host staging bound for the expert upload (pageable; flushed with a stream sync).
 pub(super) const EXL3_STAGING_BYTES: usize = 64 * 1024 * 1024;
+/// exllamav3 codebook id of `mul1` (the only codebook in Mia's checkpoint).
+pub(super) const EXL3_CODEBOOK_MUL1: i32 = 2;
+
+/// `ONECAT_EXL3_KSPLIT` (1..8, default 1): split-K factor of m2's gemv.
+fn exl3_ksplit() -> i32 {
+    std::env::var("ONECAT_EXL3_KSPLIT")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| (1..=8).contains(v))
+        .unwrap_or(1)
+}
+
+/// `ONECAT_EXL3_MOE_TOKEN_CHUNK` (default 256): max tokens per routed MoE launch.
+fn exl3_token_chunk() -> i32 {
+    std::env::var("ONECAT_EXL3_MOE_TOKEN_CHUNK")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| *v >= 1)
+        .unwrap_or(256)
+}
 
 /// One layer's rank-local routed experts on the device.
 pub(super) struct Exl3MoeExperts {
@@ -40,14 +62,12 @@ pub(super) struct Exl3MoeExperts {
     pub(super) kx2_13: DeviceBuffer,
     pub(super) offs2: DeviceBuffer,
     pub(super) kx2_2: DeviceBuffer,
-    /// `[E] i32` global expert id -> local index, -1 when another rank owns it.
-    pub(super) global_to_local: DeviceBuffer,
     pub(super) tables: ExpertLayerTables,
+    pub(super) ksplit: i32,
 }
 
-#[allow(dead_code)] // `part` and the dense hook are consumed by optb/m2's kernel wrappers.
 impl Exl3MoeExperts {
-    pub(super) fn part(&self, p: PackPart) -> DevicePtr {
+    fn part(&self, p: PackPart) -> DevicePtr {
         DevicePtr::from_buf(&self.parts[&p])
     }
     pub(super) fn device_bytes(&self) -> usize {
@@ -56,93 +76,55 @@ impl Exl3MoeExperts {
             + self.kx2_13.len()
             + self.offs2.len()
             + self.kx2_2.len()
-            + self.global_to_local.len()
     }
-}
 
-/// Everything one routed pass needs (device pointers; graph-capturable, no host sync).
-#[allow(dead_code)] // read by optb/m2's kernel wrapper
-pub(super) struct Exl3MoeForwardDesc<'a> {
-    pub(super) experts: &'a Exl3MoeExperts,
-    /// `[T, hidden]` FP16 (post-norm block input).
-    pub(super) hidden_in: DevicePtr,
-    /// `[T, top_k]` I32 global expert ids / FP32 routing weights (scaled, normalised).
-    pub(super) expert_ids: DevicePtr,
-    pub(super) expert_weights: DevicePtr,
-    /// `[T, hidden]` FP32 partial routed output of this rank (summed by the block all-reduce).
-    pub(super) out_fp32: DeviceMutPtr,
-    pub(super) workspace: DeviceMutPtr,
-    pub(super) workspace_bytes: usize,
-    pub(super) num_tokens: i32,
-    pub(super) top_k: i32,
-    pub(super) swiglu_limit: f32,
-}
-
-/// One dense dequant call: a window of whole had128 blocks of an EXL3 linear (`exl3_dense.rs`
-/// cuts it), written as FP16 in 1CatRT's `[n, k]` (out-features-major) orientation into a strided
-/// destination block. EXL3 stores `W [k, n]` with `y = x @ W`; the block is
-/// `out[j][i] = W[k0 + i][n0 + j]` for `i < k`, `j < n`.
-#[allow(dead_code)] // built by exl3_dense.rs, consumed by optb/m2's kernel wrapper
-pub(super) struct Exl3DenseDequantDesc {
-    /// int16 `[k/16, n/16, 16K]` window, exllamav3 tile order (sm80, no colmajor marker).
-    pub(super) trellis: DevicePtr,
-    /// fp16 `[k]` / `[n]`: the window's slices of `suh` / `svh`.
-    pub(super) suh: DevicePtr,
-    pub(super) svh: DevicePtr,
-    /// Element (0, 0) of the output block; `ld_out` elements between output rows.
-    pub(super) out_fp16: DeviceMutPtr,
-    pub(super) ld_out: i32,
-    /// Window size in elements (multiples of 128) and 2 * bits (10 for K5, 12 for K6).
-    pub(super) k: i32,
-    pub(super) n: i32,
-    pub(super) k_x2: i32,
-}
-
-/// The SM70 EXL3 kernels m3 expects from branch optb/m2.
-pub(super) trait Exl3Kernels: Send + Sync {
-    /// pre(had128(x * suh)) -> gemv w1 & w3 (fused, shared offsets) -> mid(SwiGLU with limit,
-    /// had128, svh/suh) -> gemv w2 -> post(had128, svh, routing weight, sum over top_k).
-    /// Slots whose `global_to_local` is -1 are skipped.
-    fn routed_forward(
+    /// Descriptor for `num_tokens` tokens starting at token `t0` (pointers into the block buffers).
+    #[allow(clippy::too_many_arguments)]
+    fn desc(
         &self,
-        sess: &Session,
-        d: &Exl3MoeForwardDesc<'_>,
-        stream: OnecatStream,
-    ) -> Result<()>;
-    /// W = diag(suh) H T H diag(svh) of one window, to FP16 `[n, k]` (strided).
-    #[allow(dead_code)]
-    fn dense_dequant_fp16(
-        &self,
-        sess: &Session,
-        d: &Exl3DenseDequantDesc,
-        stream: OnecatStream,
-    ) -> Result<()>;
-}
-
-/// Placeholder until optb/m2's kernels are linked into lib1cat_sm70.
-pub(super) struct UnlinkedExl3Kernels;
-
-impl Exl3Kernels for UnlinkedExl3Kernels {
-    fn routed_forward(
-        &self,
-        _: &Session,
-        _: &Exl3MoeForwardDesc<'_>,
-        _: OnecatStream,
-    ) -> Result<()> {
-        bail!("EXL3 SM70 MoE kernel not linked (needs branch optb/m2: exl3 mixed-K moe)")
+        hidden: DevicePtr,
+        ids: DevicePtr,
+        weights: DevicePtr,
+        out: DeviceMutPtr,
+        ws: DeviceMutPtr,
+        ws_bytes: usize,
+        t0: usize,
+        num_tokens: i32,
+        top_k: i32,
+    ) -> OnecatMoeExl3Desc {
+        let h = self.tables.hidden;
+        let k = top_k as usize;
+        OnecatMoeExl3Desc {
+            hidden_states: hidden.byte_add(t0 * h * 2).as_ptr(),
+            expert_ids: ids.byte_add(t0 * k * 4).as_typed_ptr::<i32>(),
+            expert_weights: weights.byte_add(t0 * k * 4).as_typed_ptr::<f32>(),
+            w1_trellis: self.part(PackPart::W1).as_ptr(),
+            w3_trellis: self.part(PackPart::W3).as_ptr(),
+            w2_trellis: self.part(PackPart::W2).as_ptr(),
+            w13_offsets: DevicePtr::from_buf(&self.offs13).as_typed_ptr::<i64>(),
+            w13_k2: DevicePtr::from_buf(&self.kx2_13).as_typed_ptr::<i32>(),
+            w2_offsets: DevicePtr::from_buf(&self.offs2).as_typed_ptr::<i64>(),
+            w2_k2: DevicePtr::from_buf(&self.kx2_2).as_typed_ptr::<i32>(),
+            w1_suh: self.part(PackPart::Suh1).as_ptr(),
+            w1_svh: self.part(PackPart::Svh1).as_ptr(),
+            w3_suh: self.part(PackPart::Suh3).as_ptr(),
+            w3_svh: self.part(PackPart::Svh3).as_ptr(),
+            w2_suh: self.part(PackPart::Suh2).as_ptr(),
+            w2_svh: self.part(PackPart::Svh2).as_ptr(),
+            output: out.byte_add(t0 * h * 4).as_typed_mut_ptr::<f32>(),
+            workspace: ws.as_mut_ptr(),
+            workspace_bytes: ws_bytes,
+            num_tokens,
+            num_experts: self.tables.num_experts as i32,
+            top_k,
+            hidden_size: h as i32,
+            intermediate_size: self.tables.inter_local as i32,
+            ksplit: self.ksplit,
+            uniform_k2: 0,
+            codebook: EXL3_CODEBOOK_MUL1,
+            swiglu_limit: DSV41_SWIGLU_LIMIT,
+        }
     }
-    fn dense_dequant_fp16(
-        &self,
-        _: &Session,
-        _: &Exl3DenseDequantDesc,
-        _: OnecatStream,
-    ) -> Result<()> {
-        bail!("EXL3 SM70 dense dequant kernel not linked (needs branch optb/m2)")
-    }
-}
-
-pub(super) fn exl3_kernels() -> Arc<dyn Exl3Kernels> {
-    Arc::new(UnlinkedExl3Kernels)
 }
 
 /// Uploads packed parts through a bounded host staging buffer.
@@ -212,6 +194,12 @@ pub(super) fn load_exl3_layer_experts(
     slice: RankSlice,
     stream: OnecatStream,
 ) -> Result<Exl3MoeExperts> {
+    // m2's kernel takes global expert ids and indexes the expert tables with them, so every
+    // expert must be local: Inter split only (EP would need an id remap before the launch).
+    ensure!(
+        slice.split == ExpertSplit::Inter,
+        "EXL3 routed experts: only the Inter split is wired (ONECAT_EXL3_EXPERT_SPLIT=inter, TP<=2)"
+    );
     let (tables, local) = plan_layer(st, lins, layer, num_experts, slice)
         .with_context(|| format!("EXL3 experts of layer {layer}"))?;
     let mut parts = BTreeMap::new();
@@ -242,9 +230,9 @@ pub(super) fn load_exl3_layer_experts(
         kx2_13: upload(sess, &tables.kx2_13, stream)?,
         offs2: upload(sess, &tables.offs2_words, stream)?,
         kx2_2: upload(sess, &tables.kx2_2, stream)?,
-        global_to_local: upload(sess, &tables.global_to_local, stream)?,
         parts,
         tables,
+        ksplit: exl3_ksplit(),
     };
     ops_mem::stream_sync(stream)?;
     tracing::info!(
@@ -260,27 +248,50 @@ pub(super) fn load_exl3_layer_experts(
 
 impl DeepseekV41Rank {
     /// Routed experts of an EXL3 checkpoint into `d_moe_out_fp32` (partial; the block
-    /// all-reduce after the shared-expert add sums the ranks).
+    /// all-reduce after the shared-expert add sums the ranks). Runs in token chunks that fit
+    /// `ws` (the block's routed-expert workspace); every launch is shape-static and graph-safe.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_exl3_routed(
         &self,
         sess: &Session,
         ex: &Exl3MoeExperts,
         top_k: i32,
         num_tokens: i32,
+        ws: DeviceMutPtr,
+        ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let d = Exl3MoeForwardDesc {
-            experts: ex,
-            hidden_in: DevicePtr::from_buf(&self.d_block_in),
-            expert_ids: DevicePtr::from_buf(&self.d_expert_ids),
-            expert_weights: DevicePtr::from_buf(&self.d_expert_weights),
-            out_fp32: DeviceMutPtr::from_buf(&self.d_moe_out_fp32),
-            workspace: DeviceMutPtr::from_buf(&self.d_workspace),
-            workspace_bytes: self.d_workspace.len(),
-            num_tokens,
-            top_k,
-            swiglu_limit: DSV41_SWIGLU_LIMIT,
-        };
-        exl3_kernels().routed_forward(sess, &d, stream)
+        let hidden = DevicePtr::from_buf(&self.d_block_in);
+        let ids = DevicePtr::from_buf(&self.d_expert_ids);
+        let weights = DevicePtr::from_buf(&self.d_expert_weights);
+        let out = DeviceMutPtr::from_buf(&self.d_moe_out_fp32);
+        // Bytes of one token's slots (host-only size query, no CUDA call).
+        let per_tok = ops_moe::moe_exl3_workspace_size(
+            &ex.desc(hidden, ids, weights, out, ws, 0, 0, 1, top_k),
+        )?;
+        let fit = (ws_bytes / per_tok.max(1)) as i32;
+        ensure!(
+            fit >= 1,
+            "EXL3 MoE: workspace {ws_bytes} B < one token ({per_tok} B)"
+        );
+        let chunk = fit.min(exl3_token_chunk()).max(1);
+        let mut t0 = 0i32;
+        while t0 < num_tokens {
+            let nt = chunk.min(num_tokens - t0);
+            let d = ex.desc(
+                hidden,
+                ids,
+                weights,
+                out,
+                ws,
+                ws_bytes,
+                t0 as usize,
+                nt,
+                top_k,
+            );
+            ops_moe::moe_exl3_forward(sess, &d, stream)?;
+            t0 += nt;
+        }
+        Ok(())
     }
 }

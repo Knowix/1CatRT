@@ -209,6 +209,26 @@ pub fn map_tensor(name: &str) -> Result<Mapped> {
     map_raw(name)
 }
 
+/// Opens a DeepSeek-V4.1 EXL3 checkpoint for text serving: like `ShardedSafetensors::open`, but a
+/// shard may be missing/incomplete when every tensor it holds is vision-only, MTP (DSpark, not
+/// wired) or `ffn.gate.bias_vl` (router bias for image tokens). Mia's `vision.safetensors` is
+/// such a shard and is not downloaded on the lab.
+pub fn open_dsv41_text(dir: &std::path::Path) -> Result<crate::st::ShardedSafetensors> {
+    let st = crate::st::ShardedSafetensors::open_partial(dir)?;
+    for (name, shard) in &st.skipped_tensors {
+        let optional = name.ends_with(".ffn.gate.bias_vl")
+            || map_tensor(name).is_ok_and(|m| matches!(m.role, Role::Vision | Role::Mtp));
+        if !optional {
+            bail!(
+                "{}: '{name}' is in shard '{shard}', which is not usable yet ({:?})",
+                dir.display(),
+                st.skipped.get(shard)
+            );
+        }
+    }
+    Ok(st)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +272,49 @@ mod tests {
         );
         assert_eq!(map_tensor("mtp.0.ffn.gate.bias").unwrap().role, Role::Mtp);
         assert!(map_linear("layers.1.attn.wfoo").is_err());
+    }
+
+    #[test]
+    fn text_open_tolerates_missing_vision_shard_only() {
+        use crate::st::tests::make_safetensors;
+        let dir = std::env::temp_dir().join(format!("onecat-exl3-text-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = |n: &str| (n.to_string(), "F32", vec![2usize], vec![0u8; 8]);
+        let native = [t("norm.weight"), t("layers.0.attn_norm.weight")];
+        let refs: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = native
+            .iter()
+            .map(|(n, d, s, b)| (n.as_str(), *d, s.clone(), b.clone()))
+            .collect();
+        std::fs::write(dir.join("native.safetensors"), make_safetensors(&refs)).unwrap();
+        let mut wm = serde_json::Map::new();
+        for (n, ..) in &native {
+            wm.insert(n.clone(), serde_json::json!("native.safetensors"));
+        }
+        for n in [
+            "vision.blocks.0.norm1.weight",
+            "layers.0.ffn.gate.bias_vl",
+            "mtp.0.norm.weight",
+        ] {
+            wm.insert(n.into(), serde_json::json!("vision.safetensors"));
+        }
+        let write_idx = |wm: &serde_json::Map<String, serde_json::Value>| {
+            std::fs::write(
+                dir.join("model.safetensors.index.json"),
+                serde_json::to_vec(&serde_json::json!({ "weight_map": wm })).unwrap(),
+            )
+            .unwrap()
+        };
+        write_idx(&wm);
+        let st = open_dsv41_text(&dir).unwrap();
+        assert!(st.get("norm.weight").is_some());
+        assert_eq!(st.skipped_tensors.len(), 3);
+        // A text tensor in a missing shard is refused.
+        wm.insert(
+            "layers.0.ffn_norm.weight".into(),
+            serde_json::json!("vision.safetensors"),
+        );
+        write_idx(&wm);
+        assert!(open_dsv41_text(&dir).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

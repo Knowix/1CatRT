@@ -351,7 +351,7 @@ impl DeepseekV41Rank {
                 ops_moe::moe_mxfp4_qpn_forward_fp32(sess, &mxfp4_desc, stream)?;
             }
         } else if let Some(ex) = &moe.exl3 {
-            self.run_exl3_routed(sess, ex, top_k, num_tokens, stream)?;
+            self.run_exl3_routed(sess, ex, top_k, num_tokens, ws_ptr, ws_bytes, stream)?;
             if overlap_shared {
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
             }

@@ -218,6 +218,8 @@ pub struct ShardedSafetensors {
     pub order: Vec<String>,
     /// Index entries whose shard was skipped (missing or incomplete).
     pub skipped: BTreeMap<String, ShardSkip>,
+    /// Tensor name -> shard, for index entries that live in a skipped shard.
+    pub skipped_tensors: BTreeMap<String, String>,
     pub index_total_size: Option<u64>,
 }
 
@@ -303,6 +305,15 @@ impl ShardedSafetensors {
             });
         }
         let mut me = Self::assemble(dir, shards, headers, total)?;
+        me.skipped_tensors = wm
+            .iter()
+            .filter_map(|(t, sh)| {
+                let sh = sh.as_str()?;
+                skipped
+                    .contains_key(sh)
+                    .then(|| (t.clone(), sh.to_string()))
+            })
+            .collect();
         me.skipped = skipped;
         me.check_index(wm)?;
         Ok(me)
@@ -386,6 +397,7 @@ impl ShardedSafetensors {
             tensors,
             order,
             skipped: BTreeMap::new(),
+            skipped_tensors: BTreeMap::new(),
             index_total_size: total,
         })
     }

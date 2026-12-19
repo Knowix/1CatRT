@@ -3,21 +3,22 @@
 // mixed-K EXL3 MoE kernels read, with bounded host RAM (one expert linear at a time).
 //
 // Device interface (what this packer produces; see PLAN.md "kernel interface"):
-//   w1, w3 : u32 words, expert j's strip-major gate/up trellis at word offs13[j]; both buffers use
+//   w1, w3 : u32 words, expert j's gate/up trellis window at word offs13[j]; both buffers use
 //            the SAME offsets and K (gate/up share K in every Mia expert - checked).
-//   w2     : u32 words, expert j's strip-major down trellis at word offs2[j].
+//   w2     : u32 words, expert j's down trellis window at word offs2[j].
 //   kx2_13[j], kx2_2[j] : i32, 2*K (2, 3, 4, 5 for K = 1, 1.5, 2, 2.5).
 //   suh1/suh3 [E_local, hidden] fp16, svh1/svh3 [E_local, inter_local] fp16,
 //   suh2 [E_local, inter_local] fp16, svh2 [E_local, hidden] fp16.
 //   global_to_local [E] i32 (-1: expert owned by another rank -> the kernel skips the slot).
-// Strip-major per expert: [n_local/32, k_local/16, 2, 16*K] int16 (exllamav3 strip_major_).
+// Per expert: exllamav3's own tile order restricted to the rank's window,
+// [k_local/16, n_local/16, 8*k_x2] int16 (no repack; what optb/m2's OnecatMoeExl3Desc reads).
 
 use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
 
 use crate::dsv41::ExpertProj;
-use crate::exl3::{Exl3Linear, TileWindow, read_trellis, strip_major_window};
+use crate::exl3::{Exl3Linear, TileWindow, read_trellis, rowmajor_window};
 use crate::plan::{ExpertSplit, check_inter_split, layer_experts, place_experts_lpt, whole_bytes};
 use crate::st::ShardedSafetensors;
 
@@ -236,7 +237,7 @@ pub fn pack_layer(
             }];
             let src = read_trellis(st, lin)?;
             packed.clear();
-            strip_major_window(
+            rowmajor_window(
                 &src,
                 lin.k_tiles(),
                 lin.n_tiles(),
@@ -386,7 +387,7 @@ mod tests {
         let all: u64 = lins.values().map(|l| l.trellis.nbytes).sum();
         assert_eq!(total_inter, all);
 
-        // Content check: rank 1 of Inter, expert 0 w1 = strip-major of n-tiles 8..16.
+        // Content check: rank 1 of Inter, expert 0 w1 = n-tiles 8..16 of every k-tile row.
         let s = RankSlice {
             tp: 2,
             rank: 1,
@@ -401,8 +402,8 @@ mod tests {
         assert_eq!(u16::from_le_bytes([w1[0], w1[1]]), 8);
         // second tile (tn 9)
         assert_eq!(u16::from_le_bytes([w1[tb], w1[tb + 1]]), 9);
-        // third tile = (tk 1, tn 8) -> 16 + 8
-        assert_eq!(u16::from_le_bytes([w1[2 * tb], w1[2 * tb + 1]]), 24);
+        // ninth tile = (tk 1, tn 8) -> 16 + 8
+        assert_eq!(u16::from_le_bytes([w1[8 * tb], w1[8 * tb + 1]]), 24);
         // svh1 slice of rank 1 starts at column 128 -> bytes 256..
         let svh = &v.parts[&PackPart::Svh1];
         assert_eq!(svh[0], (256u32 * 3) as u8);

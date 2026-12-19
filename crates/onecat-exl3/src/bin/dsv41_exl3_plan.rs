@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1CatRT — dry run of a DeepSeek-V4.1 EXL3 (Mia) PP x TP load: reads only metadata (safetensors
+// headers + index + config), touches no GPU, and prints the per-GPU allocation plan and the host
+// RAM plan. Weight bytes are exact (headers); runtime buffers are formulas (THEORETICAL).
+//
+//   dsv41_exl3_plan --exl3-dir /srv/models/.../mia-exl3 [--headers-dir DIR] [--layer-split 20,20]
+//                   [--tp 2] [--dense int8|fp8|fp16] [--engram-cache-bits 24]
+//                   [--max-context 262144] [--max-step-tokens 2048] [--slots 8]
+//
+// `--headers-dir` (headers/<shard>.json + sizes.tsv + model.safetensors.index.json, as fetched by
+// m3's fetch_headers.py) plans from metadata while the download is still running; the real
+// `--exl3-dir` is then only checked for completeness.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use onecat_exl3::dense::{DENSE_CHUNK_ELEMS, dense_chunks, job_cols};
+use onecat_exl3::exl3::collect_linears;
+use onecat_exl3::expert_pack::{RankSlice, plan_layer};
+use onecat_exl3::plan::{DenseMode, ExpertSplit, Topology, dense_jobs, rank_weight_bytes};
+use onecat_exl3::st::ShardedSafetensors;
+use serde_json::Value;
+
+const GIB: f64 = (1u64 << 30) as f64;
+const MIB: u64 = 1 << 20;
+
+struct Args {
+    exl3_dir: PathBuf,
+    headers_dir: Option<PathBuf>,
+    layer_split: Vec<usize>,
+    tp: usize,
+    dense: DenseMode,
+    engram_cache_bits: u32,
+    max_context: u64,
+    max_step_tokens: u64,
+    slots: u64,
+}
+
+fn parse_args() -> Result<Args> {
+    let mut kv: BTreeMap<String, String> = BTreeMap::new();
+    let mut it = std::env::args().skip(1);
+    while let Some(k) = it.next() {
+        let key = k
+            .strip_prefix("--")
+            .with_context(|| format!("unexpected argument '{k}'"))?
+            .to_string();
+        let v = it
+            .next()
+            .with_context(|| format!("--{key} needs a value"))?;
+        kv.insert(key, v);
+    }
+    let get = |k: &str, d: &str| kv.get(k).cloned().unwrap_or_else(|| d.to_string());
+    let dense = match get("dense", "int8").as_str() {
+        "int8" => DenseMode::Int8Qpn8,
+        "fp8" => DenseMode::Fp8Block32,
+        "fp16" => DenseMode::Fp16,
+        other => bail!("--dense {other}: expected int8|fp8|fp16"),
+    };
+    Ok(Args {
+        exl3_dir: PathBuf::from(kv.get("exl3-dir").context("--exl3-dir is required")?),
+        headers_dir: kv.get("headers-dir").map(PathBuf::from),
+        layer_split: get("layer-split", "20,20")
+            .split(',')
+            .map(|s| s.trim().parse::<usize>())
+            .collect::<std::result::Result<_, _>>()?,
+        tp: get("tp", "2").parse()?,
+        dense,
+        engram_cache_bits: get("engram-cache-bits", "24").parse()?,
+        max_context: get("max-context", "262144").parse()?,
+        max_step_tokens: get("max-step-tokens", "2048").parse()?,
+        slots: get("slots", "8").parse()?,
+    })
+}
+
+fn open_headers(dir: &Path) -> Result<ShardedSafetensors> {
+    let sizes: BTreeMap<String, u64> = std::fs::read_to_string(dir.join("sizes.tsv"))?
+        .lines()
+        .filter_map(|l| {
+            let (a, b) = l.split_once(char::is_whitespace)?;
+            Some((a.to_string(), b.trim().parse().ok()?))
+        })
+        .collect();
+    let mut dumps = Vec::new();
+    for e in std::fs::read_dir(dir.join("headers"))? {
+        let p = e?.path();
+        let shard = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("header file name")?
+            .trim_end_matches(".json")
+            .to_string();
+        let len = *sizes
+            .get(&shard)
+            .with_context(|| format!("{shard} missing from sizes.tsv"))?;
+        dumps.push((shard, std::fs::read(&p)?, len));
+    }
+    let idx = std::fs::read(dir.join("model.safetensors.index.json"))?;
+    ShardedSafetensors::from_header_dumps(dir, dumps, Some(&idx))
+}
+
+/// Compressed-KV bytes per context token of the stage holding `layers` (INT8, 680 B per
+/// compressed row; only KV-source layers own caches, a stage starting inside a source's range
+/// imports that source). Mirrors m3's vram_plan.py / 1CatRT init.rs sizing.
+fn kv_per_token(cfg: &Value, layers: &std::ops::Range<usize>) -> f64 {
+    let ids = |k: &str| -> Vec<usize> {
+        cfg[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let src = ids("kv_source_layer_ids");
+    let ratios = ids("compress_ratios");
+    let mut own: Vec<usize> = src.iter().copied().filter(|l| layers.contains(l)).collect();
+    let s0 = layers.start;
+    if s0 > 0
+        && ratios.get(s0).copied().unwrap_or(0) > 0
+        && !src.contains(&s0)
+        && let Some(&imp) = src.iter().filter(|&&x| x <= s0).max()
+    {
+        own.push(imp);
+    }
+    own.iter()
+        .map(|&l| 680.0 / ratios.get(l).copied().unwrap_or(1).max(1) as f64)
+        .sum()
+}
+
+/// Activations + workspaces at `tok` step tokens (vram_plan.py `act_bytes`).
+fn act_bytes(tok: u64, tp: u64) -> u64 {
+    let (h, ql, qflat, top, inter) = (5120u64, 1280u64, 64 * 512 / tp, 6u64, 2304 / tp);
+    let mut b = tok
+        * (4 * h * 4
+            + 4 * 4 * 3
+            + 16 * 4
+            + h * 2 * 2
+            + h * 4
+            + ql * 2
+            + qflat * 2 * 2
+            + 512 * 2 * 2
+            + 512 * 4 * 2
+            + (8 / tp * 1024) * 2);
+    b += tok * top * 4 * 2 + tok * h * 4 + tok * 2 * inter * 2 + tok * inter * 2 + tok * h * 2;
+    b += (160 * MIB).max((tok * top * (inter + h.max(2 * inter)) * 2 + 8 * MIB).min(320 * MIB))
+        + 16 * MIB;
+    b
+}
+
+fn main() -> Result<()> {
+    let a = parse_args()?;
+    let cfg_root: Value = serde_json::from_str(
+        &std::fs::read_to_string(a.exl3_dir.join("config.json"))
+            .or_else(|_| {
+                a.headers_dir
+                    .as_ref()
+                    .map(|d| std::fs::read_to_string(d.join("config.json")))
+                    .unwrap_or_else(|| Err(std::io::Error::other("no config.json")))
+            })
+            .context("config.json")?,
+    )?;
+    let cfg = cfg_root.get("text_config").unwrap_or(&cfg_root).clone();
+    let num_experts = cfg["n_routed_experts"].as_u64().unwrap_or(384) as usize;
+    let engram_layers: Vec<usize> = cfg["engram_layer_ids"]
+        .as_array()
+        .map(|v| {
+            v.iter()
+                .filter_map(|x| x.as_u64())
+                .map(|x| x as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    println!("# DeepSeek-V4.1 EXL3 dry run (no GPU touched)");
+    // Real checkpoint state.
+    match ShardedSafetensors::open_partial(&a.exl3_dir) {
+        Ok(real) => {
+            println!(
+                "checkpoint {}: {} shards complete, {} not usable yet",
+                a.exl3_dir.display(),
+                real.shards.len(),
+                real.skipped.len()
+            );
+            for (n, why) in real.skipped.iter().take(8) {
+                println!("  not usable: {n} {why:?}");
+            }
+        }
+        Err(e) => println!("checkpoint {}: cannot open ({e:#})", a.exl3_dir.display()),
+    }
+    let st = match &a.headers_dir {
+        Some(d) => open_headers(d)?,
+        None => onecat_exl3::dsv41::open_dsv41_text(&a.exl3_dir)
+            .context("checkpoint incomplete: pass --headers-dir to plan from metadata")?,
+    };
+    println!(
+        "metadata: {} shards, {} tensors, {} B",
+        st.shards.len(),
+        st.tensors.len(),
+        st.total_tensor_bytes()
+    );
+    let lins = collect_linears(&st)?;
+    let topo = Topology::new(&a.layer_split, a.tp, ExpertSplit::Inter)?;
+    ensure!(
+        topo.num_layers == cfg["num_hidden_layers"].as_u64().unwrap_or(40) as usize,
+        "--layer-split must cover every layer"
+    );
+    let rb = rank_weight_bytes(&st, &topo, a.dense, num_experts)?;
+
+    println!(
+        "\n## Per GPU (GiB; dense={:?}; weights exact from headers, runtime THEORETICAL)",
+        a.dense
+    );
+    println!(
+        "| GPU | stage | layers | routed+tables | dense | raw | embed | lm_head | head copies | **weights** | KV | rings | act+ws | CUDA ctx | **total** | to 30 GiB |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for (si, stg) in topo.stages.iter().enumerate() {
+        let kv = kv_per_token(&cfg, &stg.layers) * a.max_context as f64;
+        let rings = (stg.layers.len() as u64 * 144 * 512 * 2 * (a.slots + 1)) as f64;
+        let act = act_bytes(a.max_step_tokens, a.tp as u64) as f64;
+        let ctx = (400 * MIB) as f64;
+        for (r, b) in rb[si].iter().enumerate() {
+            let w = b.total() as f64;
+            let tot = w + kv + rings + act + ctx;
+            println!(
+                "| {} | {si} | {}-{} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | {:.2} | **{:.2}** | {:.2} | {:.2} | {:.2} | {:.2} | **{:.2}** | {:+.2} |",
+                stg.gpus[r],
+                stg.layers.start,
+                stg.layers.end - 1,
+                (b.routed + b.routed_tables) as f64 / GIB,
+                b.dense as f64 / GIB,
+                b.raw as f64 / GIB,
+                b.embed as f64 / GIB,
+                b.head as f64 / GIB,
+                b.head_copies as f64 / GIB,
+                w / GIB,
+                kv / GIB,
+                rings / GIB,
+                act / GIB,
+                ctx / GIB,
+                tot / GIB,
+                30.0 - tot / GIB
+            );
+        }
+    }
+
+    println!("\n## Load plan per rank (what the engine will do, in order)");
+    for (si, stg) in topo.stages.iter().enumerate() {
+        for r in 0..a.tp {
+            let jobs = dense_jobs(&st, &topo, si, r)?;
+            let mut canon: BTreeMap<&str, usize> = BTreeMap::new();
+            let (mut chunks, mut max_kn, mut skipped) = (0usize, 0usize, 0usize);
+            for j in &jobs {
+                if j.canonical.contains(".engram.") {
+                    skipped += 1;
+                    continue;
+                }
+                canon.insert(&j.canonical, j.dst_rows * job_cols(j) * 2);
+                for c in dense_chunks(&lins[&j.base], j, DENSE_CHUNK_ELEMS)? {
+                    chunks += 1;
+                    max_kn = max_kn.max(c.k() * c.n());
+                }
+            }
+            let largest = canon.values().copied().max().unwrap_or(0);
+            let mut routed = 0u64;
+            for l in stg.layers.clone() {
+                let (t, _) = plan_layer(
+                    &st,
+                    &lins,
+                    l,
+                    num_experts,
+                    RankSlice {
+                        tp: a.tp,
+                        rank: r,
+                        split: ExpertSplit::Inter,
+                    },
+                )?;
+                routed += t.total_bytes();
+            }
+            println!(
+                "GPU{} (stage {si} rank {r}): 1) dense: {} tensors, {chunks} dequant chunks, {} engram jobs skipped (sidecar), \
+                 peak extra {:.0} MiB (largest FP16 tensor) + {:.0} MiB temps; 2) routed: {} layers, {:.2} GiB, 64 MiB host staging",
+                stg.gpus[r],
+                canon.len(),
+                skipped,
+                largest as f64 / MIB as f64,
+                (max_kn * 6) as f64 / MIB as f64,
+                stg.layers.len(),
+                routed as f64 / GIB
+            );
+        }
+    }
+
+    println!("\n## Host RAM per process (THEORETICAL)");
+    for stg in &topo.stages {
+        let eng: Vec<usize> = engram_layers
+            .iter()
+            .copied()
+            .filter(|l| stg.layers.contains(l))
+            .collect();
+        let cache = (1u64 << a.engram_cache_bits) * (176 + 8) * eng.len() as u64;
+        let staging = 6 * 4096 * 24 * 176 * eng.len() as u64;
+        let loader = a.tp as u64 * (64 * MIB + (DENSE_CHUNK_ELEMS as u64) * 6);
+        println!(
+            "stage {} (GPUs {:?}): Engram layers {:?}: row cache 2^{} x 184 B = {:.2} GiB, pinned staging {:.0} MiB; \
+             loader buffers {:.0} MiB (load time); total {:.2} GiB of 30",
+            stg.stage,
+            stg.gpus,
+            eng,
+            a.engram_cache_bits,
+            cache as f64 / GIB,
+            staging as f64 / MIB as f64,
+            loader as f64 / MIB as f64,
+            (cache + staging + loader) as f64 / GIB
+        );
+    }
+    Ok(())
+}

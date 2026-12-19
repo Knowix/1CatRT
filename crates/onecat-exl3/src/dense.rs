@@ -4,9 +4,10 @@
 // A `DenseJob` (plan.rs) says which `[k_range, n_range]` slice of one EXL3 linear a rank keeps and
 // where it lands in the canonical 1CatRT tensor (FP16 `[dst_rows, cols]`, row-major, rows = output
 // features, cols = the job's k slice). Here the slice is cut into dequant chunks of whole had128
-// blocks along k (so every chunk is an independent `W = diag(suh) H T H diag(svh)` sub-block) and
-// each chunk's trellis window is read with one pread per k-tile row: host RAM stays bounded by
-// `max_bytes` (default 64 MiB) whatever the tensor size (the head is 496 MB at K6).
+// blocks along n, each spanning the job's full k range: every chunk is an independent
+// `W = diag(suh) H T H diag(svh)` sub-block, and its transposed `[n_c, k]` output is a contiguous
+// run of destination rows. Each chunk's trellis window is read with one pread per k-tile row, so
+// host RAM stays bounded by `max_elems` whatever the tensor size (the head is 496 MB at K6).
 
 use anyhow::{Context, Result, ensure};
 
@@ -14,17 +15,17 @@ use crate::exl3::{Exl3Linear, HAD_BLOCK, TileWindow, had_aligned};
 use crate::plan::DenseJob;
 use crate::st::{ShardedSafetensors, StTensor};
 
-/// Default host staging bound of one dense chunk.
-pub const DENSE_STAGING_BYTES: usize = 64 * 1024 * 1024;
+/// Default bound on the elements of one dense chunk (`k * n_c`): 8 Mi elements = 16 MiB FP16
+/// output + 32 MiB FP32 dequant scratch on the device, at most ~10 MiB of K6 trellis.
+pub const DENSE_CHUNK_ELEMS: usize = 8 << 20;
 
 /// One dequant call: a window of whole had128 blocks and where its FP16 output goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DenseChunk {
-    /// Tiles of the source trellis (`k_tiles`, `n_tiles` multiples of 8).
+    /// Tiles of the source trellis (`k_tiles`, `n_tiles` multiples of 8; full job k range).
     pub win: TileWindow,
-    /// Top-left element of the output block in the canonical `[dst_rows, cols]` tensor.
+    /// First row of the output block in the canonical `[dst_rows, cols]` tensor (all cols).
     pub dst_row: usize,
-    pub dst_col: usize,
 }
 
 impl DenseChunk {
@@ -47,9 +48,9 @@ pub fn job_cols(job: &DenseJob) -> usize {
     job.k_range.len()
 }
 
-/// Splits `job` into chunks of whole had128 blocks along k, each at most `max_bytes` of trellis
-/// (but at least one block row).
-pub fn dense_chunks(lin: &Exl3Linear, job: &DenseJob, max_bytes: usize) -> Result<Vec<DenseChunk>> {
+/// Splits `job` into chunks of whole had128 blocks along n (full k range each), at most
+/// `max_elems` elements per chunk but at least one block.
+pub fn dense_chunks(lin: &Exl3Linear, job: &DenseJob, max_elems: usize) -> Result<Vec<DenseChunk>> {
     ensure!(
         lin.k == job.k && lin.n == job.n && lin.base == job.base,
         "{}: job/linear mismatch",
@@ -71,30 +72,44 @@ pub fn dense_chunks(lin: &Exl3Linear, job: &DenseJob, max_bytes: usize) -> Resul
         job.n_range.len(),
         job.dst_rows
     );
-    let tiles_per_block = HAD_BLOCK / 16;
-    let n_tile0 = job.n_range.start / 16;
-    let n_tiles = job.n_range.len() / 16;
-    let block_row_bytes = tiles_per_block * n_tiles * lin.tile_bytes();
-    let per_chunk = (max_bytes / block_row_bytes).max(1);
-    let kb0 = job.k_range.start / HAD_BLOCK;
-    let kbs = job.k_range.len() / HAD_BLOCK;
-    let mut out = Vec::with_capacity(kbs.div_ceil(per_chunk));
+    let tpb = HAD_BLOCK / 16;
+    let k = job.k_range.len();
+    let per_chunk = (max_elems / (k * HAD_BLOCK)).max(1);
+    let nb0 = job.n_range.start / HAD_BLOCK;
+    let nbs = job.n_range.len() / HAD_BLOCK;
+    let mut out = Vec::with_capacity(nbs.div_ceil(per_chunk));
     let mut b = 0;
-    while b < kbs {
-        let nb = per_chunk.min(kbs - b);
+    while b < nbs {
+        let nb = per_chunk.min(nbs - b);
         out.push(DenseChunk {
             win: TileWindow {
-                k_tile0: (kb0 + b) * tiles_per_block,
-                k_tiles: nb * tiles_per_block,
-                n_tile0,
-                n_tiles,
+                k_tile0: job.k_range.start / 16,
+                k_tiles: k / 16,
+                n_tile0: (nb0 + b) * tpb,
+                n_tiles: nb * tpb,
             },
-            dst_row: job.dst_row0,
-            dst_col: b * HAD_BLOCK,
+            dst_row: job.dst_row0 + b * HAD_BLOCK,
         });
         b += nb;
     }
     Ok(out)
+}
+
+/// `[k, n]` row-major FP16 (as the dequant kernel writes it) -> `[n, k]` row-major.
+pub fn transpose_kn_to_nk(src: &[u16], k: usize, n: usize, dst: &mut Vec<u16>) {
+    assert_eq!(src.len(), k * n);
+    dst.clear();
+    dst.resize(k * n, 0);
+    const B: usize = 64;
+    for k0 in (0..k).step_by(B) {
+        for n0 in (0..n).step_by(B) {
+            for i in k0..(k0 + B).min(k) {
+                for j in n0..(n0 + B).min(n) {
+                    dst[j * k + i] = src[i * n + j];
+                }
+            }
+        }
+    }
 }
 
 /// Reads `win` of `lin`'s trellis in exllamav3 order `[win.k_tiles, win.n_tiles, 16K]`
@@ -205,7 +220,7 @@ mod tests {
         let st = synth(&dir, k, n, 5);
         let lin = linear_from(&st, "layers.0.attn.wo_b").unwrap();
         let tb = lin.tile_bytes();
-        // Row split, rank 1: k 256..512, all n; force 1 block per chunk.
+        // Row split, rank 1: k 256..512, all n; force one n block per chunk.
         let job = DenseJob {
             base: lin.base.clone(),
             canonical: lin.base.clone(),
@@ -217,32 +232,36 @@ mod tests {
             dst_row0: 0,
             dst_rows: n,
         };
-        let ch = dense_chunks(&lin, &job, 8 * 24 * tb).unwrap();
-        assert_eq!(ch.len(), 2);
-        assert_eq!((ch[0].k0(), ch[0].k(), ch[0].dst_col), (256, 128, 0));
-        assert_eq!((ch[1].k0(), ch[1].dst_col), (384, 128));
+        let ch = dense_chunks(&lin, &job, 256 * 128).unwrap();
+        assert_eq!(ch.len(), 3);
+        assert_eq!(
+            (ch[0].k0(), ch[0].k(), ch[0].n0(), ch[0].n()),
+            (256, 256, 0, 128)
+        );
+        assert_eq!((ch[2].n0(), ch[2].dst_row), (256, 256));
         let mut buf = Vec::new();
         read_trellis_window(&st, &lin, ch[1].win, &mut buf).unwrap();
-        // first tile of the window is (k_tile 24, n_tile 0) = linear tile 24*24
-        assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), 24 * 24);
-        // Col window (n 128..256), 2 blocks along k in one chunk.
+        assert_eq!(buf.len(), 16 * 8 * tb);
+        // first tile of the window is (k_tile 16, n_tile 8) = linear tile 16*24 + 8
+        assert_eq!(u16::from_le_bytes([buf[0], buf[1]]), 16 * 24 + 8);
+        // second k-tile row starts with (17, 8)
+        let o = 8 * tb;
+        assert_eq!(u16::from_le_bytes([buf[o], buf[o + 1]]), 17 * 24 + 8);
+        // Col window (n 128..256) of a gate_up-like job landing at row 128 of 256.
         let job_c = DenseJob {
-            k_range: 0..256,
+            k_range: 0..k,
             n_range: 128..256,
             rule: TpRule::Col,
-            dst_rows: 128,
+            dst_row0: 128,
+            dst_rows: 256,
             ..job.clone()
         };
-        let ch = dense_chunks(&lin, &job_c, DENSE_STAGING_BYTES).unwrap();
+        let ch = dense_chunks(&lin, &job_c, DENSE_CHUNK_ELEMS).unwrap();
         assert_eq!(ch.len(), 1);
-        read_trellis_window(&st, &lin, ch[0].win, &mut buf).unwrap();
-        assert_eq!(buf.len(), 16 * 8 * tb);
-        let first = |row: usize| {
-            let o = row * 8 * tb;
-            u16::from_le_bytes([buf[o], buf[o + 1]]) as usize
-        };
-        assert_eq!(first(0), 8);
-        assert_eq!(first(3), 3 * 24 + 8);
+        assert_eq!(
+            (ch[0].k(), ch[0].n0(), ch[0].n(), ch[0].dst_row),
+            (512, 128, 128, 128)
+        );
         let svh = read_fp16_range(&st, &lin.svh, 128, 128).unwrap();
         assert_eq!(u16::from_le_bytes([svh[0], svh[1]]), 128);
         // A slice that cuts a had128 block is refused.
@@ -250,7 +269,19 @@ mod tests {
             n_range: 64..192,
             ..job_c
         };
-        assert!(dense_chunks(&lin, &bad, DENSE_STAGING_BYTES).is_err());
+        assert!(dense_chunks(&lin, &bad, DENSE_CHUNK_ELEMS).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn transpose_roundtrip() {
+        let (k, n) = (130usize, 70usize);
+        let src: Vec<u16> = (0..k * n).map(|i| i as u16).collect();
+        let mut t = Vec::new();
+        transpose_kn_to_nk(&src, k, n, &mut t);
+        assert_eq!(t[3 * k + 5], src[5 * n + 3]);
+        let mut back = Vec::new();
+        transpose_kn_to_nk(&t, n, k, &mut back);
+        assert_eq!(back, src);
     }
 }

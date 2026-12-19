@@ -19,13 +19,16 @@ use crate::blocks::{
 
 use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
+use super::exl3_dense::for_each_exl3_dense_fp16;
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
     DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
     dsv41_engram_channel, resolve_dsv41_prefix_snapshot_slots,
 };
-use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
+use super::weights::{
+    BoundStageLayers, StageKvTopology, bind_stage_layers, open_exl3_source, prepack_stage_weights,
+};
 use super::{DeepseekV41Rank, EngramChannel};
 
 impl DeepseekV41Rank {
@@ -103,6 +106,27 @@ impl DeepseekV41Rank {
         // the store converts it to `ONECAT_DSV41_DENSE_FORMAT` (fp16 | fp8 | int8).
         let dense_format = Dsv41DenseFormat::from_env()?;
         let mut dense_store = DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS);
+        let exl3_src = open_exl3_source(tp_size)?;
+        if let Some((st, lins, _)) = exl3_src.as_ref() {
+            // One FP16 tensor at a time -> `insert_fp16` converts and frees it (VRAM peak).
+            // `layers.{1,14}.engram.*` come from the Engram sidecar (optb/engram), not from here.
+            let has_head = pp_size <= 1 || pp_stage + 1 >= pp_size;
+            let load_stream = sess.compute_stream();
+            for_each_exl3_dense_fp16(
+                sess,
+                st,
+                lins,
+                start_layer..end_layer,
+                has_head,
+                tp_size,
+                rank,
+                load_stream,
+                |canonical| canonical.contains(".engram."),
+                |prefix, rows, cols, buf| {
+                    dense_store.insert_fp16(sess, prefix, rows, cols, buf, load_stream)
+                },
+            )?;
+        }
         dense_store.finish(rank);
         let dense = &dense_store;
 
@@ -175,24 +199,33 @@ impl DeepseekV41Rank {
         let final_norm = arena
             .get_opt("norm.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-        let (lm_head_ptr, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) = match arena
-            .get_opt("lm_head.weight")
-        {
-            Some((meta, p)) => {
-                let ptr = DevicePtr::from_raw(p);
-                let n = meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32;
-                if n == vocab_size {
-                    (ptr, vocab_size, 0, false)
-                } else if n > 0 && n * (tp_size as i32) == vocab_size {
-                    (ptr, n, (rank as i32) * n, true)
-                } else {
-                    bail!(
-                        "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
-                    );
-                }
+        // EXL3 checkpoints: the FP16 head shard comes from the dense store, not the arena.
+        let head_src = match (arena.get_opt("lm_head.weight"), dense.get("lm_head")) {
+            (Some((meta, p)), _) => Some((
+                DevicePtr::from_raw(p),
+                meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32,
+            )),
+            (None, Some(LinearWeight::Fp16 { weight, n, .. })) => Some((*weight, *n)),
+            (None, Some(other)) => {
+                bail!("lm_head from the EXL3 dense store must be FP16, got {other:?}")
             }
-            None => (DevicePtr::null(), 0, 0, false),
+            (None, None) => None,
         };
+        let (lm_head_ptr, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
+            match head_src {
+                Some((ptr, n)) => {
+                    if n == vocab_size {
+                        (ptr, vocab_size, 0, false)
+                    } else if n > 0 && n * (tp_size as i32) == vocab_size {
+                        (ptr, n, (rank as i32) * n, true)
+                    } else {
+                        bail!(
+                            "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
+                        );
+                    }
+                }
+                None => (DevicePtr::null(), 0, 0, false),
+            };
 
         let max_batch = resolve_max_batch(plan);
         let dummy_state_slot = max_batch as i32;
@@ -269,6 +302,7 @@ impl DeepseekV41Rank {
             num_experts,
             moe_inter_local,
             &engram_channels,
+            exl3_src.as_ref(),
             &mut comp_cache_ratios,
             &mut kv_source_to_slot,
             stream,

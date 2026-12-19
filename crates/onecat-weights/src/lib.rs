@@ -23,6 +23,7 @@ pub mod onecw_writer;
 pub mod pack_dflash2;
 pub mod pack_dsv41;
 mod pack_dsv41_dspark;
+pub mod pack_dsv41_exl3;
 mod pack_dsv41_layers;
 pub mod pack_engram;
 pub mod pack_gemma4;

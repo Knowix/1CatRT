@@ -15,7 +15,6 @@ use onecat_weights::{
     SafetensorsSource, SourceDtype, WeightArena, WeightSource, bf16_to_f32, f16_to_f32,
 };
 
-use crate::LinearWeight;
 use onecat_exl3::exl3::{Exl3Linear, collect_linears};
 use onecat_exl3::expert_pack::RankSlice;
 use onecat_exl3::plan::ExpertSplit;
@@ -33,17 +32,18 @@ use super::types::{
 
 /// `ONECAT_EXL3_DIR`: an EXL3 checkpoint (index + shards) to read routed experts from.
 /// `ONECAT_EXL3_EXPERT_SPLIT=ep` selects whole-expert placement (required for TP4).
-type Exl3Source = (
+pub(super) type Exl3Source = (
     ShardedSafetensors,
     BTreeMap<String, Exl3Linear>,
     ExpertSplit,
 );
 
-fn open_exl3_source(tp_size: usize) -> Result<Option<Exl3Source>> {
+pub(super) fn open_exl3_source(tp_size: usize) -> Result<Option<Exl3Source>> {
     let Some(dir) = std::env::var_os("ONECAT_EXL3_DIR").filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
-    let st = ShardedSafetensors::open(Path::new(&dir))?;
+    // Text serving: a missing vision-only shard (Mia's vision.safetensors) is allowed.
+    let st = onecat_exl3::dsv41::open_dsv41_text(Path::new(&dir))?;
     let lins = collect_linears(&st)?;
     let split = match std::env::var("ONECAT_EXL3_EXPERT_SPLIT").as_deref() {
         Ok("ep") => ExpertSplit::ExpertParallel,
@@ -185,6 +185,7 @@ pub(super) fn bind_stage_layers(
     num_experts: i32,
     moe_inter_local: i32,
     engram_channels: &[EngramChannel],
+    exl3_src: Option<&Exl3Source>,
     comp_cache_ratios: &mut Vec<i32>,
     kv_source_to_slot: &mut Vec<(usize, usize)>,
     stream: OnecatStream,
@@ -199,7 +200,6 @@ pub(super) fn bind_stage_layers(
     let mut num_c2_states = 0usize;
     let mut local_idx_heads: i32 = 8;
     let mut idx_dim: i32 = 128;
-    let exl3_src = open_exl3_source(tp_size)?;
 
     for (local_i, l) in (start_layer..end_layer).enumerate() {
         let lp = format!("layers.{l}");
@@ -316,7 +316,7 @@ pub(super) fn bind_stage_layers(
             None
         };
         // EXL3 checkpoint: routed experts come straight from the safetensors shards.
-        let exl3 = match exl3_src.as_ref() {
+        let exl3 = match exl3_src {
             Some((st, lins, split)) => Some(load_exl3_layer_experts(
                 sess,
                 st,

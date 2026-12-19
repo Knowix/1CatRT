@@ -32,6 +32,29 @@ pub enum DenseMode {
     Fp8Block32,
     /// Kept as EXL3 trellis (needs a dense EXL3 GEMV/GEMM kernel).
     Exl3,
+    /// What optb/integ runs (`ONECAT_DSV41_DENSE_FORMAT=int8`, optb/dense `DenseStore`):
+    /// INT8-QPN8 codes [n, k] + FP16 scales [k/128, n]; the tensors of [`keeps_fp16`] stay FP16;
+    /// `engram.wkv` is not taken from the EXL3 checkpoint but loaded as FP8 [n/tp, k] + f32
+    /// scales [n/32, k/32] from the Engram sidecar (optb/engram); the FP16 lm_head gets
+    /// `UnifiedLmHead`'s INT8-QPN8 + INT4-QPN4 copies (`RankBytes::head_copies`).
+    Int8Qpn8,
+}
+
+/// Mirror of optb/dense `dense_fmt::keeps_fp16`: tensors that stay FP16 whatever the format.
+pub fn keeps_fp16(canonical: &str) -> bool {
+    canonical.ends_with(".attn.compressor.wkv")
+        || canonical.ends_with(".attn.compressor.wgate")
+        || canonical.ends_with(".attn.indexer.wk")
+        || canonical == "lm_head"
+}
+
+/// Bytes of `UnifiedLmHead::init_qpn8_qpn4_heads` for a `[vocab_local, hidden]` head
+/// (blocks/lm_head_quant.rs: INT8 codes + FP16 g128 scales, INT4 codes + FP16 g64 scales).
+pub fn lm_head_copy_bytes(vocab_local: u64, hidden: u64) -> u64 {
+    vocab_local * hidden
+        + (hidden / 128) * vocab_local * 2
+        + vocab_local * hidden / 2
+        + (hidden / 64) * vocab_local * 2
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +120,8 @@ pub struct RankBytes {
     pub raw: u64,
     pub embed: u64,
     pub head: u64,
+    /// INT8 / INT4 copies of the lm_head (`DenseMode::Int8Qpn8` only).
+    pub head_copies: u64,
     pub final_norm: u64,
 }
 
@@ -108,6 +133,7 @@ impl RankBytes {
             + self.raw
             + self.embed
             + self.head
+            + self.head_copies
             + self.final_norm
     }
 }
@@ -253,12 +279,16 @@ pub fn rank_weight_bytes(
         } else {
             dense
         };
+        let (k, n) = (lin.k as u64, lin.n as u64);
         let full = match dense {
             DenseMode::Fp16 => lin.fp16_bytes(),
-            DenseMode::Fp8Block32 => {
-                (lin.k as u64) * (lin.n as u64) + (lin.k as u64 / 32) * (lin.n as u64 / 32) * 4
-            }
+            DenseMode::Fp8Block32 => k * n + (k / 32) * (n / 32) * 4,
             DenseMode::Exl3 => whole_bytes(lin),
+            DenseMode::Int8Qpn8 if m.canonical.contains(".engram.") => {
+                k * n + (k / 32) * (n / 32) * 4
+            }
+            DenseMode::Int8Qpn8 if keeps_fp16(&m.canonical) => lin.fp16_bytes(),
+            DenseMode::Int8Qpn8 => k * n + (k / 128) * n * 2,
         };
         let per_rank = match rule {
             TpRule::Replicated => full,
@@ -267,6 +297,9 @@ pub fn rank_weight_bytes(
         for r in &mut out[stage] {
             if m.role == Role::Head {
                 r.head += per_rank;
+                if dense == DenseMode::Int8Qpn8 {
+                    r.head_copies += lm_head_copy_bytes(n / tpu, k);
+                }
             } else {
                 r.dense += per_rank;
             }
@@ -295,9 +328,15 @@ pub fn rank_weight_bytes(
             }
             Role::LayerRaw { layer, rule } => {
                 if let Some(s) = topo.stage_of_layer(layer) {
+                    // The aux pack stores `hc_*_fn` (F32 in Mia) as FP16.
+                    let nb = if name.ends_with("_fn") && t.dtype == crate::st::StDtype::F32 {
+                        t.nbytes / 2
+                    } else {
+                        t.nbytes
+                    };
                     let b = match rule {
-                        TpRule::Replicated => t.nbytes,
-                        _ => t.nbytes / tpu,
+                        TpRule::Replicated => nb,
+                        _ => nb / tpu,
                     };
                     for r in &mut out[s] {
                         r.raw += b;
@@ -336,9 +375,25 @@ pub fn dense_jobs(
     rank: usize,
 ) -> Result<Vec<DenseJob>> {
     let lins = collect_linears(st)?;
-    let tp = topo.tp;
     let last = topo.stages.len() - 1;
-    let layers = topo.stages[stage].layers.clone();
+    dense_jobs_for_layers(
+        &lins,
+        topo.stages[stage].layers.clone(),
+        stage == last,
+        topo.tp,
+        rank,
+    )
+}
+
+/// Dense jobs of one rank of the stage holding `layers` (+ the head when `has_head`).
+pub fn dense_jobs_for_layers(
+    lins: &BTreeMap<String, Exl3Linear>,
+    layers: Range<usize>,
+    has_head: bool,
+    tp: usize,
+    rank: usize,
+) -> Result<Vec<DenseJob>> {
+    ensure!(rank < tp, "rank {rank} >= tp {tp}");
     let mut jobs = Vec::new();
     // wo_a: groups split across ranks (Col on the stacked [o_groups*o_rank, k] tensor).
     let mut wo_a_groups: BTreeMap<usize, usize> = BTreeMap::new();
@@ -352,11 +407,11 @@ pub fn dense_jobs(
             *wo_a_groups.entry(layer).or_default() += 1;
         }
     }
-    for (base, lin) in &lins {
+    for (base, lin) in lins {
         let m = map_linear(base)?;
         let (rule, group) = match m.role {
             Role::LayerDense { layer, rule, group } if layers.contains(&layer) => (rule, group),
-            Role::Head if stage == last => (TpRule::Col, None),
+            Role::Head if has_head => (TpRule::Col, None),
             _ => continue,
         };
         let (k, n) = (lin.k, lin.n);
