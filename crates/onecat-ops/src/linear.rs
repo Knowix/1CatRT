@@ -5,11 +5,11 @@ use std::ffi::c_void;
 
 use anyhow::{Result, bail};
 use onecat_sys::ffi::{
-    OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
-    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
-    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
-    OnecatNvfp4Qpn2Split4Desc, OnecatStream,
+    OnecatDequantExl3Desc, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc,
+    OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
+    OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
+    OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -144,6 +144,13 @@ pub fn dense_linear_ex(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_dense_linear_ex(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Load-time EXL3 trellis -> FP16 dequant (dense projections).
+#[inline]
+pub fn dequant_exl3_to_fp16(desc: &OnecatDequantExl3Desc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dequant_exl3_to_fp16(desc, stream) })?;
     Ok(())
 }
 
