@@ -13,6 +13,7 @@
 #pragma once
 
 #include "comm/comm_internal.hpp"
+#include "comm/nvlink_hier_chunk.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -51,7 +52,9 @@ struct HierGatherArgs {
   uint64_t* b_cross;  // cross partner's cross inbox (P2P VRAM or pinned host)
   uint32_t* ctr;      // per-block call counters of this class (local VRAM)
   uint32_t* abort_flag;  // pinned host word shared by the 4 ranks (sticky)
-  int32_t slice_bytes;
+  int32_t slice_bytes;   // bytes of this call per rank slice (<= kHgMaxSliceBytes)
+  int32_t stride_bytes;  // bytes between rank slices in out (and in, all_to_all): the
+                         // full slice; > slice_bytes only for a multi-row chunk
   int32_t rank;        // my rank (slice index)
   int32_t rank_q;      // in-pair partner's rank
   int32_t rank_x;      // cross partner's rank
@@ -60,6 +63,10 @@ struct HierGatherArgs {
 
 struct HierGatherState {
   HierGatherMode mode = HierGatherMode::OFF;
+  // ONECAT_HIER_MULTIROW=on: slices above kHgMaxSliceBytes up to
+  // kHgMultiRowMaxSliceBytes run as <= 7 back-to-back in-cap calls on strided
+  // sub-ranges of every slice (nvlink_hier_chunk.cuh).
+  bool multirow = false;
   int32_t pos[kMaxP2PRanks] = {};  // rank -> position (pos^1 partner, pos^2 cross)
   int32_t dev[4] = {};
   uint64_t* a[4] = {};
@@ -90,6 +97,14 @@ void hier_gather_setup(P2PGroup& g);
 // recv + rank * slice_bytes).
 bool hier_gather_call_fits(size_t slice_bytes, const void* send_buf, const void* recv_buf,
                            int32_t rank, bool all_to_all) noexcept;
+
+// Pure multi-row rule (used only when ONECAT_HIER_MULTIROW=on): the same
+// parity, alignment, overlap and in-place rules on the full slice, with
+// kHgMaxSliceBytes < slice_bytes <= kHgMultiRowMaxSliceBytes. Chunk i covers
+// bytes [off_i, off_i + len_i) of every rank slice (stride = slice_bytes), so
+// every output byte is the same input byte as on the flat path.
+bool hier_gather_multirow_fits(size_t slice_bytes, const void* send_buf, const void* recv_buf,
+                               int32_t rank, bool all_to_all) noexcept;
 
 // Return ONECAT_ERR_UNSUPPORTED (without setting an error) when the path is
 // off or the call is not eligible, so the caller takes the flat path. Return

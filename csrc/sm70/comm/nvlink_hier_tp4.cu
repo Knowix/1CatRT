@@ -549,6 +549,7 @@ void HierTp4State::release() noexcept {
   if (abort_host) (void)cudaFreeHost(abort_host);
   abort_host = nullptr;
   mode = HierTp4Mode::OFF;
+  multirow = false;
 }
 
 void hier_tp4_setup(P2PGroup& g) {
@@ -649,6 +650,21 @@ void hier_tp4_setup(P2PGroup& g) {
                h.dev[rank_at[0]], h.dev[rank_at[1]], h.dev[rank_at[2]], h.dev[rank_at[3]],
                host_l2 ? "pinned host RAM" : "direct cross-switch P2P",
                h.exact ? "exact (one rounding)" : "FAST (FP16 partials)", kHierMaxBytes);
+  const char* mr = std::getenv("ONECAT_HIER_MULTIROW");
+  const int32_t mrv = hier_multirow_parse(mr);
+  h.multirow = mrv == 1;
+  if (mrv == 1) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical TP4 AR multi-row chunking on: calls of %zu..%zu bytes "
+                 "run as <= %d back-to-back calls of <= %zu bytes (larger calls flat)\n",
+                 kHierMaxBytes + 1u, kHierArMultiRowMaxBytes, kHierArMultiRowMaxChunks,
+                 kHierMaxBytes);
+  } else if (mrv < 0) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical TP4 AR multi-row chunking off (unknown "
+                 "ONECAT_HIER_MULTIROW value); calls above %zu bytes flat\n",
+                 kHierMaxBytes);
+  }
 }
 
 bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept {
@@ -663,28 +679,36 @@ bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept {
   return count != 0 && count <= kHierMaxElems && count <= kHierMaxBytes / esz;
 }
 
-OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
-                                 void* recv_buf, size_t count,
-                                 OnecatDtype dtype, OnecatStream stream) {
-  if (!comm || !comm->p2p_group) return ONECAT_ERR_UNSUPPORTED;
-  P2PGroup& g = *comm->p2p_group;
-  const HierTp4State& h = g.hier;
-  if (h.mode == HierTp4Mode::OFF || g.world_size != 4 || !hier_tp4_call_fits(count, dtype)) {
-    return ONECAT_ERR_UNSUPPORTED;
+bool hier_tp4_multirow_fits(size_t count, OnecatDtype dtype, const void* send_buf,
+                            const void* recv_buf) noexcept {
+  size_t esz = 0;
+  if (dtype == ONECAT_DTYPE_FP16) {
+    esz = 2;
+  } else if (dtype == ONECAT_DTYPE_FP32) {
+    esz = 4;
+  } else {
+    return false;
   }
-  const uintptr_t esz = (dtype == ONECAT_DTYPE_FP16) ? 2u : 4u;
-  if (((reinterpret_cast<uintptr_t>(send_buf) | reinterpret_cast<uintptr_t>(recv_buf)) &
-       (esz - 1u)) != 0u) {
-    return ONECAT_ERR_UNSUPPORTED;
+  if (count == 0 || count > kHierArMultiRowMaxBytes / esz) return false;
+  const size_t bytes = count * esz;
+  if (hier_chunk_plan(bytes, kHierMaxBytes, kHierArMultiRowMaxBytes, kHierArMultiRowMaxChunks,
+                      nullptr) == 0) {
+    return false;
   }
-  if (*reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) {
-    onecat::detail::set_last_error(
-        "hierarchical TP4 all-reduce aborted earlier (bounded spin timed out on a rank); "
-        "results since then are NaN, recreate the comm group");
-    return ONECAT_ERR_ABORTED;
-  }
-  detail::ScopedDevice sd(comm->device_id);
-  ONECAT_CUDA_CHECK(sd.err);
+  if (send_buf == nullptr || recv_buf == nullptr) return false;
+  const auto s = reinterpret_cast<uintptr_t>(send_buf);
+  const auto r = reinterpret_cast<uintptr_t>(recv_buf);
+  if (((s | r) & (esz - 1u)) != 0u) return false;
+  return s == r || s + bytes <= r || r + bytes <= s;
+}
+
+namespace {
+
+// One in-cap hierarchical call; the caller has checked eligibility and the
+// abort word.
+OnecatStatus hier_ar_launch(OnecatComm comm, const HierTp4State& h, const void* send_buf,
+                            void* recv_buf, size_t count, OnecatDtype dtype,
+                            OnecatStream stream) {
   const int cls = (dtype == ONECAT_DTYPE_FP32) ? 1 : 0;
   HierTp4Args a = h.args[comm->rank][cls];
   a.in = send_buf;
@@ -697,6 +721,55 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
   const HierKernel k = hier_pick(fmt);
   k<<<blocks, kHierThreads, 0, detail::unwrap_stream(stream)>>>(a);
   ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+OnecatStatus hier_ar_aborted() {
+  onecat::detail::set_last_error(
+      "hierarchical TP4 all-reduce aborted earlier (bounded spin timed out on a rank); "
+      "results since then are NaN, recreate the comm group");
+  return ONECAT_ERR_ABORTED;
+}
+
+}  // namespace
+
+OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t count,
+                                 OnecatDtype dtype, OnecatStream stream) {
+  if (!comm || !comm->p2p_group) return ONECAT_ERR_UNSUPPORTED;
+  P2PGroup& g = *comm->p2p_group;
+  const HierTp4State& h = g.hier;
+  if (h.mode == HierTp4Mode::OFF || g.world_size != 4) return ONECAT_ERR_UNSUPPORTED;
+  const bool single = hier_tp4_call_fits(count, dtype);
+  if (!single && !(h.multirow && hier_tp4_multirow_fits(count, dtype, send_buf, recv_buf))) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const uintptr_t esz = (dtype == ONECAT_DTYPE_FP16) ? 2u : 4u;
+  if (((reinterpret_cast<uintptr_t>(send_buf) | reinterpret_cast<uintptr_t>(recv_buf)) &
+       (esz - 1u)) != 0u) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (*reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) return hier_ar_aborted();
+  detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  if (single) return hier_ar_launch(comm, h, send_buf, recv_buf, count, dtype, stream);
+  // Multi-row: consecutive in-cap sub-ranges, back to back on the same stream.
+  // From here on only OK or an error is returned (never UNSUPPORTED).
+  const size_t total = count * esz;
+  size_t chunk = 0;
+  const int32_t n = hier_chunk_plan(total, kHierMaxBytes, kHierArMultiRowMaxBytes,
+                                    kHierArMultiRowMaxChunks, &chunk);
+  const auto* in = static_cast<const uint8_t*>(send_buf);
+  auto* out = static_cast<uint8_t*>(recv_buf);
+  for (int32_t i = 0; i < n; ++i) {
+    const size_t off = static_cast<size_t>(i) * chunk;
+    const size_t len = hier_chunk_len(total, chunk, n, i);
+    if (i > 0 && *reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) {
+      return hier_ar_aborted();
+    }
+    const OnecatStatus st = hier_ar_launch(comm, h, in + off, out + off, len / esz, dtype, stream);
+    if (st != ONECAT_OK) return st == ONECAT_ERR_UNSUPPORTED ? ONECAT_ERR_INTERNAL : st;
+  }
   return ONECAT_OK;
 }
 

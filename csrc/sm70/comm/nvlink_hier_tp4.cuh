@@ -12,6 +12,7 @@
 #pragma once
 
 #include "comm/comm_internal.hpp"
+#include "comm/nvlink_hier_chunk.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -63,6 +64,9 @@ struct HierTp4Args {
 struct HierTp4State {
   HierTp4Mode mode = HierTp4Mode::OFF;
   bool exact = true;  // single FP16 rounding (raw pair inputs cross on level 2)
+  // ONECAT_HIER_MULTIROW=on: calls above kHierMaxBytes up to kHierArMultiRowMaxBytes
+  // run as <= 4 back-to-back in-cap calls (nvlink_hier_chunk.cuh).
+  bool multirow = false;
   int32_t pos[kMaxP2PRanks] = {};  // rank -> position (pos^1 partner, pos^2 cross)
   int32_t dev[4] = {};
   uint64_t* l1[4] = {};
@@ -92,8 +96,20 @@ void hier_tp4_setup(P2PGroup& g);
 // skip the hierarchical attempt; hier_tp4_all_reduce applies it itself.
 bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept;
 
+// Pure multi-row rule (used only when ONECAT_HIER_MULTIROW=on): FP16 or FP32,
+// kHierMaxBytes < count * elem_size <= kHierArMultiRowMaxBytes, both pointers
+// non-null and naturally aligned, and send == recv or the two ranges disjoint.
+// Such a call runs as hier_chunk_plan(...) back-to-back in-cap calls on
+// consecutive sub-ranges; the all-reduce is element-wise, so every element gets
+// the same value as from one unchunked hierarchical call.
+bool hier_tp4_multirow_fits(size_t count, OnecatDtype dtype, const void* send_buf,
+                            const void* recv_buf) noexcept;
+
 // Returns ONECAT_ERR_UNSUPPORTED (without setting an error) when the call is
-// not eligible, so the caller falls through to the flat path. Returns
+// not eligible, so the caller falls through to the flat path. Chunked
+// (multi-row) calls are checked in full before the first chunk is launched;
+// after that only ONECAT_OK or an error (never UNSUPPORTED) is returned, so a
+// caller never runs the flat path over a partly reduced in-place buffer. Returns
 // ONECAT_ERR_ABORTED once any rank's bounded spin has timed out: the abort is
 // sticky, every later kernel writes NaN outputs, and the group must be
 // recreated.
