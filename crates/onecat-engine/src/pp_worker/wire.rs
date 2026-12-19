@@ -94,6 +94,38 @@ pub(super) fn parse_master_port(master: Option<&str>) -> Result<u16> {
     }
 }
 
+/// Returns the address Stage 0 binds its PP sideband listeners on: loopback when `--pp-master`
+/// names a loopback host (single-host PP, e.g. `127.0.0.1:29500`), so the TCP rendezvous and
+/// step stream are not exposed on other interfaces; otherwise all interfaces (multi-node).
+pub(super) fn master_bind_host(master: Option<&str>) -> &'static str {
+    let host = master
+        .and_then(|s| s.rsplit_once(':').map(|(h, _)| h))
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']'));
+    match host {
+        Some(h) if h.eq_ignore_ascii_case("localhost") => "127.0.0.1",
+        Some(h)
+            if h.parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()) =>
+        {
+            if h.contains(':') {
+                "::1"
+            } else {
+                "127.0.0.1"
+            }
+        }
+        _ => "0.0.0.0",
+    }
+}
+
+/// Formats a listener `host:port`, bracketing IPv6 hosts.
+pub(super) fn bind_addr(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 pub(super) fn connect_with_retry(addr_str: &str, timeout: Duration) -> Result<TcpStream> {
     let deadline = Instant::now() + timeout;
     let addrs: Vec<SocketAddr> = addr_str
@@ -312,6 +344,19 @@ mod tests {
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
         }
+    }
+
+    #[test]
+    fn master_bind_host_is_loopback_only_for_loopback_masters() {
+        assert_eq!(master_bind_host(Some("127.0.0.1:29500")), "127.0.0.1");
+        assert_eq!(master_bind_host(Some("localhost:29500")), "127.0.0.1");
+        assert_eq!(master_bind_host(Some("[::1]:29500")), "::1");
+        assert_eq!(master_bind_host(Some("10.0.0.5:29500")), "0.0.0.0");
+        assert_eq!(master_bind_host(Some("node0:29500")), "0.0.0.0");
+        assert_eq!(master_bind_host(Some("29500")), "0.0.0.0");
+        assert_eq!(master_bind_host(None), "0.0.0.0");
+        assert_eq!(bind_addr("::1", 29501), "[::1]:29501");
+        assert_eq!(bind_addr("127.0.0.1", 29500), "127.0.0.1:29500");
     }
 
     #[test]
