@@ -19,7 +19,7 @@ use anyhow::{Result, ensure};
 
 use crate::dsv41::ExpertProj;
 use crate::exl3::{Exl3Linear, TileWindow, read_trellis, rowmajor_window};
-use crate::plan::{ExpertSplit, check_inter_split, layer_experts, place_experts_lpt, whole_bytes};
+use crate::plan::{ExpertSplit, check_inter_split, expert_linears, place_experts_lpt, whole_bytes};
 use crate::st::ShardedSafetensors;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -92,6 +92,63 @@ pub struct ExpertLayerTables {
     /// Tile windows (k, n) of w13 and w2 inside each full expert linear.
     pub win13: TileWindow,
     pub win2: TileWindow,
+    /// Source checkpoint of each local expert (index into [`LayerSources::sts`]; 0 = the main one).
+    pub local_source: Vec<usize>,
+}
+
+/// Where each routed expert of a layer is read from (W9/W10): `sts[of[e]]` / `lins[of[e]]`.
+/// Index 0 is the main checkpoint (`ONECAT_EXL3_DIR`); others are extra EXL3 packs with the same
+/// tensor names (e.g. a higher-K copy of hot experts).
+pub struct LayerSources<'a> {
+    pub sts: Vec<&'a ShardedSafetensors>,
+    pub lins: Vec<&'a BTreeMap<String, Exl3Linear>>,
+    pub of: Vec<usize>,
+}
+
+impl<'a> LayerSources<'a> {
+    /// Every expert from one checkpoint.
+    pub fn single(
+        st: &'a ShardedSafetensors,
+        lins: &'a BTreeMap<String, Exl3Linear>,
+        num_experts: usize,
+    ) -> Self {
+        Self {
+            sts: vec![st],
+            lins: vec![lins],
+            of: vec![0; num_experts],
+        }
+    }
+
+    /// `(w1, w2, w3)` of every expert of `layer`, each from its own source.
+    pub fn experts(&self, layer: usize) -> Result<Vec<[Exl3Linear; 3]>> {
+        ensure!(
+            self.sts.len() == self.lins.len(),
+            "layer sources: {} checkpoints, {} linear sets",
+            self.sts.len(),
+            self.lins.len()
+        );
+        self.of
+            .iter()
+            .enumerate()
+            .map(|(e, &s)| {
+                let lins = self
+                    .lins
+                    .get(s)
+                    .ok_or_else(|| anyhow::anyhow!("layer {layer} expert {e}: no source {s}"))?;
+                expert_linears(lins, layer, e)
+                    .map_err(|err| anyhow::anyhow!("layer {layer} expert {e} (source {s}): {err}"))
+            })
+            .collect()
+    }
+
+    /// Whole-expert device bytes per expert (what LPT balances).
+    pub fn bytes(&self, layer: usize) -> Result<Vec<u64>> {
+        Ok(self
+            .experts(layer)?
+            .iter()
+            .map(|t| t.iter().map(whole_bytes).sum())
+            .collect())
+    }
 }
 
 impl ExpertLayerTables {
@@ -121,8 +178,25 @@ pub fn plan_layer_placed(
     slice: RankSlice,
     owner: Option<&[usize]>,
 ) -> Result<(ExpertLayerTables, Vec<[Exl3Linear; 3]>)> {
-    let _ = st;
-    let ex = layer_experts(lins, layer, num_experts)?;
+    let src = LayerSources::single(st, lins, num_experts);
+    plan_layer_sourced(&src, layer, num_experts, slice, owner)
+}
+
+/// [`plan_layer_placed`] with each expert read from its own source (`src.of[e]`). The kernel
+/// tables take each local expert's own K, so a layer may mix K across sources.
+pub fn plan_layer_sourced(
+    src: &LayerSources,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+    owner: Option<&[usize]>,
+) -> Result<(ExpertLayerTables, Vec<[Exl3Linear; 3]>)> {
+    ensure!(
+        src.of.len() == num_experts,
+        "layer {layer}: {} expert sources for {num_experts} experts",
+        src.of.len()
+    );
+    let ex = src.experts(layer)?;
     let (hidden, inter) = (ex[0][0].k, ex[0][0].n);
     let (tp, rank) = (slice.tp, slice.rank);
     ensure!(rank < tp, "rank {rank} >= tp {tp}");
@@ -191,6 +265,7 @@ pub fn plan_layer_placed(
     let (mut offs13, mut kx13, mut offs2, mut kx2) = (vec![], vec![], vec![], vec![]);
     let (mut w13_words, mut w2_words) = (0i64, 0i64);
     let mut local = Vec::with_capacity(local_experts.len());
+    let local_source: Vec<usize> = local_experts.iter().map(|&e| src.of[e]).collect();
     for (j, &e) in local_experts.iter().enumerate() {
         global_to_local[e] = j as i32;
         let [w1, w2, w3] = &ex[e];
@@ -233,6 +308,7 @@ pub fn plan_layer_placed(
             part_bytes,
             win13,
             win2,
+            local_source,
         },
         local,
     ))
@@ -246,6 +322,29 @@ pub fn pack_layer(
     local: &[[Exl3Linear; 3]],
     sink: &mut dyn PackSink,
 ) -> Result<()> {
+    pack_layer_sourced(&[st], tables, local, sink)
+}
+
+/// [`pack_layer`] reading local expert j from `sts[tables.local_source[j]]`.
+pub fn pack_layer_sourced(
+    sts: &[&ShardedSafetensors],
+    tables: &ExpertLayerTables,
+    local: &[[Exl3Linear; 3]],
+    sink: &mut dyn PackSink,
+) -> Result<()> {
+    ensure!(
+        tables.local_source.len() == local.len(),
+        "layer {}: {} local sources for {} local experts",
+        tables.layer,
+        tables.local_source.len(),
+        local.len()
+    );
+    let st_of = |j: usize| -> Result<&ShardedSafetensors> {
+        let s = tables.local_source[j];
+        sts.get(s).copied().ok_or_else(|| {
+            anyhow::anyhow!("layer {}: local expert {j} needs source {s}", tables.layer)
+        })
+    };
     let mut packed = Vec::new();
     let mut fp16 = Vec::new();
     let il = tables.inter_local;
@@ -260,7 +359,8 @@ pub fn pack_layer(
         } else {
             tables.win13
         };
-        for lin3 in local {
+        for (j, lin3) in local.iter().enumerate() {
+            let st = st_of(j)?;
             let lin = &lin3[match proj {
                 ExpertProj::W1 => 0,
                 ExpertProj::W2 => 1,
@@ -279,22 +379,23 @@ pub fn pack_layer(
             sink.append(part, &packed)?;
         }
     }
-    let mut put = |part: PackPart, t: &crate::st::StTensor, e0: usize, len: usize| -> Result<()> {
-        fp16.resize(len * 2, 0);
-        st.read_at(t, (e0 * 2) as u64, &mut fp16)?;
-        sink.append(part, &fp16)
-    };
-    for [w1, _, w3] in local {
-        put(PackPart::Suh1, &w1.suh, 0, w1.k)?;
-        put(PackPart::Suh3, &w3.suh, 0, w3.k)?;
+    let mut put =
+        |j: usize, part: PackPart, t: &crate::st::StTensor, e0: usize, len: usize| -> Result<()> {
+            fp16.resize(len * 2, 0);
+            st_of(j)?.read_at(t, (e0 * 2) as u64, &mut fp16)?;
+            sink.append(part, &fp16)
+        };
+    for (j, [w1, _, w3]) in local.iter().enumerate() {
+        put(j, PackPart::Suh1, &w1.suh, 0, w1.k)?;
+        put(j, PackPart::Suh3, &w3.suh, 0, w3.k)?;
     }
-    for [w1, _, w3] in local {
-        put(PackPart::Svh1, &w1.svh, col0, il)?;
-        put(PackPart::Svh3, &w3.svh, col0, il)?;
+    for (j, [w1, _, w3]) in local.iter().enumerate() {
+        put(j, PackPart::Svh1, &w1.svh, col0, il)?;
+        put(j, PackPart::Svh3, &w3.svh, col0, il)?;
     }
-    for [_, w2, _] in local {
-        put(PackPart::Suh2, &w2.suh, tables.win2.k_tile0 * 16, il)?;
-        put(PackPart::Svh2, &w2.svh, 0, w2.n)?;
+    for (j, [_, w2, _]) in local.iter().enumerate() {
+        put(j, PackPart::Suh2, &w2.suh, tables.win2.k_tile0 * 16, il)?;
+        put(j, PackPart::Svh2, &w2.svh, 0, w2.n)?;
     }
     Ok(())
 }
@@ -320,10 +421,20 @@ mod tests {
 
     /// Synthetic layer: E experts, hidden=256, inter=256, per-expert K from `kx2`.
     pub(crate) fn synth_layer(dir: &std::path::Path, kx2: &[u32]) -> ShardedSafetensors {
+        let all: Vec<(usize, u32)> = kx2.iter().copied().enumerate().collect();
+        synth_experts(dir, &all)
+    }
+
+    /// Only the listed `(expert, k_x2)` of layer 0, and an index naming only their tensors
+    /// (the W10 overlay layout).
+    pub(crate) fn synth_experts(
+        dir: &std::path::Path,
+        experts: &[(usize, u32)],
+    ) -> ShardedSafetensors {
         std::fs::create_dir_all(dir).unwrap();
         let (h, i) = (256usize, 256usize);
         let mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = Vec::new();
-        for (e, &k2) in kx2.iter().enumerate() {
+        for &(e, k2) in experts {
             let w = 8 * k2 as usize;
             for (p, kin, nout) in [("w1", h, i), ("w3", h, i), ("w2", i, h)] {
                 let b = format!("layers.0.ffn.experts.{e}.{p}");
@@ -439,6 +550,71 @@ mod tests {
         let svh = &v.parts[&PackPart::Svh1];
         assert_eq!(svh[0], (256u32 * 3) as u8);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mixed_sources_pack_each_expert_from_its_own_checkpoint() {
+        use crate::placement::{PlacementMap, Sources, open_sources, placement_bytes};
+        let base = std::env::temp_dir().join(format!("onecat_exl3_src_{}", std::process::id()));
+        let (d0, d1) = (base.join("main"), base.join("hi"));
+        let k0 = [2u32, 2, 2, 2, 2, 2];
+        let st0 = synth_layer(&d0, &k0);
+        let lins0 = collect_linears(&st0).unwrap();
+        // Overlay: only experts 1 and 4, at K = 2.5.
+        synth_experts(&d1, &[(1, 5), (4, 5)]);
+        let map = PlacementMap::parse(
+            "tp 2\nexperts 6\nlayers 1\nsource 1 hi\nL 0 0 1 0 1 0 1\nX 0 1 1\nX 0 4 1\n",
+        )
+        .unwrap();
+        let packs = open_sources(&map, &base).unwrap();
+        assert_eq!(packs[0].lins.len(), 6, "2 experts x w1/w2/w3");
+        let src = Sources {
+            main_st: &st0,
+            main_lins: &lins0,
+            packs: &packs,
+        };
+        let ls = src.layer(Some(&map), 0, 6);
+        assert_eq!(ls.of, vec![0, 1, 0, 0, 1, 0]);
+        let mut whole = 0u64;
+        for rank in 0..2 {
+            let s = RankSlice {
+                tp: 2,
+                rank,
+                split: ExpertSplit::ExpertParallel,
+            };
+            let (t, local) = plan_layer_sourced(&ls, 0, 6, s, Some(map.layer(0).unwrap())).unwrap();
+            let want_k: Vec<i32> = t
+                .local_experts
+                .iter()
+                .map(|&e| if e == 1 || e == 4 { 5 } else { 2 })
+                .collect();
+            assert_eq!(t.kx2_13, want_k, "rank {rank}");
+            assert_eq!(t.kx2_2, want_k, "rank {rank}");
+            let mut c = CountSink::default();
+            pack_layer_sourced(&ls.sts, &t, &local, &mut c).unwrap();
+            assert_eq!(c.bytes, t.part_bytes, "rank {rank}");
+            whole += t.part_bytes[&PackPart::W1]
+                + t.part_bytes[&PackPart::W3]
+                + t.part_bytes[&PackPart::W2];
+            // Packing with only the main checkpoint must fail for a rank holding an upgrade.
+            assert!(
+                pack_layer_sourced(&ls.sts[..1], &t, &local, &mut CountSink::default()).is_err()
+            );
+        }
+        // Trellis bytes: 4 experts at K=1 (k_x2 2) and 2 at K=2.5 (k_x2 5), 3 linears each.
+        let tiles = (256 / 16) * (256 / 16);
+        assert_eq!(whole, (3 * tiles * 2 * 8 * (4 * 2 + 2 * 5)) as u64);
+        // The budget check sees the upgrade; LPT is all-main.
+        let pb = placement_bytes(&src, &map, 0..1).unwrap();
+        assert!(pb.map.iter().sum::<u64>() > pb.lpt.iter().sum::<u64>());
+        assert!(pb.excess_over_lpt() > 0);
+        // A missing upgrade expert is refused at open.
+        let bad = PlacementMap::parse(
+            "tp 2\nexperts 6\nlayers 1\nsource 1 nowhere\nL 0 0 1 0 1 0 1\nX 0 1 1\n",
+        )
+        .unwrap();
+        assert!(open_sources(&bad, &base).is_err());
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

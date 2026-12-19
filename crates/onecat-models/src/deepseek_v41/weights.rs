@@ -17,7 +17,9 @@ use onecat_weights::{
 
 use onecat_exl3::exl3::{Exl3Linear, collect_linears};
 use onecat_exl3::expert_pack::RankSlice;
-use onecat_exl3::placement::{PlacementMap, fnv64, placement_bytes};
+use onecat_exl3::placement::{
+    PlacementMap, SourcePack, Sources, fnv64, open_sources, placement_bytes,
+};
 use onecat_exl3::plan::ExpertSplit;
 use onecat_exl3::st::ShardedSafetensors;
 
@@ -34,20 +36,22 @@ use super::types::{
 /// `ONECAT_EXL3_DIR`: an EXL3 checkpoint (index + shards) to read routed experts from.
 /// `ONECAT_EXL3_EXPERT_SPLIT=ep` selects whole-expert placement (required for TP4).
 /// `ONECAT_EXL3_PLACEMENT=<map>` (EP only): expert -> rank per layer instead of the LPT default
-/// (W9, `onecat_exl3::placement`); refused when a rank would hold more routed bytes than the
-/// fullest LPT rank plus `ONECAT_EXL3_PLACEMENT_SLACK_MIB` (default 0).
+/// (W9) and, optionally, other EXL3 checkpoints for some experts (W10, e.g. higher-K copies of
+/// hot experts; `onecat_exl3::placement`). Refused when a rank would hold more routed bytes than
+/// the fullest LPT rank plus `ONECAT_EXL3_PLACEMENT_SLACK_MIB` (default 0).
 pub(super) type Exl3Source = (
     ShardedSafetensors,
     BTreeMap<String, Exl3Linear>,
     ExpertSplit,
-    Option<PlacementMap>,
+    Option<(PlacementMap, Vec<SourcePack>)>,
 );
 
 fn open_placement(
+    st: &ShardedSafetensors,
     lins: &BTreeMap<String, Exl3Linear>,
     split: ExpertSplit,
     tp_size: usize,
-) -> Result<Option<PlacementMap>> {
+) -> Result<Option<(PlacementMap, Vec<SourcePack>)>> {
     let Some(path) = std::env::var_os("ONECAT_EXL3_PLACEMENT").filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
@@ -64,7 +68,14 @@ fn open_placement(
         "placement map is for tp {}, the engine runs tp {tp_size}",
         map.tp
     );
-    let pb = placement_bytes(lins, &map, 0..map.num_layers())?;
+    let base = Path::new(&path).parent().unwrap_or(Path::new("."));
+    let packs = open_sources(&map, base)?;
+    let src = Sources {
+        main_st: st,
+        main_lins: lins,
+        packs: &packs,
+    };
+    let pb = placement_bytes(&src, &map, 0..map.num_layers())?;
     let slack_mib: u64 = match std::env::var("ONECAT_EXL3_PLACEMENT_SLACK_MIB") {
         Ok(v) => v
             .parse()
@@ -84,11 +95,13 @@ fn open_placement(
         path = %Path::new(&path).display(),
         fnv64 = format!("{:016x}", fnv64(text.as_bytes())),
         layers = map.num_layers(),
+        sources = ?packs.iter().map(|p| p.dir.display().to_string()).collect::<Vec<_>>(),
+        upgraded_experts = map.upgrades.len(),
         map_mib = ?mib(&pb.map),
         lpt_mib = ?mib(&pb.lpt),
         "EXL3 routed experts: placement map loaded"
     );
-    Ok(Some(map))
+    Ok(Some((map, packs)))
 }
 
 pub(super) fn open_exl3_source(tp_size: usize) -> Result<Option<Exl3Source>> {
@@ -106,7 +119,7 @@ pub(super) fn open_exl3_source(tp_size: usize) -> Result<Option<Exl3Source>> {
         Err(_) => ExpertSplit::ExpertParallel,
         Ok(other) => anyhow::bail!("ONECAT_EXL3_EXPERT_SPLIT={other}: expected 'inter' or 'ep'"),
     };
-    let placement = open_placement(&lins, split, tp_size)?;
+    let placement = open_placement(&st, &lins, split, tp_size)?;
     Ok(Some((st, lins, split, placement)))
 }
 
@@ -379,15 +392,15 @@ pub(super) fn bind_stage_layers(
                 };
                 let ne = num_experts as usize;
                 Some(match placement {
-                    // W9: an explicit expert -> rank map (`ONECAT_EXL3_PLACEMENT`).
-                    Some(m) => super::moe_exl3::load_exl3_layer_experts_placed(
+                    // W9/W10: an explicit map (`ONECAT_EXL3_PLACEMENT`): owners and sources.
+                    Some((m, packs)) => super::moe_exl3::load_exl3_layer_experts_placed(
                         sess,
                         st,
                         lins,
                         l,
                         ne,
                         slice,
-                        Some(m.layer(l)?),
+                        Some((m, packs.as_slice())),
                         stream,
                     )?,
                     None => load_exl3_layer_experts(sess, st, lins, l, ne, slice, stream)?,

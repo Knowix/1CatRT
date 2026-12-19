@@ -3,7 +3,8 @@
 //
 // `ONECAT_DSV41_ROUTE_LOG_DIR=<dir>` arms it: every rank (or only `ONECAT_DSV41_ROUTE_LOG_RANKS`,
 // e.g. `0,2`) writes `<dir>/route_r<rank>.bin` in the `onecat_exl3::route_log` format: per step the
-// token ids and positions, per main-model layer the expert ids the router chose. An existing file
+// token ids and positions, per main-model layer the expert ids the router chose and their
+// combine weights. An existing file
 // is never overwritten. `dsv41_ep_place` turns the logs into a placement map.
 // Eager only: refused at load when CUDA graphs are on (the D2H copy and stream sync after each
 // MoE block cannot be captured). Off: one cached env read per call, no device work.
@@ -133,14 +134,19 @@ impl DeepseekV41Rank {
             return Ok(());
         }
         let k = self.top_k as usize;
-        let mut ids = vec![0i32; num_tokens.max(0) as usize * k];
+        let rows = num_tokens.max(0) as usize;
+        let mut ids = vec![0i32; rows * k];
+        let mut w = vec![0f32; rows * k];
         self.d_expert_ids.copy_to_host_slice(&mut ids, stream)?;
+        self.d_expert_weights.copy_to_host_slice(&mut w, stream)?;
         ops_mem::stream_sync(stream)?;
         if let Some(l) = logs()?.get_mut(&self.rank) {
             // Rows past the step's tokens (padding, if any) are not routed tokens.
-            ids.truncate(l.step_tokens.min(num_tokens.max(0) as usize) * k);
+            let n = l.step_tokens.min(rows) * k;
+            ids.truncate(n);
+            w.truncate(n);
             l.out
-                .write_all(&encode_layer(layer as u32, l.step, k as u32, &ids))?;
+                .write_all(&encode_layer(layer as u32, l.step, k as u32, &ids, &w))?;
             l.out.flush()?;
         }
         Ok(())

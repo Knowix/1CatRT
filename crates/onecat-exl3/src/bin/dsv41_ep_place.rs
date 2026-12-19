@@ -6,6 +6,7 @@
 //                  [--tp 4] [--experts 384] [--layers 40] [--holdout 4] [--skip-prompts 0]
 //                  [--batch 1] [--slack-mib 0] [--restarts 8] [--passes 30] [--refine 16]
 //                  [--seed 1] [--threads 4] [--cost-us 16.4,103.8,...]
+//                  [--placement in.map] [--freq-csv freq.csv]
 //
 // RUN_DIR holds the engine's `route_r<rank>.bin` (ONECAT_DSV41_ROUTE_LOG_DIR). Every rank's log is
 // compared with the lowest rank's (the router runs on every rank: ids must match); the lowest
@@ -15,6 +16,16 @@
 // held-out prompts against LPT: the honest estimate; (2) on all prompts: the map written to --out.
 // Times use the THEORETICAL bench_ep cost fit unless --cost-us gives a measured table.
 // With no --slack-mib, only experts of identical bytes swap: every rank keeps its LPT bytes.
+//
+// --placement in.map (W10): keep that map's `source` / `X` lines (experts read from other EXL3
+// packs, e.g. 2.5-bit copies of hot experts), size each expert from its own source, start from
+// LPT over those bytes and re-optimise the owners; the output map carries the same sources. The
+// engine refuses a map whose ranks exceed the fullest all-main LPT rank + its slack, so pair it
+// with --slack-mib and ONECAT_EXL3_PLACEMENT_SLACK_MIB.
+// --freq-csv: per layer and expert, how often the router picked it in the logs (all prompts after
+// --skip-prompts): layer,expert,tokens,picks,picks_prefill,picks_decode,share,w_sum,w2_sum,
+// lpt_owner,k13_x2,k2_x2,bytes_1p55 (decode = 1-token steps; w = router combine weight, empty in
+// v1 logs; k*_x2 and bytes from the main checkpoint).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -25,7 +36,10 @@ use onecat_exl3::ep_opt::{
     Budget, CostModel, LayerEval, OptConfig, evaluate, optimize_layer, par_layers,
 };
 use onecat_exl3::exl3::collect_linears;
-use onecat_exl3::placement::{PlacementMap, layer_expert_bytes, lpt_map, placement_bytes};
+use onecat_exl3::placement::{
+    PlacementMap, SourcePack, Sources, layer_expert_bytes, lpt_map, open_sources, placement_bytes,
+};
+use onecat_exl3::plan::{expert_linears, place_experts_lpt};
 use onecat_exl3::route_log::{LayerRoutes, parse_log};
 
 const MIB: f64 = (1u64 << 20) as f64;
@@ -36,6 +50,8 @@ struct Args {
     out: Option<PathBuf>,
     emit_lpt: Option<PathBuf>,
     report: Option<PathBuf>,
+    placement: Option<PathBuf>,
+    freq_csv: Option<PathBuf>,
     tp: usize,
     experts: usize,
     layers: usize,
@@ -83,6 +99,8 @@ fn parse_args() -> Result<Args> {
         "seed",
         "threads",
         "cost-us",
+        "placement",
+        "freq-csv",
     ];
     if let Some(k) = kv.keys().find(|k| !known.contains(&k.as_str())) {
         bail!("unknown option --{k}");
@@ -124,6 +142,8 @@ fn parse_args() -> Result<Args> {
         out: one("out").map(PathBuf::from),
         emit_lpt: one("emit-lpt").map(PathBuf::from),
         report: one("report").map(PathBuf::from),
+        placement: one("placement").map(PathBuf::from),
+        freq_csv: one("freq-csv").map(PathBuf::from),
         tp: num("tp", 4)? as usize,
         experts: num("experts", 384)? as usize,
         layers,
@@ -193,6 +213,12 @@ fn append(dst: &mut LayerRoutes, src: &LayerRoutes) {
     let seg0 = dst.seg.last().map_or(0, |&s| s + 1);
     let step0 = dst.step.last().map_or(0, |&s| s + 1);
     dst.top_k = src.top_k;
+    // Weights only if every appended run has them.
+    if src.w.len() == src.ids.len() && dst.w.len() == dst.ids.len() {
+        dst.w.extend_from_slice(&src.w);
+    } else {
+        dst.w.clear();
+    }
     dst.ids.extend_from_slice(&src.ids);
     dst.seg.extend(src.seg.iter().map(|s| s + seg0));
     dst.step.extend(src.step.iter().map(|s| s + step0));
@@ -205,6 +231,10 @@ fn filter(r: &LayerRoutes, keep: impl Fn(u32) -> bool) -> LayerRoutes {
     };
     for t in 0..r.tokens() {
         if keep(r.seg[t]) {
+            if r.w.len() == r.ids.len() {
+                out.w
+                    .extend_from_slice(&r.w[t * r.top_k..(t + 1) * r.top_k]);
+            }
             out.ids.extend_from_slice(r.token(t));
             out.seg.push(r.seg[t]);
             out.step.push(r.step[t]);
@@ -290,19 +320,114 @@ fn summary(rep: &mut String, title: &str, lpt: &[LayerEval], opt: &[LayerEval]) 
     }
 }
 
+/// Per-expert pick counts of every layer as CSV (see the header comment for the columns).
+fn freq_csv(
+    routes: &[LayerRoutes],
+    lins: &BTreeMap<String, onecat_exl3::exl3::Exl3Linear>,
+    lpt: &PlacementMap,
+    experts: usize,
+) -> Result<String> {
+    let mut out = String::from(
+        "layer,expert,tokens,picks,picks_prefill,picks_decode,share,w_sum,w2_sum,lpt_owner,\
+         k13_x2,k2_x2,bytes_1p55\n",
+    );
+    for (l, r) in routes.iter().enumerate() {
+        let n = r.tokens();
+        // Tokens per step: a 1-token step is decode.
+        let mut step_len: BTreeMap<u32, usize> = BTreeMap::new();
+        for &s in &r.step {
+            *step_len.entry(s).or_default() += 1;
+        }
+        let has_w = r.w.len() == r.ids.len();
+        let (mut pre, mut dec) = (vec![0u64; experts], vec![0u64; experts]);
+        let (mut ws, mut w2) = (vec![0f64; experts], vec![0f64; experts]);
+        for t in 0..n {
+            let decode = step_len.get(&r.step[t]) == Some(&1);
+            for (j, &e) in r.token(t).iter().enumerate() {
+                let e = e as usize;
+                if decode {
+                    dec[e] += 1;
+                } else {
+                    pre[e] += 1;
+                }
+                if has_w {
+                    let w = f64::from(r.w[t * r.top_k + j]);
+                    ws[e] += w;
+                    w2[e] += w * w;
+                }
+            }
+        }
+        for e in 0..experts {
+            let [w1, w2l, w3] = expert_linears(lins, l, e)?;
+            let b = onecat_exl3::plan::whole_bytes(&w1)
+                + onecat_exl3::plan::whole_bytes(&w2l)
+                + onecat_exl3::plan::whole_bytes(&w3);
+            let picks = pre[e] + dec[e];
+            let (wsum, w2sum) = if has_w {
+                (format!("{:.6}", ws[e]), format!("{:.6}", w2[e]))
+            } else {
+                (String::new(), String::new())
+            };
+            let _ = writeln!(
+                out,
+                "{l},{e},{n},{picks},{},{},{:.6},{wsum},{w2sum},{},{},{},{b}",
+                pre[e],
+                dec[e],
+                picks as f64 / n.max(1) as f64,
+                lpt.owners[l][e],
+                w1.k_x2,
+                w2l.k_x2
+            );
+        }
+    }
+    Ok(out)
+}
+
 fn main() -> Result<()> {
     let a = parse_args()?;
     let st = onecat_exl3::dsv41::open_dsv41_text(&a.exl3_dir)?;
     let lins = collect_linears(&st)?;
     let lpt = lpt_map(&lins, a.layers, a.experts, a.tp)?;
+    // Sources (W10): experts named by the input map's X lines come from other EXL3 packs.
+    let (inmap, packs): (Option<PlacementMap>, Vec<SourcePack>) = match &a.placement {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).with_context(|| format!("{}", p.display()))?;
+            let m = PlacementMap::parse(&text)?;
+            ensure!(
+                m.tp == a.tp && m.num_experts == a.experts && m.num_layers() == a.layers,
+                "--placement {} is tp {} / {} experts / {} layers",
+                p.display(),
+                m.tp,
+                m.num_experts,
+                m.num_layers()
+            );
+            let packs = open_sources(&m, p.parent().unwrap_or(std::path::Path::new(".")))?;
+            (Some(m), packs)
+        }
+        None => (None, Vec::new()),
+    };
+    let src = Sources {
+        main_st: &st,
+        main_lins: &lins,
+        packs: &packs,
+    };
     let bytes: Vec<Vec<u64>> = (0..a.layers)
-        .map(|l| layer_expert_bytes(&lins, l, a.experts))
+        .map(|l| match &inmap {
+            Some(m) => src.layer(Some(m), l, a.experts).bytes(l),
+            None => layer_expert_bytes(&lins, l, a.experts),
+        })
         .collect::<Result<_>>()?;
+    // Search start: LPT over each expert's own bytes (= the engine default without sources).
+    let init: Vec<Vec<usize>> = bytes.iter().map(|b| place_experts_lpt(b, a.tp)).collect();
     if let Some(p) = &a.emit_lpt {
         std::fs::write(p, lpt.to_text()).with_context(|| format!("{}", p.display()))?;
         println!("wrote LPT map {}", p.display());
     }
     if a.log_dirs.is_empty() {
+        ensure!(
+            a.freq_csv.is_none() && a.out.is_none(),
+            "--freq-csv / --out need --log-dir"
+        );
         return Ok(());
     }
     let mut rep = String::from("# dsv41_ep_place report\n");
@@ -347,13 +472,7 @@ fn main() -> Result<()> {
     let fit = |train: &[LayerRoutes]| {
         par_layers(a.layers, a.threads, |l| {
             optimize_layer(
-                &train[l],
-                a.experts,
-                a.tp,
-                &bytes[l],
-                &lpt.owners[l],
-                &a.cost,
-                &a.cfg,
+                &train[l], a.experts, a.tp, &bytes[l], &init[l], &a.cost, &a.cfg,
             )
         })
     };
@@ -362,6 +481,11 @@ fn main() -> Result<()> {
             evaluate(&set[l], &owners[l], a.tp, &a.cost, &batches, 7 + l as u64)
         })
     };
+    if let Some(p) = &a.freq_csv {
+        std::fs::write(p, freq_csv(&routes, &lins, &lpt, a.experts)?)
+            .with_context(|| format!("{}", p.display()))?;
+        let _ = writeln!(rep, "wrote {}", p.display());
+    }
     if h > 0 {
         let train: Vec<LayerRoutes> = routes.iter().map(|r| filter(r, |s| !held(s))).collect();
         let test: Vec<LayerRoutes> = routes.iter().map(|r| filter(r, held)).collect();
@@ -388,9 +512,28 @@ fn main() -> Result<()> {
         tp: a.tp,
         num_experts: a.experts,
         owners,
+        sources: inmap
+            .as_ref()
+            .map(|m| m.sources.clone())
+            .unwrap_or_default(),
+        upgrades: inmap
+            .as_ref()
+            .map(|m| m.upgrades.clone())
+            .unwrap_or_default(),
     };
     map.validate()?;
-    let pb = placement_bytes(&lins, &map, 0..a.layers)?;
+    let pb = placement_bytes(&src, &map, 0..a.layers)?;
+    if !map.upgrades.is_empty() {
+        let _ = writeln!(
+            rep,
+            "\nsources: {} experts from {} other pack(s) (input map {})",
+            map.upgrades.len(),
+            map.sources.len(),
+            a.placement
+                .as_ref()
+                .map_or(String::new(), |p| p.display().to_string())
+        );
+    }
     let moved: usize = (0..a.layers)
         .map(|l| {
             (0..a.experts)

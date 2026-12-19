@@ -5,7 +5,9 @@
 //
 //   file   : b"RLG1" | u32 version (1) | u32 rank | u32 tp
 //   step   : b"STP1" | u64 step | u32 n | i32 token_ids[n] | i32 positions[n]
-//   layer  : b"LYR1" | u32 layer | u64 step | u32 n | u32 top_k | i32 expert_ids[n * top_k]
+//   layer  : b"LYR2" | u32 layer | u64 step | u32 n | u32 top_k | i32 expert_ids[n * top_k]
+//            | f32 weights[n * top_k]      (the router's combine weights; version 1 files have
+//                                           b"LYR1" records without weights and are still read)
 //
 // A step record precedes the layer records of that step. A log cut short by a crash keeps every
 // whole record before the cut (`RouteLog::truncated` says so).
@@ -14,8 +16,9 @@ use anyhow::{Result, bail, ensure};
 
 pub const FILE_MAGIC: [u8; 4] = *b"RLG1";
 pub const STEP_TAG: [u8; 4] = *b"STP1";
-pub const LAYER_TAG: [u8; 4] = *b"LYR1";
-pub const VERSION: u32 = 1;
+pub const LAYER_TAG_V1: [u8; 4] = *b"LYR1";
+pub const LAYER_TAG: [u8; 4] = *b"LYR2";
+pub const VERSION: u32 = 2;
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -46,15 +49,19 @@ pub fn encode_step(step: u64, tok: &[i32], pos: &[i32]) -> Vec<u8> {
     out
 }
 
-pub fn encode_layer(layer: u32, step: u64, top_k: u32, ids: &[i32]) -> Vec<u8> {
+pub fn encode_layer(layer: u32, step: u64, top_k: u32, ids: &[i32], w: &[f32]) -> Vec<u8> {
+    debug_assert_eq!(ids.len(), w.len());
     let n = ids.len() / top_k.max(1) as usize;
-    let mut out = Vec::with_capacity(24 + 4 * ids.len());
+    let mut out = Vec::with_capacity(24 + 8 * ids.len());
     out.extend_from_slice(&LAYER_TAG);
     put_u32(&mut out, layer);
     out.extend_from_slice(&step.to_le_bytes());
     put_u32(&mut out, n as u32);
     put_u32(&mut out, top_k);
     put_i32s(&mut out, ids);
+    for x in w {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
     out
 }
 
@@ -64,8 +71,8 @@ pub struct StepRecord {
     pub step: u64,
     pub tok: Vec<i32>,
     pub pos: Vec<i32>,
-    /// `(layer, ids[n * top_k])`, in log order.
-    pub layers: Vec<(u32, Vec<i32>)>,
+    /// `(layer, ids[n * top_k], weights[n * top_k])` in log order (weights empty in v1 logs).
+    pub layers: Vec<(u32, Vec<i32>, Vec<f32>)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -120,8 +127,8 @@ pub fn parse_log(bytes: &[u8]) -> Result<RouteLog> {
         bail!("route log header cut short");
     };
     ensure!(
-        ver == VERSION,
-        "route log version {ver}, expected {VERSION}"
+        (1..=VERSION).contains(&ver),
+        "route log version {ver}, expected 1..={VERSION}"
     );
     let mut log = RouteLog {
         rank,
@@ -144,9 +151,19 @@ pub fn parse_log(bytes: &[u8]) -> Result<RouteLog> {
                     layers: Vec::new(),
                 });
                 Some(Ok(()))
-            } else if tag == LAYER_TAG {
+            } else if tag == LAYER_TAG || tag == LAYER_TAG_V1 {
+                let v2 = tag == LAYER_TAG;
                 let (layer, step, n, k) = (r.u32()?, r.u64()?, r.u32()? as usize, r.u32()?);
-                let ids = r.i32s(n.checked_mul(k as usize)?)?;
+                let nk = n.checked_mul(k as usize)?;
+                let ids = r.i32s(nk)?;
+                let w: Vec<f32> = if v2 {
+                    r.i32s(nk)?
+                        .into_iter()
+                        .map(|x| f32::from_bits(x as u32))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 Some((|| {
                     let Some(s) = log.steps.last_mut() else {
                         bail!("layer record before any step record");
@@ -164,7 +181,7 @@ pub fn parse_log(bytes: &[u8]) -> Result<RouteLog> {
                         log.top_k
                     );
                     log.top_k = k;
-                    s.layers.push((layer, ids));
+                    s.layers.push((layer, ids, w));
                     Ok(())
                 })())
             } else {
@@ -188,6 +205,8 @@ pub fn parse_log(bytes: &[u8]) -> Result<RouteLog> {
 pub struct LayerRoutes {
     pub top_k: usize,
     pub ids: Vec<u16>,
+    /// Router weight of each `ids` entry; empty when the log has no weights (v1).
+    pub w: Vec<f32>,
     pub seg: Vec<u32>,
     pub step: Vec<u32>,
 }
@@ -227,7 +246,7 @@ pub fn layer_routes(
             seen_any = true;
             segs.push(seg);
         }
-        for (layer, ids) in &s.layers {
+        for (layer, ids, w) in &s.layers {
             let l = *layer as usize;
             ensure!(l < num_layers, "layer {l} >= {num_layers}");
             let lr = &mut out[l];
@@ -243,6 +262,15 @@ pub fn layer_routes(
                 lr.seg.push(segs[t]);
                 lr.step.push(si as u32);
             }
+            if w.len() == ids.len() {
+                lr.w.extend_from_slice(w);
+            }
+        }
+    }
+    // Weights only when every record of the layer had them.
+    for lr in &mut out {
+        if lr.w.len() != lr.ids.len() {
+            lr.w.clear();
         }
     }
     Ok(out)
@@ -256,19 +284,20 @@ mod tests {
     fn round_trip_and_truncation() {
         let mut b = encode_header(2, 4);
         b.extend(encode_step(1, &[5, 6], &[0, 1]));
-        b.extend(encode_layer(0, 1, 2, &[1, 2, 3, 4]));
-        b.extend(encode_layer(1, 1, 2, &[7, 8, 9, 10]));
+        b.extend(encode_layer(0, 1, 2, &[1, 2, 3, 4], &[0.5, 0.25, 1.0, 2.0]));
+        b.extend(encode_layer(1, 1, 2, &[7, 8, 9, 10], &[0.0; 4]));
         b.extend(encode_step(2, &[7], &[0]));
-        b.extend(encode_layer(0, 2, 2, &[11, 12]));
+        b.extend(encode_layer(0, 2, 2, &[11, 12], &[3.0, -1.0]));
         let log = parse_log(&b).unwrap();
         assert_eq!(
             (log.rank, log.tp, log.top_k, log.truncated),
             (2, 4, 2, false)
         );
         assert_eq!(log.steps.len(), 2);
-        assert_eq!(log.steps[0].layers[1], (1, vec![7, 8, 9, 10]));
+        assert_eq!(log.steps[0].layers[1], (1, vec![7, 8, 9, 10], vec![0.0; 4]));
         let r = layer_routes(&log, 2, 16).unwrap();
         assert_eq!(r[0].ids, vec![1, 2, 3, 4, 11, 12]);
+        assert_eq!(r[0].w, vec![0.5, 0.25, 1.0, 2.0, 3.0, -1.0]);
         assert_eq!(r[0].seg, vec![0, 0, 1]);
         assert_eq!(r[0].step, vec![0, 0, 1]);
         assert_eq!(r[1].tokens(), 2);
@@ -281,12 +310,33 @@ mod tests {
     fn rejects_mismatched_layer_record() {
         let mut b = encode_header(0, 4);
         b.extend(encode_step(1, &[5, 6], &[0, 1]));
-        b.extend(encode_layer(0, 9, 2, &[1, 2, 3, 4]));
+        b.extend(encode_layer(0, 9, 2, &[1, 2, 3, 4], &[0.0; 4]));
         assert!(parse_log(&b).is_err());
         let mut c = encode_header(0, 4);
         c.extend(encode_step(1, &[5], &[0]));
-        c.extend(encode_layer(0, 1, 2, &[1, 400]));
+        c.extend(encode_layer(0, 1, 2, &[1, 400], &[0.0; 2]));
         let log = parse_log(&c).unwrap();
         assert!(layer_routes(&log, 1, 384).is_err());
+    }
+
+    #[test]
+    fn reads_version_1_logs_without_weights() {
+        let mut b = FILE_MAGIC.to_vec();
+        for v in [1u32, 0, 4] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend(encode_step(1, &[5], &[0]));
+        b.extend_from_slice(&LAYER_TAG_V1);
+        for v in [0u32, 1, 0, 1, 2] {
+            b.extend_from_slice(&v.to_le_bytes()); // layer 0, step (u64 = 1, 0), n 1, top_k 2
+        }
+        for e in [3i32, 4] {
+            b.extend_from_slice(&e.to_le_bytes());
+        }
+        let log = parse_log(&b).unwrap();
+        assert!(!log.truncated);
+        let r = layer_routes(&log, 1, 16).unwrap();
+        assert_eq!(r[0].ids, vec![3, 4]);
+        assert!(r[0].w.is_empty());
     }
 }
