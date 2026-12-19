@@ -19,6 +19,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::op_prof::OpClass;
 use super::types::{
     DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, DSV41_ROUTED_SCALING_FACTOR,
     DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, is_qpn8_direct, linear_forward_fast,
@@ -351,7 +352,9 @@ impl DeepseekV41Rank {
                 ops_moe::moe_mxfp4_qpn_forward_fp32(sess, &mxfp4_desc, stream)?;
             }
         } else if let Some(ex) = &moe.exl3 {
+            self.prof(OpClass::MoeRouter, stream)?;
             self.run_exl3_routed(sess, ex, top_k, num_tokens, ws_ptr, ws_bytes, stream)?;
+            self.prof(OpClass::MoeRouted, stream)?;
             if overlap_shared {
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
             }
@@ -398,6 +401,7 @@ impl DeepseekV41Rank {
             )?;
         }
 
+        self.prof(OpClass::MoeSharedJoin, stream)?;
         if self.tp_size > 1 && !skip_output_ar {
             ops_comm::all_reduce(
                 require_comm(comm, "DeepSeek-V4.1 MoE all_reduce")?,
@@ -407,6 +411,7 @@ impl DeepseekV41Rank {
                 OnecatDtype::ONECAT_DTYPE_FP32,
                 stream,
             )?;
+            self.prof(OpClass::CommArMoe, stream)?;
         }
         Ok(())
     }

@@ -207,6 +207,15 @@ impl DeepseekV41Rank {
         let hidden_fp32_bytes =
             (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
         let pre_bytes = (num_tokens as usize) * 4 * 4;
+        use super::op_prof::OpClass;
+        if let Some(p) = &self.op_prof {
+            let whole_decode_step = num_tokens == 1
+                && run_ingress
+                && run_egress
+                && start_li == 0
+                && end_li >= self.layers.len();
+            p.begin(whole_decode_step, stream)?;
+        }
 
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
@@ -280,6 +289,8 @@ impl DeepseekV41Rank {
             }
         }
 
+        self.prof(OpClass::Ingress, stream)?;
+
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
         let mut attn_mhc_precomputed = false;
         let mut mode_a_compacted = false;
@@ -300,6 +311,7 @@ impl DeepseekV41Rank {
             if let Some(engram) = &layer.engram {
                 debug_assert!(!attn_mhc_precomputed);
                 self.run_engram(sess, comm, engram, num_tokens, stream)?;
+                self.prof(OpClass::Engram, stream)?;
             }
 
             // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
@@ -344,6 +356,7 @@ impl DeepseekV41Rank {
                     },
                     stream,
                 )?;
+                self.prof(OpClass::MhcPre, stream)?;
             }
 
             // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
@@ -377,6 +390,7 @@ impl DeepseekV41Rank {
                 false,
                 stream,
             )?;
+            self.prof(OpClass::MhcMid, stream)?;
 
             // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
             let can_fuse_next_attn = li + 1 < slice_end && self.layers[li + 1].engram.is_none();
@@ -425,6 +439,7 @@ impl DeepseekV41Rank {
                 )?;
                 attn_mhc_precomputed = false;
             }
+            self.prof(OpClass::MhcPost, stream)?;
             pacer.after_layer(li, stream)?;
         }
         if !run_egress {
@@ -446,12 +461,11 @@ impl DeepseekV41Rank {
         }
 
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
-        Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
-            sess,
-            num_tokens,
-            logit_token_indices,
-            stream,
-        )?))
+        let logits = self.run_final_stage_lm_head(sess, num_tokens, logit_token_indices, stream)?;
+        if let Some(p) = &self.op_prof {
+            p.end(stream)?;
+        }
+        Ok(ForwardOutcome::Completed(logits))
     }
 
     #[inline]
@@ -516,6 +530,9 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        if let Some(p) = &self.op_prof {
+            p.disable("CUDA graph capture");
+        }
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,

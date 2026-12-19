@@ -18,6 +18,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::op_prof::OpClass;
 use super::types::{
     CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
     linear_forward_fast,
@@ -333,6 +334,7 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        self.prof(OpClass::AttnProj, stream)?;
 
         if let Some(comp) = &layer.compressor {
             self.run_mla_compressor(
@@ -344,6 +346,7 @@ impl DeepseekV41Rank {
                 max_blocks_per_seq,
                 stream,
             )?;
+            self.prof(OpClass::AttnCompressor, stream)?;
         }
         if let Some(idx) = &layer.indexer {
             self.run_mla_indexer_dcp(
@@ -359,6 +362,7 @@ impl DeepseekV41Rank {
                 mode_a_compacted,
                 stream,
             )?;
+            self.prof(OpClass::AttnIndexer, stream)?;
         }
 
         // ---- DCP-Sharded FP16 Window Ring + INT8 Group-64 Compressed Top-512 Attention ----
@@ -405,6 +409,7 @@ impl DeepseekV41Rank {
             ws_bytes,
             stream,
         )?;
+        self.prof(OpClass::AttnCombineWo, stream)?;
         if self.tp_size > 1 && !skip_output_ar {
             ops_comm::all_reduce(
                 require_comm(comm, "MLA output all_reduce")?,
@@ -414,6 +419,7 @@ impl DeepseekV41Rank {
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,
             )?;
+            self.prof(OpClass::CommArAttn, stream)?;
         }
         Ok(())
     }

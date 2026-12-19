@@ -17,6 +17,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::op_prof::OpClass;
 use super::types::{
     DSV41_CAND_SOURCE_LAYER, DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_SLIDING_WINDOW,
     DSV41_WIN_RING_LEN, DeepseekV41Layer, MlaIndexerWeights, dsv41_uses_cand_pruning,
@@ -263,6 +264,7 @@ impl DeepseekV41Rank {
 
             let (q_for_score, w_for_score, q_is_ag) = if use_packed_qw {
                 let tp_comm = require_comm(comm, "DCP MLA indexer Q+W all_gather")?;
+                self.prof(OpClass::AttnIndexer, stream)?;
                 ops_comm::all_gather(
                     tp_comm,
                     q_ptr,
@@ -271,9 +273,11 @@ impl DeepseekV41Rank {
                     OnecatDtype::ONECAT_DTYPE_UINT8,
                     stream,
                 )?;
+                self.prof(OpClass::CommIdxGather, stream)?;
                 (q_ag_src, q_ag_src, 2i32)
             } else if dcp > 1 {
                 let tp_comm = require_comm(comm, "DCP MLA indexer Q/W all_gather")?;
+                self.prof(OpClass::AttnIndexer, stream)?;
                 ops_comm::all_gather(
                     tp_comm,
                     q_ptr,
@@ -282,6 +286,8 @@ impl DeepseekV41Rank {
                     OnecatDtype::ONECAT_DTYPE_FP16,
                     stream,
                 )?;
+                self.prof(OpClass::CommIdxGather, stream)?;
+                self.prof(OpClass::AttnIndexer, stream)?;
                 ops_comm::all_gather(
                     tp_comm,
                     w_ptr,
@@ -290,6 +296,7 @@ impl DeepseekV41Rank {
                     OnecatDtype::ONECAT_DTYPE_FP32,
                     stream,
                 )?;
+                self.prof(OpClass::CommIdxGather, stream)?;
                 (q_ag_src, w_ag_src, 1i32)
             } else {
                 (q_ptr, w_ptr, 0i32)
@@ -405,6 +412,7 @@ impl DeepseekV41Rank {
             )?;
             if dcp > 1 {
                 let tp_comm = require_comm(comm, "DCP MLA indexer topk pairs all_gather")?;
+                self.prof(OpClass::AttnIndexer, stream)?;
                 ops_comm::all_gather(
                     tp_comm,
                     pl_src,
@@ -413,6 +421,7 @@ impl DeepseekV41Rank {
                     OnecatDtype::ONECAT_DTYPE_UINT8,
                     stream,
                 )?;
+                self.prof(OpClass::CommIdxGather, stream)?;
                 ops_mla::attn_mla_index_topk_merge(
                     &OnecatMlaTopkMergeDesc {
                         gathered_pairs_u64: pa_src.as_typed_ptr::<u64>(),
@@ -466,6 +475,7 @@ impl DeepseekV41Rank {
                 )?;
                 if dcp > 1 {
                     let tp_comm = require_comm(comm, "DCP Layer-20 cand_blocks all_gather")?;
+                    self.prof(OpClass::AttnIndexer, stream)?;
                     ops_comm::all_gather(
                         tp_comm,
                         pl_src,
@@ -474,6 +484,7 @@ impl DeepseekV41Rank {
                         OnecatDtype::ONECAT_DTYPE_UINT8,
                         stream,
                     )?;
+                    self.prof(OpClass::CommIdxGather, stream)?;
                     ops_mla::attn_mla_index_topk_merge(
                         &OnecatMlaTopkMergeDesc {
                             gathered_pairs_u64: pa_src.as_typed_ptr::<u64>(),
@@ -683,6 +694,7 @@ impl DeepseekV41Rank {
                     OnecatDtype::ONECAT_DTYPE_FP16,
                     stream,
                 )?;
+                self.prof(OpClass::CommDcpQGather, stream)?;
                 DevicePtr::from_buf(&self.d_dcp_q_ag)
             } else {
                 q_chunk
@@ -744,6 +756,7 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+            self.prof(OpClass::AttnDcpKernel, stream)?;
 
             let (out_partials, lse_partials, combine_stride) = if use_dcp {
                 let tp_comm = require_comm(comm, "DCP MLA O+LSE all_to_all")?;
@@ -755,6 +768,7 @@ impl DeepseekV41Rank {
                     OnecatDtype::ONECAT_DTYPE_UINT8,
                     stream,
                 )?;
+                self.prof(OpClass::CommDcpA2a, stream)?;
                 (
                     DevicePtr::from_buf(&self.d_dcp_o_lse_recv),
                     DevicePtr::from_buf_offset(&self.d_dcp_o_lse_recv, o_slice_bytes),

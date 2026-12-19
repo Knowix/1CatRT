@@ -30,6 +30,7 @@ mod mla_dcp;
 mod mla_proj;
 mod moe;
 mod moe_exl3;
+mod op_prof;
 mod pd_kv;
 mod pp_io;
 mod types;
@@ -234,9 +235,20 @@ pub struct DeepseekV41Rank {
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,
+    /// Decode op-class timers (`ONECAT_DSV41_OP_PROF=N`, read at load; `None` = off, zero cost).
+    op_prof: Option<op_prof::OpProf>,
 }
 
 impl DeepseekV41Rank {
+    /// Op-class timer mark (no-op unless `ONECAT_DSV41_OP_PROF` was set at load).
+    #[inline]
+    fn prof(&self, class: op_prof::OpClass, stream: onecat_ops::OnecatStream) -> Result<()> {
+        match &self.op_prof {
+            Some(p) => p.mark(class, stream),
+            None => Ok(()),
+        }
+    }
+
     #[inline]
     fn dspark_ref(&self) -> Result<&DsparkDrafter> {
         self.dspark

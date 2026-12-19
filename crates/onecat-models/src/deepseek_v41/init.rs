@@ -714,6 +714,8 @@ impl DeepseekV41Rank {
             0
         };
         info!(rank, idx_topk_flags, "DeepSeek-V4.1 indexer top-k flags (ONECAT_DSV41_DETERMINISTIC_TOPK)");
+        // `ONECAT_DSV41_OP_PROF=N`: decode op-class CUDA-event timers, summary every N decode steps (diagnostic).
+        let op_prof = super::op_prof::OpProf::from_env(sess, rank)?;
         let pre_ring_info = device_query(sess.device_id())?;
         // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
         // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
@@ -959,6 +961,7 @@ impl DeepseekV41Rank {
             d_idx_owned_lb,
             d_idx_owned_counts,
             idx_topk_flags,
+            op_prof,
             d_idx_pairs_local,
             d_idx_pairs_ag,
             d_idx_topk,
