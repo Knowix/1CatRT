@@ -510,7 +510,10 @@ __global__ __launch_bounds__(256) void moe_qpn_w13_swiglu_k5120_kernel(
 //     disjoint experts contiguously with 1-deep 2-group __ldcs prefetch ->
 //     100% DRAM row-buffer locality, 9x fewer SMEM atomics, ZERO K-split
 //     barriers, 63-70 regs, lmem == 0B!
-//   - DET (ONECAT_DETERMINISTIC_MOE=1): see qpn_w2_acc_store below.
+//   - DET (ONECAT_DETERMINISTIC_MOE=1): 0 = per-token SMEM rows + atomicAdd
+//     (default), 1 = per-slot SMEM rows (S <= 192), 2 = per-slot rows in
+//     the global workspace (slot_gbuf[tile][S][32], S <= 384). See
+//     qpn_w2_acc_store.
 template <bool DET>
 __device__ __forceinline__ void qpn_w2_acc_store(float* dst, float a, float b,
                                                  float c, float d) {
@@ -530,14 +533,15 @@ __device__ __forceinline__ void qpn_w2_acc_store(float* dst, float a, float b,
   }
 }
 
-template <int K_DIM, int NW, int MAX_TOK, int MAX_GRP, bool DET>
+template <int K_DIM, int NW, int MAX_TOK, int MAX_GRP, int DET>
 __global__ __launch_bounds__(NW * 32, 2) void
 moe_qpn_w2_route_zb_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ act_slots,
     const int32_t* __restrict__ perm, const int32_t* __restrict__ gids,
     const int32_t* __restrict__ goff, const half* __restrict__ shared_fp16,
-    float* __restrict__ out_f32, int N, int topk, int ngroups_max, int tokens) {
+    float* __restrict__ out_f32, float* __restrict__ slot_gbuf, int N,
+    int topk, int ngroups_max, int tokens) {
   constexpr int K = K_DIM;
   constexpr int MMAX = 8;
   constexpr int G = K >> 4;
@@ -546,8 +550,9 @@ moe_qpn_w2_route_zb_kernel(
 
   // DET keeps one row per routed slot (S <= MAX_GRP on every launch path)
   // and sums each token's top-k slots in fixed slot order at the end.
-  static_assert(!DET || MAX_GRP <= 192, "DET slot rows must fit static SMEM");
-  __shared__ float acc[DET ? MAX_GRP : MAX_TOK][33];
+  static_assert(DET != 1 || MAX_GRP <= 192, "DET=1 rows must fit SMEM");
+  constexpr int kAccRows = DET == 0 ? MAX_TOK : (DET == 1 ? MAX_GRP : 1);
+  __shared__ float acc[kAccRows][33];
   __shared__ int32_t sgoff[MAX_GRP + 1];
   __shared__ int32_t sgid[MAX_GRP];
   __shared__ int32_t s_ngroups;
@@ -564,9 +569,15 @@ moe_qpn_w2_route_zb_kernel(
   const int lane_r0 = (lane & ~3) | (lane & 1);
   const int lane_r2 = lane_r0 | 2;
 
-  const int acc_rows = DET ? tokens * topk : tokens;
+  float* const gslots =
+      DET == 2 ? slot_gbuf + static_cast<size_t>(tile) * tokens * topk * 32
+               : nullptr;
+  auto acc_row = [&](int r) -> float* {
+    return DET == 2 ? gslots + static_cast<size_t>(r) * 32 : &acc[r][0];
+  };
+  const int acc_rows = DET != 0 ? tokens * topk : tokens;
   for (int i = tid; i < acc_rows * 32; i += NW * 32) {
-    acc[i >> 5][i & 31] = 0.0f;
+    acc_row(i >> 5)[i & 31] = 0.0f;
   }
   for (int i = tid; i <= ngroups_max; i += NW * 32) {
     sgoff[i] = goff[i];
@@ -685,16 +696,16 @@ moe_qpn_w2_route_zb_kernel(
         }
       }
 
-      const int key = DET ? my_slot : my_tok;
+      const int key = DET != 0 ? my_slot : my_tok;
       const int row_a = __shfl_sync(0xFFFFFFFFu, key, lane_r0);
       const int row_b = __shfl_sync(0xFFFFFFFFu, key, lane_r2);
       if (row0 < rows && row_a >= 0) {
-        qpn_w2_acc_store<DET>(&acc[row_a][col0], c[0] * ep_sc, c[1] * ep_sc,
-                              c[4] * ep_sc, c[5] * ep_sc);
+        qpn_w2_acc_store<DET != 0>(acc_row(row_a) + col0, c[0] * ep_sc,
+                                   c[1] * ep_sc, c[4] * ep_sc, c[5] * ep_sc);
       }
       if (row2 < rows && row_b >= 0) {
-        qpn_w2_acc_store<DET>(&acc[row_b][col0], c[2] * ep_sc, c[3] * ep_sc,
-                              c[6] * ep_sc, c[7] * ep_sc);
+        qpn_w2_acc_store<DET != 0>(acc_row(row_b) + col0, c[2] * ep_sc,
+                                   c[3] * ep_sc, c[6] * ep_sc, c[7] * ep_sc);
       }
     }
   }
@@ -704,9 +715,9 @@ moe_qpn_w2_route_zb_kernel(
     const int tok = t >> 5;
     const int col = t & 31;
     float v = 0.0f;
-    if constexpr (DET) {
+    if constexpr (DET != 0) {
       const int s0 = tok * topk;
-      for (int j = 0; j < topk; ++j) v += acc[s0 + j][col];
+      for (int j = 0; j < topk; ++j) v += acc_row(s0 + j)[col];
     } else {
       v = acc[tok][col];
     }
@@ -843,35 +854,41 @@ struct QpnW2RouteArgs {
   const int32_t* goff;
   const half* shared_fp16;
   float* out_f32;
+  float* slot_gbuf;  // DET=2 only
   int N;
   int topk;
   int ngroups_max;
   int tokens;
 };
 
-template <int K, int NW, int MAX_TOK, int MAX_GRP>
-OnecatStatus launch_qpn_w2_route_zb(const QpnW2RouteArgs& a, bool det,
-                                    cudaStream_t s) {
-  const unsigned blocks = static_cast<unsigned>(a.N >> 5);
-  if constexpr (MAX_GRP <= 192) {
-    if (det) {
-      moe_qpn_w2_route_zb_kernel<K, NW, MAX_TOK, MAX_GRP, true>
-          <<<blocks, NW * 32, 0, s>>>(a.qcodes, a.qscales, a.gscales,
-                                      a.act_slots, a.perm, a.gids, a.goff,
-                                      a.shared_fp16, a.out_f32, a.N, a.topk,
-                                      a.ngroups_max, a.tokens);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<det>");
-    }
-  }
-  moe_qpn_w2_route_zb_kernel<K, NW, MAX_TOK, MAX_GRP, false>
-      <<<blocks, NW * 32, 0, s>>>(a.qcodes, a.qscales, a.gscales, a.act_slots,
-                                  a.perm, a.gids, a.goff, a.shared_fp16,
-                                  a.out_f32, a.N, a.topk, a.ngroups_max,
-                                  a.tokens);
+template <int K, int NW, int MAX_TOK, int MAX_GRP, int DET>
+OnecatStatus launch_qpn_w2_route_zb_mode(const QpnW2RouteArgs& a,
+                                         cudaStream_t s) {
+  moe_qpn_w2_route_zb_kernel<K, NW, MAX_TOK, MAX_GRP, DET>
+      <<<static_cast<unsigned>(a.N >> 5), NW * 32, 0, s>>>(
+          a.qcodes, a.qscales, a.gscales, a.act_slots, a.perm, a.gids, a.goff,
+          a.shared_fp16, a.out_f32, a.slot_gbuf, a.N, a.topk, a.ngroups_max,
+          a.tokens);
   return check_kernel_launch("moe_qpn_w2_route_zb_kernel");
 }
 
-// Variant table (T <= 64, S <= 384). DET callers chunk to M <= 32, S <= 192.
+template <int K, int NW, int MAX_TOK, int MAX_GRP>
+OnecatStatus launch_qpn_w2_route_zb(const QpnW2RouteArgs& a, bool det,
+                                    cudaStream_t s) {
+  if (det) {
+    if constexpr (MAX_GRP <= 192) {
+      return launch_qpn_w2_route_zb_mode<K, NW, MAX_TOK, MAX_GRP, 1>(a, s);
+    } else {
+      if (a.slot_gbuf != nullptr) {
+        return launch_qpn_w2_route_zb_mode<K, NW, MAX_TOK, MAX_GRP, 2>(a, s);
+      }
+    }
+  }
+  return launch_qpn_w2_route_zb_mode<K, NW, MAX_TOK, MAX_GRP, 0>(a, s);
+}
+
+// Variant table (T <= 64, S <= 384). The S <= 384 variant runs DET only with
+// a slot_gbuf; without one the caller chunks tokens first.
 template <int K>
 OnecatStatus launch_qpn_w2_route_zb_for_k(const QpnW2RouteArgs& a, int S,
                                           bool det, cudaStream_t s) {
@@ -906,12 +923,26 @@ OnecatStatus launch_moe_qpn_decode_fused(
   const int S = M * top_k;
   const int ngroups_max = std::min(S, E);
   OnecatStatus st = ONECAT_OK;
-    // ONECAT_DETERMINISTIC_MOE=1: the fixed-order w2 combine holds one SMEM
-    // row per routed slot (instantiated for M <= 32, S <= 192), so larger
-    // batches run as token chunks on the same stream (the shared-expert event
-    // is waited on once).
     const bool det = onecat::detail::is_deterministic_moe_by_env();
-    if (det && (S > 192 || M > 32)) {
+    const size_t act_bytes =
+        align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
+    const size_t perm_bytes =
+        align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
+    const size_t gids_bytes =
+        align_up_size(static_cast<size_t>(ngroups_max) * sizeof(int32_t), 256u);
+    const size_t goff_bytes = align_up_size(
+        static_cast<size_t>(ngroups_max + 1) * sizeof(int32_t), 256u);
+    const size_t need = act_bytes + perm_bytes + gids_bytes + goff_bytes;
+    // ONECAT_DETERMINISTIC_MOE=1: batches past the SMEM slot rows (M > 32 or
+    // S > 192) keep their per-slot rows in the workspace (S * H fp32). If the
+    // workspace is too small for that, run token chunks on the same stream
+    // instead (the shared-expert event is waited on once).
+    const bool det_gbuf = det && (M > 32 || S > 192);
+    const size_t slot_bytes =
+        det_gbuf
+            ? align_up_size(static_cast<size_t>(S) * H * sizeof(float), 256u)
+            : 0u;
+    if (det_gbuf && ws_bytes < need + slot_bytes) {
       const int chunk = std::max(1, std::min(32, 192 / top_k));
       for (int t0 = 0; t0 < M; t0 += chunk) {
         const int cm = std::min(chunk, M - t0);
@@ -927,15 +958,6 @@ OnecatStatus launch_moe_qpn_decode_fused(
       }
       return ONECAT_OK;
     }
-    const size_t act_bytes =
-        align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
-    const size_t perm_bytes =
-        align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
-    const size_t gids_bytes =
-        align_up_size(static_cast<size_t>(ngroups_max) * sizeof(int32_t), 256u);
-    const size_t goff_bytes = align_up_size(
-        static_cast<size_t>(ngroups_max + 1) * sizeof(int32_t), 256u);
-    const size_t need = act_bytes + perm_bytes + gids_bytes + goff_bytes;
     if (ws_bytes < need) {
       onecat::detail::set_last_error(
           "onecat_moe_mxfp4_qpn_forward_fp32: workspace too small for decode");
@@ -949,6 +971,8 @@ OnecatStatus launch_moe_qpn_decode_fused(
     auto* gids = reinterpret_cast<int32_t*>(ws + off);
     off += gids_bytes;
     auto* goff = reinterpret_cast<int32_t*>(ws + off);
+    off += goff_bytes;
+    float* slot_gbuf = det_gbuf ? reinterpret_cast<float*>(ws + off) : nullptr;
 
     if (S <= 64) {
       moe_qpn_route_plan_small_kernel<<<1, 64, 0, cu_stream>>>(
@@ -989,8 +1013,8 @@ OnecatStatus launch_moe_qpn_decode_fused(
 
     const QpnW2RouteArgs w2a{w2_qcodes, w2_qscales, w2_gscales, act_slots,
                              perm,      gids,       goff,       shared_fp16,
-                             out_f32,   H,          top_k,      ngroups_max,
-                             M};
+                             out_f32,   slot_gbuf,  H,          top_k,
+                             ngroups_max, M};
     return (I == 640)
                ? launch_qpn_w2_route_zb_for_k<640>(w2a, S, det, cu_stream)
                : launch_qpn_w2_route_zb_for_k<576>(w2a, S, det, cu_stream);
