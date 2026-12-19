@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepseekV41Rank initialization, topology resolution, and VRAM buffer allocation.
+// onecat-loc-exempt: one load-order constructor (topology, per-rank switches, VRAM buffers); see tools/v2/loc_allowlist.txt
 
 use std::sync::Mutex;
 
@@ -52,6 +53,9 @@ impl DeepseekV41Rank {
         pp_cfg: Option<PipelineStageConfig>,
     ) -> Result<Self> {
         let tp_size = plan.tp_size.max(1);
+        // Diagnostic captures (ONECAT_DSV41_*_DUMP_*) are eager only: refuse the load if one is armed
+        // with CUDA graphs on, or if a value does not parse (auditor CHECKPOINT-6 1.1).
+        super::diag_capture::check_at_load(plan.enable_cudagraph, rank)?;
         super::engram_peer::maybe_start_engram_peer_server();
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
@@ -706,14 +710,16 @@ impl DeepseekV41Rank {
             });
         // `ONECAT_DSV41_DETERMINISTIC_TOPK=1`: the indexer's local top-k never takes the multi-CTA path (rows <= 32,
         // score stride > 4096), whose above-pivot output order depends on CTA scheduling. Default: off.
-        let idx_topk_flags: i32 = if std::env::var("ONECAT_DSV41_DETERMINISTIC_TOPK")
-            .map_or(false, |v| v.trim() == "1")
-        {
-            1 // ONECAT_MLA_TOPK_FLAG_DETERMINISTIC (ops_attention_mla.h)
-        } else {
-            0
-        };
-        info!(rank, idx_topk_flags, "DeepSeek-V4.1 indexer top-k flags (ONECAT_DSV41_DETERMINISTIC_TOPK)");
+        let idx_topk_flags: i32 =
+            if std::env::var("ONECAT_DSV41_DETERMINISTIC_TOPK").is_ok_and(|v| v.trim() == "1") {
+                1 // ONECAT_MLA_TOPK_FLAG_DETERMINISTIC (ops_attention_mla.h)
+            } else {
+                0
+            };
+        info!(
+            rank,
+            idx_topk_flags, "DeepSeek-V4.1 indexer top-k flags (ONECAT_DSV41_DETERMINISTIC_TOPK)"
+        );
         // `ONECAT_DSV41_OP_PROF=N`: decode op-class CUDA-event timers, summary every N decode steps (diagnostic).
         let op_prof = super::op_prof::OpProf::from_env(sess, rank)?;
         let pre_ring_info = device_query(sess.device_id())?;

@@ -15,10 +15,12 @@
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
 pub mod dense_fmt;
+mod diag_capture;
 mod dspark;
 mod dspark_load;
 mod embed_vp;
 mod engram;
+mod engram_dump;
 mod engram_host;
 mod engram_io;
 mod engram_peer;
@@ -29,6 +31,7 @@ mod mla;
 mod mla_dcp;
 mod mla_proj;
 mod moe;
+mod moe_dump;
 mod moe_exl3;
 mod op_prof;
 mod pd_kv;
@@ -41,7 +44,13 @@ mod weights;
 #[cfg(test)]
 mod dense_gpu_check;
 #[cfg(test)]
+mod dense_official_gpu_check;
+#[cfg(test)]
 mod engram_tests;
+#[cfg(test)]
+mod engram_v9c_check;
+#[cfg(test)]
+mod engram_wkv_tests;
 #[cfg(test)]
 mod exl3_gpu_check;
 #[cfg(test)]
