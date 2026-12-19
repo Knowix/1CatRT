@@ -28,6 +28,7 @@ mod engram_peer;
 mod exl3_dense;
 mod forward;
 mod init;
+mod mhc_async;
 mod mla;
 mod mla_dcp;
 mod mla_proj;
@@ -60,6 +61,8 @@ mod engram_v9c_check;
 mod engram_wkv_tests;
 #[cfg(test)]
 mod exl3_gpu_check;
+#[cfg(test)]
+mod mhc_async_gpu_check;
 #[cfg(test)]
 mod tests;
 
@@ -251,6 +254,9 @@ pub struct DeepseekV41Rank {
     ev_shared_done: Event,
     /// `ONECAT_DSV41_DENSE_GEMV=x` state (partials + tile counters per lane); `None` = default kernels.
     dense_gemv_x: Option<dense_gemv::DenseGemvX>,
+    /// `ONECAT_DSV41_MHC_SINK_ASYNC=1` (W15 #1): Sinkhorn of the decode mHC transition on a side
+    /// stream; `None` = fused transition kernels, unchanged.
+    mhc_sink: Option<mhc_async::MhcSinkAsync>,
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,

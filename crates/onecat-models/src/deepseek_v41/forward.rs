@@ -87,6 +87,7 @@ impl DeepseekV41Rank {
         {
             return Ok(ptr::null());
         }
+        self.mhc_join(stream)?;
         ops_mhc::hc_collapse_norm_fp16(
             &OnecatHcCollapseExpandDesc {
                 hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
@@ -207,6 +208,7 @@ impl DeepseekV41Rank {
         let hidden_fp32_bytes =
             (num_tokens as usize) * (self.hc_count as usize) * (self.hidden_size as usize) * 4;
         let pre_bytes = (num_tokens as usize) * 4 * 4;
+        self.mhc_reset()?;
 
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
@@ -260,6 +262,7 @@ impl DeepseekV41Rank {
                         stream,
                     )?;
                 }
+                self.mhc_join(stream)?;
                 ops_mhc::hc_init_fp32(
                     DevicePtr::from_buf(&self.d_block_in),
                     DeviceMutPtr::from_buf(&self.d_hidden_fp32),
@@ -289,6 +292,7 @@ impl DeepseekV41Rank {
         for li in slice_start..slice_end {
             let layer = &self.layers[li];
             if pacer.before_layer(li)? {
+                self.mhc_join(stream)?;
                 for ch in &self.engram_channels {
                     if let Ok(mut guard) = ch.pending.lock() {
                         let _ = guard.take();
@@ -331,6 +335,7 @@ impl DeepseekV41Rank {
                     num_tokens,
                     stream,
                 )?;
+                self.mhc_join(stream)?;
                 ops_mhc::hc_collapse_norm_fp16(
                     &OnecatHcCollapseExpandDesc {
                         hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
@@ -413,6 +418,7 @@ impl DeepseekV41Rank {
                 )?;
                 attn_mhc_precomputed = true;
             } else {
+                self.mhc_join(stream)?;
                 ops_mhc::hc_expand_fp32(
                     &OnecatHcCollapseExpandDesc {
                         block_out: self.d_block_out_fp32.as_ptr(),
@@ -431,6 +437,8 @@ impl DeepseekV41Rank {
             }
             pacer.after_layer(li, stream)?;
         }
+        // W15 #1: the side stream is joined before anything below and before every return.
+        self.mhc_join(stream)?;
         if !run_egress {
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
@@ -445,11 +453,13 @@ impl DeepseekV41Rank {
 
         // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
         if !self.is_last_stage() {
+            self.mhc_join(stream)?;
             self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
 
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
+        self.mhc_join(stream)?;
         Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
             sess,
             num_tokens,

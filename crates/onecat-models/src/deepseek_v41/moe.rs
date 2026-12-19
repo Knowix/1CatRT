@@ -33,6 +33,7 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.mhc_join(stream)?;
         ops_mhc::hc_mixes_split80_fp32(
             &OnecatHcMixesDesc {
                 hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
@@ -112,9 +113,37 @@ impl DeepseekV41Rank {
             sinkhorn_iters: DSV41_HC_SINKHORN_ITERS,
         };
         if let Some(c) = fuse_ar_comm {
+            self.mhc_join(stream)?;
             ops_mhc::comm_ll_ar_mhc_transition_fp32(c, &desc, stream)
         } else {
+            // W15 #1: Sinkhorn on the side stream when on and the shape is the proj80 one
+            // (`transition` joins the previous Sinkhorn first, also when it returns false).
+            if let Some(m) = &self.mhc_sink
+                && m.transition(&desc, stream)?
+            {
+                return Ok(());
+            }
             ops_mhc::hc_transition_fp32(&desc, stream)
+        }
+    }
+
+    /// W15 #1: main stream waits for an outstanding side-stream Sinkhorn (no-op when off or
+    /// nothing outstanding). Required before every mHC op other than `run_mhc_transition`, before
+    /// the head / PP egress and before a forward returns (mhc_async.rs).
+    #[inline]
+    pub(super) fn mhc_join(&self, stream: OnecatStream) -> Result<()> {
+        match &self.mhc_sink {
+            Some(m) => m.join(stream),
+            None => Ok(()),
+        }
+    }
+
+    /// W15 #1: start of a forward; host-waits a Sinkhorn left outstanding by a failed forward.
+    #[inline]
+    pub(super) fn mhc_reset(&self) -> Result<()> {
+        match &self.mhc_sink {
+            Some(m) => m.reset(),
+            None => Ok(()),
         }
     }
 

@@ -174,6 +174,8 @@ impl DeepseekV41Rank {
             self.vocab_size,
             stream,
         )?;
+        self.mhc_reset()?;
+        self.mhc_join(stream)?;
         ops_mhc::hc_init_fp32(
             DevicePtr::from_buf(&self.d_block_in),
             DeviceMutPtr::from_buf(&self.d_hidden_fp32),
@@ -192,6 +194,7 @@ impl DeepseekV41Rank {
                     t,
                     stream,
                 )?;
+                self.mhc_join(stream)?;
                 ops_mhc::hc_collapse_norm_fp16(
                     &OnecatHcCollapseExpandDesc {
                         hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
@@ -322,6 +325,7 @@ impl DeepseekV41Rank {
                 )?;
                 attn_mhc_precomputed = true;
             } else {
+                self.mhc_join(stream)?;
                 ops_mhc::hc_expand_fp32(
                     &OnecatHcCollapseExpandDesc {
                         block_out: self.d_block_out_fp32.as_ptr(),
@@ -343,6 +347,7 @@ impl DeepseekV41Rank {
         // Final collapse + reuse Stage 3's vocab-sharded lm_head -> [B*steps, vocab_local] FP16.
         // Under Track B dynamic widths (`steps < 5`), compact only the needed `steps` rows per seq
         // into `d_block_in` so `lm_head` and persistent Markov skip unused trailing draft slots!
+        self.mhc_join(stream)?;
         ops_mhc::hc_collapse_norm_fp16(
             &OnecatHcCollapseExpandDesc {
                 hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),

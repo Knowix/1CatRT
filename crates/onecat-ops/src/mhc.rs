@@ -71,6 +71,41 @@ pub fn hc_transition_fp32(desc: &OnecatHcTransitionDesc, stream: OnecatStream) -
     Ok(())
 }
 
+/// W15 #1: one part (0 = expand/collapse/projection, 1 = Sinkhorn mixes, 2 = collapse scale) of
+/// the proj80 decode transition (H = 5120, 1 <= M <= 64). Parts 1 + 2 give the same bits as the
+/// fused reduce in [`hc_transition_fp32`]. `Ok(false)` = shape not supported (nothing launched).
+#[inline]
+pub fn hc_transition80_part_fp32(
+    desc: &OnecatHcTransitionDesc,
+    part: i32,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe { ffi::onecat_hc_transition80_part_fp32(desc, part, stream) };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
+}
+
+/// W15 #2: parts 0 + 2 of [`hc_transition80_part_fp32`] in one launch. `tile_counters`: >= 8
+/// zeroed `u32` (left zeroed). `Ok(false)` = shape not supported (nothing launched).
+#[inline]
+pub fn hc_transition80_tail_fp32(
+    desc: &OnecatHcTransitionDesc,
+    tile_counters: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe {
+        ffi::onecat_hc_transition80_tail_fp32(desc, tile_counters.as_typed_mut_ptr::<u32>(), stream)
+    };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
+}
+
 #[inline]
 pub fn comm_ll_ar_mhc_transition_fp32(
     comm: &Comm,

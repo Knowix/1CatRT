@@ -72,4 +72,12 @@ OnecatStatus launch_v41_mhc_transition_proj80(
     bool prev_block_out_fp32, float norm_eps, float hc_eps,
     int32_t sinkhorn_iters, cudaStream_t cu_stream);
 
+// W15 #1 (mla_mhc_split80.cu): v41_mhc_expand_collapse_proj80_h5120_kernel alone.
+OnecatStatus launch_v41_mhc_proj80_only(
+    const void* prev_block_out, float* hidden_inout_fp32,
+    const float* prev_post_fp32, const float* prev_comb_fp32,
+    const float* collapse_pre_fp32, float* collapse_cbuf_fp32,
+    const void* next_fn_weight_fp16, float* ws_mixes_fp32, int32_t num_tokens,
+    bool prev_block_out_fp32, cudaStream_t cu_stream);
+
 }  // namespace onecat::mla_detail

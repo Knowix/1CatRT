@@ -417,6 +417,19 @@ OnecatStatus onecat_hc_transition_fp32(const OnecatHcTransitionDesc* desc,
 OnecatStatus onecat_comm_ll_ar_mhc_transition_fp32(
     OnecatComm comm, const OnecatHcTransitionDesc* desc, OnecatStream stream);
 
+/* W15 #1: proj80 decode transition (H = 5120, 1 <= M <= 64) in parts: 0 = expand/collapse/
+ * projection, 1 = Sinkhorn mixes (out_pre/out_post/out_comb), 2 = collapse scale
+ * (collapse_out_fp16). Parts 1 + 2 are bit-identical to the fused reduce of
+ * onecat_hc_transition_fp32. ONECAT_ERR_UNSUPPORTED outside that shape range. */
+OnecatStatus onecat_hc_transition80_part_fp32(const OnecatHcTransitionDesc* desc,
+                                              int32_t part, OnecatStream stream);
+
+/* W15 #2: parts 0 + 2 of onecat_hc_transition80_part_fp32 in one launch (last CTA of each
+ * 8-token tile writes the collapse output). tile_counters: >= 8 zeroed uint32, left zeroed. */
+OnecatStatus onecat_hc_transition80_tail_fp32(const OnecatHcTransitionDesc* desc,
+                                              uint32_t* tile_counters,
+                                              OnecatStream stream);
+
 OnecatStatus onecat_tensor_aux_capture_fp16(const float* hidden_fp32,
                                             const int32_t* src_tok_indices,
                                             void* out_aux_fp16, int32_t count,

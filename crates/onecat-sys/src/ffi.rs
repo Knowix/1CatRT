@@ -7161,6 +7161,16 @@ unsafe extern "C" {
         desc: *const OnecatHcTransitionDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_hc_transition80_part_fp32(
+        desc: *const OnecatHcTransitionDesc,
+        part: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_hc_transition80_tail_fp32(
+        desc: *const OnecatHcTransitionDesc,
+        tile_counters: *mut u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_tensor_aux_capture_fp16(
         hidden_fp32: *const f32,
         src_tok_indices: *const i32,

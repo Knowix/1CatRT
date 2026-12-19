@@ -1103,6 +1103,33 @@ OnecatStatus launch_v41_mhc_transition_proj80(
       cudaGetLastError(), "onecat_hc_transition_fp32(reduce80_scale)");
 }
 
+
+// W15 #1: the first kernel of launch_v41_mhc_transition_proj80 alone (part 0 of
+// onecat_hc_transition80_part_fp32 in mla_mhc_async80.cu).
+OnecatStatus launch_v41_mhc_proj80_only(
+    const void* prev_block_out, float* hidden_inout_fp32,
+    const float* prev_post_fp32, const float* prev_comb_fp32,
+    const float* collapse_pre_fp32, float* collapse_cbuf_fp32,
+    const void* next_fn_weight_fp16, float* ws_mixes_fp32, int32_t num_tokens,
+    bool prev_block_out_fp32, cudaStream_t cu_stream) {
+  const dim3 g(80u, static_cast<unsigned>((num_tokens + 7) / 8));
+  if (prev_block_out_fp32) {
+    v41_mhc_expand_collapse_proj80_h5120_kernel<true><<<g, 256, 0, cu_stream>>>(
+        prev_block_out, hidden_inout_fp32, prev_post_fp32, prev_comb_fp32,
+        collapse_pre_fp32, collapse_cbuf_fp32,
+        static_cast<const __half*>(next_fn_weight_fp16), ws_mixes_fp32,
+        num_tokens);
+  } else {
+    v41_mhc_expand_collapse_proj80_h5120_kernel<false><<<g, 256, 0, cu_stream>>>(
+        prev_block_out, hidden_inout_fp32, prev_post_fp32, prev_comb_fp32,
+        collapse_pre_fp32, collapse_cbuf_fp32,
+        static_cast<const __half*>(next_fn_weight_fp16), ws_mixes_fp32,
+        num_tokens);
+  }
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "launch_v41_mhc_proj80_only");
+}
+
 }  // namespace onecat::mla_detail
 
 // ============================================================================
