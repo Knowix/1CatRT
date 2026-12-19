@@ -24,6 +24,17 @@ pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
 pub(super) const DSV41_WIN_RING_LEN: i32 = 144;
 pub(super) const DSV41_CAND_SOURCE_LAYER: usize = 20;
 pub(super) const DSV41_CAND_TOPK_BLOCKS: i32 = 2048;
+/// Candidate-block pruning (Layer 20 -> Layers 24/28/32/36, indexer "Mode B") is on for a layer whose compressed KV
+/// length (`dsv41_max_comp_len`) exceeds this. Shared with the decode-graph capture cap so the two cannot drift.
+pub(super) const DSV41_CAND_PRUNE_MIN_COMP: i32 = 16_384;
+/// Decode/verify CUDA-graph capture KV length cap. The graph is captured with `max_kv_len` = this (not MAX_CONTEXT),
+/// so a captured step runs indexer Mode A exactly as eager does at <= 16,384 tokens; a longer step fails the engine's
+/// `kv_len <= graph_max_kv_len` bucket check and runs eager (Mode B there, as eager always did). Equal to the prune
+/// threshold because the pruning layers and the candidate source compress 1:1 (`cand_order_tests`).
+pub(super) const DSV41_GRAPH_MAX_KV_LEN: usize = DSV41_CAND_PRUNE_MIN_COMP as usize;
+/// `ONECAT_MLA_TOPK_FLAG_DETERMINISTIC` (`csrc/sm70/include/onecat/ops_attention_mla.h`), set by
+/// `ONECAT_DSV41_DETERMINISTIC_TOPK=1`.
+pub(super) const DSV41_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 /// Dynamic VRAM-proportional prefix-snapshot bounds for DeepSeek-V4.1 (SGLang
 /// `--swa-full-tokens-ratio` style). Scales up to the balanced 2,048-slot tier on PP4 V100-32GB
 /// so heavy multi-turn Agent workloads retain hundreds of active endpoints + forks without
@@ -257,6 +268,33 @@ pub(super) fn dsv41_is_index_source(layer: usize) -> bool {
 #[inline]
 pub(super) fn dsv41_uses_cand_pruning(layer: usize) -> bool {
     matches!(layer, 24 | 28 | 32 | 36)
+}
+
+/// Compressed KV length the indexer sizes a step for (`run_mla_indexer_dcp`).
+#[inline]
+pub(super) fn dsv41_max_comp_len(max_kv_len: i32, ratio: i32, max_pages_cap: i32) -> i32 {
+    ((max_kv_len + ratio - 1) / ratio).min(max_pages_cap).max(1)
+}
+
+/// Whether the indexer runs candidate-block pruning (Mode B) for a step of this compressed length.
+#[inline]
+pub(super) fn dsv41_cand_prune_active(max_comp_len: i32) -> bool {
+    max_comp_len > DSV41_CAND_PRUNE_MIN_COMP
+}
+
+/// KV length the decode/verify graphs are captured at (`DSV41_GRAPH_MAX_KV_LEN`, at most MAX_CONTEXT).
+#[inline]
+pub(super) fn dsv41_graph_max_kv_len(max_context: usize) -> usize {
+    max_context.min(DSV41_GRAPH_MAX_KV_LEN)
+}
+
+/// `sort_ascending` of the Layer-20 candidate-block merge. The unsorted merge (decode and other rows <= 80) hands out
+/// output slots by warp `atomicAdd`, so the candidate ORDER follows warp timing; Layers 24/28/32/36 break fp16 score
+/// ties by candidate column, so that order reaches the top-512. With the deterministic top-k flag the merge sorts the
+/// candidates ascending (same set, fixed order). Flag off: 0, unchanged.
+#[inline]
+pub(super) fn dsv41_cand_merge_sort_ascending(idx_topk_flags: i32) -> i32 {
+    i32::from(idx_topk_flags & DSV41_TOPK_FLAG_DETERMINISTIC != 0)
 }
 
 #[inline]
