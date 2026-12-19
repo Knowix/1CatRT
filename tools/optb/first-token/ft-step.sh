@@ -56,6 +56,7 @@ B=${FT_BENCH:-$HOME/ai-lab/bench/2026-12-18-optb/m3/first-token}; W=${FT_WT:-$(c
 O=${FT_STEPS_DIR:-$B/steps}/$NAME; mkdir -p $O; LOG=$O/step.log; : > $LOG
 say(){ echo "[$(date -u +%FT%T.%2NZ)] $*" | tee -a $LOG; }
 export CUDA_DEVICE_ORDER=PCI_BUS_ID NCCL_P2P_DISABLE=1 NCCL_DEBUG=INFO
+DENY0=${ONECAT_HIER_TP4_DENY:-}   # the caller's M1 deny list, read before it is unset (the gather arm refuses on it)
 unset ONECAT_HIER_TP4_EXACT ONECAT_HIER_TP4_DENY
 ARM=${OPTB_HIER_ARM:-flat}; CAP=0; WANT_L2=""
 case $ARM in
@@ -74,7 +75,7 @@ case $GARM in
   *) say "REFUSED: OPTB_GATHER_ARM=$GARM (host | p2p | flat | unset)"; exit 2 ;;
 esac
 if [ "$GARM" != flat ]; then
-  [ -n "${ONECAT_HIER_TP4_DENY:-}" ] && { say "REFUSED: gather arm $GARM with ONECAT_HIER_TP4_DENY=$ONECAT_HIER_TP4_DENY set (the M1 deny list turns the path off; not overridden here)"; exit 2; }
+  [ -n "$DENY0" ] && { say "REFUSED: gather arm $GARM with ONECAT_HIER_TP4_DENY=$DENY0 set (the M1 deny list turns the path off; not overridden here)"; exit 2; }
   if [ -n "${FT_GATHER_CAP_S:-}" ]; then
     [[ $FT_GATHER_CAP_S =~ ^[1-9][0-9]*$ ]] || { say "REFUSED: FT_GATHER_CAP_S=$FT_GATHER_CAP_S (positive integer seconds)"; exit 2; }
     [ "$FT_GATHER_CAP_S" -lt "$GCAP" ] && GCAP=$FT_GATHER_CAP_S
