@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: Apache-2.0
+// Manual 4-GPU correctness + latency harness for the TP4 AllReduce on PCIe
+// two-switch V100 boxes: flat host-mapped path vs switch-aware hierarchical
+// path (level 2 via pinned host RAM or direct cross-switch P2P).
+// NOT a CTest. Run it only under the lab GPU lock with AER watching (see the
+// run script next to the bench results). Uses only the public C ABI plus the
+// stream handle layout from runtime/internal.hpp.
+//
+// usage: bench_hier_tp4 MODE DTYPE BYTES ITERS CHECK NEG [K] [INPLACE]
+//   MODE    flat | auto | host | p2p | auto-fast | host-fast | p2p-fast | null
+//           (-fast = FP16 pair partials; default FP32 partials; null = timer only)
+//   DTYPE   f16 | f32        BYTES  payload bytes per rank (<= 96 KiB f16)
+//   ITERS   total all-reduces (rounded up to a multiple of K)
+//   CHECK   1 = fresh inputs every call, exact device check of every element of
+//               every call, per-call output hash compared across the 4 ranks,
+//               CPU reference of the last call of every chunk
+//           0 = latency only (static inputs, timer kernel after every call)
+//   NEG     1 = negative control (rank 1 corrupts one input every 64th call;
+//               the run must report wrong > 0)
+//   K       all-reduces per CUDA graph (default 100)   INPLACE  1 (default) / 0
+// exit: 0 ok, 4 mode not active, 5 wrong data, 6 timeout/abort, 7 negative
+//       control not detected, 9 new uncorrectable AER, 2 bad args, 3 CUDA/API error
+#include "onecat/comm.h"
+#include "onecat/runtime.h"
+#include "onecat/types.h"
+#include "runtime/internal.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <thread>
+#include <vector>
+
+typedef unsigned long long u64;
+#define CK(x)                                                                         \
+  do {                                                                                \
+    cudaError_t e_ = (x);                                                             \
+    if (e_ != cudaSuccess) {                                                          \
+      std::fprintf(stderr, "CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, \
+                   __LINE__);                                                         \
+      _exit(3);                                                                       \
+    }                                                                                 \
+  } while (0)
+#define OK(x)                                                                          \
+  do {                                                                                 \
+    OnecatStatus s_ = (x);                                                             \
+    if (s_ != ONECAT_OK) {                                                             \
+      std::fprintf(stderr, "onecat error %d (%s) at %s:%d\n", (int)s_, onecat_last_error(), \
+                   __FILE__, __LINE__);                                                \
+      _exit(3);                                                                        \
+    }                                                                                  \
+  } while (0)
+
+static const int kRing = 1 << 20;  // per-call hash history (covers 1M calls)
+static const int kTsn = 1 << 20;
+
+struct Ref {  // reduction order: (x[a0] + x[a1]) + (x[b0] + x[b1]) in FP32
+  int a0, a1, b0, b1;
+  int fast;  // FP16-rounded pair partials
+};
+
+__host__ __device__ inline uint32_t mix32(uint32_t x) {
+  x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+  return x;
+}
+__host__ __device__ inline uint32_t gen_bits(int f32, int r, uint32_t i, uint32_t s) {
+  const uint32_t h = mix32(i * 0x9E3779B1u ^ mix32(s * 4u + (uint32_t)r + 0x1234567u));
+  if ((h & 63u) == 0u) return 0u;
+  const uint32_t sign = (h >> 6) & 1u;
+  if (f32) return (sign << 31) | ((117u + (h >> 7) % 14u) << 23) | (mix32(h) & 0x7FFFFFu);
+  return (sign << 15) | ((9u + (h >> 7) % 10u) << 10) | ((h >> 11) & 0x3FFu);
+}
+__host__ __device__ inline float bits_f(int f32, uint32_t b) {
+  if (f32) { float f; memcpy(&f, &b, 4); return f; }
+  return __half2float(__ushort_as_half((unsigned short)b));
+}
+__host__ __device__ inline uint32_t f_bits(int f32, float f) {
+  if (f32) { uint32_t b; memcpy(&b, &f, 4); return b; }
+  return (uint32_t)__half_as_ushort(__float2half_rn(f));
+}
+__host__ __device__ inline uint32_t input_bits(int f32, int r, uint32_t i, uint32_t s, int neg) {
+  uint32_t b = gen_bits(f32, r, i, s);
+  if (neg && r == 1 && i == 2u && (s & 63u) == 7u) b = f_bits(f32, bits_f(f32, b) + 1.0f);
+  return b;
+}
+__host__ __device__ inline uint32_t ref_bits(int f32, uint32_t i, uint32_t s, Ref q) {
+  float x[4];
+  for (int r = 0; r < 4; ++r) x[r] = bits_f(f32, gen_bits(f32, r, i, s));
+  float a = x[q.a0] + x[q.a1];
+  float b = x[q.b0] + x[q.b1];
+  if (q.fast && !f32) {
+    a = __half2float(__float2half_rn(a));
+    b = __half2float(__float2half_rn(b));
+  }
+  return f_bits(f32, a + b);
+}
+__host__ __device__ inline uint32_t load_bits(int f32, const void* p, int i) {
+  return f32 ? ((const uint32_t*)p)[i] : (uint32_t)((const uint16_t*)p)[i];
+}
+
+__global__ void gen_k(void* in, int n, int f32, int r, const unsigned* ctr, int k, int neg,
+                      u64* hash) {
+  const uint32_t s = *ctr + (unsigned)k;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i == 0) hash[s % kRing] = 0ull;
+  if (i >= n) return;
+  const uint32_t b = input_bits(f32, r, (uint32_t)i, s, neg);
+  if (f32) ((uint32_t*)in)[i] = b; else ((uint16_t*)in)[i] = (uint16_t)b;
+}
+__global__ void check_k(const void* out, int n, int f32, const unsigned* ctr, int k, Ref q,
+                        u64* bad, u64* hash) {
+  const uint32_t s = *ctr + (unsigned)k;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const uint32_t got = load_bits(f32, out, i);
+  if (got != ref_bits(f32, (uint32_t)i, s, q)) atomicAdd(bad, 1ull);
+  atomicAdd(hash + (s % kRing), (u64)mix32(got ^ mix32((uint32_t)i + 77u)) << 1 | 1ull);
+}
+__global__ void ts_k(u64* ts, const unsigned* ctr, int k) {
+  u64 t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  ts[(*ctr + (unsigned)k) % kTsn] = t;
+}
+__global__ void inc_k(unsigned* c, int k) { *c += (unsigned)k; }
+
+// ---- AER watch (same device list as the 2026-12-17 cross-switch test) ----
+static std::vector<std::string> g_bdf = {
+    "0000:00:01.3", "0000:02:00.0", "0000:03:00.0", "0000:03:08.0", "0000:04:00.0", "0000:05:00.0",
+    "0000:00:03.1", "0000:08:00.0", "0000:09:00.0", "0000:09:08.0", "0000:0a:00.0", "0000:0b:00.0"};
+static long aer1(const std::string& d, const char* f) {
+  FILE* h = std::fopen(("/sys/bus/pci/devices/" + d + "/" + f).c_str(), "r");
+  if (!h) return 0;
+  char key[64];
+  long v, r = 0;
+  while (std::fscanf(h, "%63s %ld", key, &v) == 2) if (!std::strncmp(key, "TOTAL", 5)) r = v;
+  std::fclose(h);
+  return r;
+}
+static long aer_unc() {
+  long s = 0;
+  for (auto& d : g_bdf) s += aer1(d, "aer_dev_nonfatal") + aer1(d, "aer_dev_fatal");
+  return s;
+}
+static std::vector<long> aer_cor() {
+  std::vector<long> v;
+  for (auto& d : g_bdf) v.push_back(aer1(d, "aer_dev_correctable"));
+  return v;
+}
+
+int main(int argc, char** argv) {
+  setvbuf(stdout, nullptr, _IOLBF, 0);
+  if (argc < 7) {
+    std::fprintf(stderr, "usage: %s MODE DTYPE BYTES ITERS CHECK NEG [K] [INPLACE]\n", argv[0]);
+    return 2;
+  }
+  const std::string mode = argv[1];
+  const int f32 = std::string(argv[2]) == "f32";
+  const long bytes = std::atol(argv[3]);
+  const long iters = std::atol(argv[4]);
+  const int check = std::atoi(argv[5]);
+  const int neg = std::atoi(argv[6]);
+  const int K = argc > 7 ? std::atoi(argv[7]) : 100;
+  const int inplace = argc > 8 ? std::atoi(argv[8]) : 1;
+  const int esz = f32 ? 4 : 2;
+  const int n = (int)(bytes / esz);
+  const bool is_null = mode == "null";
+  const bool fast = mode.size() > 5 && mode.substr(mode.size() - 5) == "-fast";
+  const std::string base = fast ? mode.substr(0, mode.size() - 5) : mode;
+  if (n <= 0 || bytes % esz || K <= 0 || iters <= 0 || n > 49152 ||
+      (base != "flat" && base != "auto" && base != "host" && base != "p2p" && !is_null)) {
+    std::fprintf(stderr, "bad args\n");
+    return 2;
+  }
+  setenv("ONECAT_HIER_TP4", (base == "flat" || is_null) ? "off" : base.c_str(), 1);
+  setenv("ONECAT_HIER_TP4_EXACT", fast ? "0" : "1", 1);
+  const long unc0 = aer_unc();
+  const std::vector<long> cor0 = aer_cor();
+  auto aer_report = [&]() -> long {
+    const long u = aer_unc() - unc0;
+    const std::vector<long> c = aer_cor();
+    std::string s;
+    for (size_t i = 0; i < g_bdf.size(); ++i)
+      if (c[i] != cor0[i]) s += " " + g_bdf[i].substr(5) + "+" + std::to_string(c[i] - cor0[i]);
+    std::printf("  aer: uncorrectable +%ld, corrected%s\n", u, s.empty() ? " +0" : s.c_str());
+    return u;
+  };
+
+  const int W = 4;
+  OnecatSession sess[W];
+  OnecatComm comm[W];
+  for (int r = 0; r < W; ++r) OK(onecat_session_create(r, &sess[r]));
+  OK(onecat_comm_create_local_p2p(sess, W, comm));
+  int32_t hmode[W], hexact[W], hpos[W];
+  uint32_t habort[W];
+  for (int r = 0; r < W; ++r)
+    OK(onecat_comm_hier_status(comm[r], &hmode[r], &hexact[r], &hpos[r], &habort[r]));
+  const bool want_hier = !(base == "flat" || is_null);
+  for (int r = 0; r < W; ++r) {
+    if ((hmode[r] != 0) != want_hier || (want_hier && base == "host" && hmode[r] != 1) ||
+        (want_hier && base == "p2p" && hmode[r] != 2) || (want_hier && hexact[r] != !fast)) {
+      std::printf("mode %s not active on rank %d (status mode=%d exact=%d)\n", mode.c_str(), r,
+                  hmode[r], hexact[r]);
+      return 4;
+    }
+  }
+  Ref q{0, 2, 1, 3, 0};  // flat host-mapped one-shot order: (r0 + r2) + (r1 + r3)
+  if (want_hier) {
+    int at[4];
+    for (int r = 0; r < W; ++r) at[hpos[r]] = r;
+    q = Ref{at[0], at[1], at[2], at[3], fast ? 1 : 0};
+  }
+  std::printf("# mode=%s hier_mode=%d exact=%d pairs=(%d,%d)+(%d,%d) dtype=%s n=%d K=%d inplace=%d\n",
+              mode.c_str(), hmode[0], hexact[0], q.a0, q.a1, q.b0, q.b1, f32 ? "f32" : "f16", n,
+              K, inplace);
+
+  struct Rank {
+    cudaStream_t st;
+    OnecatStream ost;
+    void *in, *out;
+    unsigned* ctr;
+    u64 *bad, *hash, *ts;
+    cudaGraphExec_t g;
+  } R[W];
+  const int gb = (n + 255) / 256;
+  for (int r = 0; r < W; ++r) {
+    CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+    Rank& x = R[r];
+    OK(onecat_stream_create(sess[r], 0, &x.ost));
+    x.st = reinterpret_cast<OnecatStreamImpl*>(x.ost)->stream;
+    CK(cudaMalloc(&x.in, (size_t)n * esz));
+    x.out = x.in;
+    if (!inplace || !check) CK(cudaMalloc(&x.out, (size_t)n * esz));
+    CK(cudaMalloc(&x.ctr, 4)); CK(cudaMemset(x.ctr, 0, 4));
+    CK(cudaMalloc(&x.bad, 8)); CK(cudaMemset(x.bad, 0, 8));
+    CK(cudaMalloc(&x.hash, (size_t)kRing * 8)); CK(cudaMemset(x.hash, 0, (size_t)kRing * 8));
+    CK(cudaMalloc(&x.ts, (size_t)kTsn * 8)); CK(cudaMemset(x.ts, 0, (size_t)kTsn * 8));
+    if (!check) gen_k<<<gb, 256, 0, x.st>>>(x.in, n, f32, r, x.ctr, 0, 0, x.hash);
+    CK(cudaStreamSynchronize(x.st));
+    CK(cudaStreamBeginCapture(x.st, cudaStreamCaptureModeThreadLocal));
+    for (int k = 0; k < K; ++k) {
+      if (check) gen_k<<<gb, 256, 0, x.st>>>(x.in, n, f32, r, x.ctr, k, neg, x.hash);
+      if (!is_null)
+        OK(onecat_comm_all_reduce(comm[r], x.in, x.out, (size_t)n,
+                                  f32 ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, x.ost));
+      if (check) check_k<<<gb, 256, 0, x.st>>>(x.out, n, f32, x.ctr, k, q, x.bad, x.hash);
+      else ts_k<<<1, 1, 0, x.st>>>(x.ts, x.ctr, k);
+    }
+    inc_k<<<1, 1, 0, x.st>>>(x.ctr, K);
+    cudaGraph_t gr;
+    CK(cudaStreamEndCapture(x.st, &gr));
+    CK(cudaGraphInstantiate(&x.g, gr, 0));
+    CK(cudaGraphDestroy(gr));
+  }
+
+  const long replays = (iters + K - 1) / K;
+  const int chunk = (int)std::max(1L, std::min(replays, 2000L / K));
+  std::atomic<int> arrived(0), stop(0);
+  std::atomic<long> done(0);
+  long cpu_bad = 0, hash_bad = 0, cpu_checked = 0;
+  std::vector<std::vector<uint32_t>> last(W, std::vector<uint32_t>(n));
+  std::vector<std::vector<u64>> hcopy(W);
+  std::chrono::steady_clock::time_point t0, t1;
+  auto barrier = [&](int& gen) {
+    const int g = ++gen;
+    arrived++;
+    while (arrived.load() < g * W) std::this_thread::yield();
+  };
+  std::vector<std::thread> th;
+  for (int r = 0; r < W; ++r) {
+    th.emplace_back([&, r] {
+      CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+      Rank& x = R[r];
+      int gen = 0;
+      CK(cudaGraphLaunch(x.g, x.st));  // warm-up replay (calls 0..K-1)
+      CK(cudaStreamSynchronize(x.st));
+      barrier(gen);
+      if (r == 0) t0 = std::chrono::steady_clock::now();
+      for (long rp = 0; rp < replays; rp += chunk) {
+        const long qn = std::min<long>(chunk, replays - rp);
+        for (long j = 0; j < qn; ++j) CK(cudaGraphLaunch(x.g, x.st));
+        CK(cudaStreamSynchronize(x.st));
+        const long s_lo = (rp + 1) * K, s_hi = (rp + 1 + qn) * K;  // calls in this chunk
+        if (check) {
+          std::vector<uint16_t> h16;
+          if (f32) {
+            CK(cudaMemcpy(last[r].data(), x.out, (size_t)n * 4, cudaMemcpyDeviceToHost));
+          } else {
+            h16.resize(n);
+            CK(cudaMemcpy(h16.data(), x.out, (size_t)n * 2, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < n; ++i) last[r][i] = h16[i];
+          }
+          hcopy[r].resize(s_hi - s_lo);
+          const long lo = s_lo % kRing, cnt = s_hi - s_lo, first = std::min(cnt, kRing - lo);
+          CK(cudaMemcpy(hcopy[r].data(), x.hash + lo, first * 8, cudaMemcpyDeviceToHost));
+          if (cnt > first)
+            CK(cudaMemcpy(hcopy[r].data() + first, x.hash, (cnt - first) * 8,
+                          cudaMemcpyDeviceToHost));
+        }
+        barrier(gen);
+        if (r == 0) {
+          for (int p = 0; p < W; ++p) {
+            int32_t a, b, c;
+            uint32_t ab = 0;
+            OK(onecat_comm_hier_status(comm[p], &a, &b, &c, &ab));
+            if (ab) stop = 6;
+          }
+          if (check) {
+            for (long s = s_lo; s < s_hi; ++s)
+              for (int p = 1; p < W; ++p) hash_bad += hcopy[p][s - s_lo] != hcopy[0][s - s_lo];
+            const uint32_t s_last = (uint32_t)(s_hi - 1);
+            for (int i = 0; i < n; ++i) {
+              const uint32_t want = ref_bits(f32, (uint32_t)i, s_last, q);
+              for (int p = 0; p < W; ++p) cpu_bad += last[p][i] != want;
+            }
+            cpu_checked++;
+          }
+          if (aer_unc() != unc0) stop = 9;
+          done = rp + qn;
+        }
+        barrier(gen);
+        if (stop.load()) break;
+      }
+      if (r == 0) t1 = std::chrono::steady_clock::now();
+    });
+  }
+  for (auto& t : th) t.join();
+  const double el = std::chrono::duration<double>(t1 - t0).count();
+  const long calls = done.load() * K;
+
+  u64 bad = 0;
+  double mean = 0, p50 = 0, p99 = 0, mx = 0;
+  for (int r = 0; r < W; ++r) {
+    CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+    u64 b = 0;
+    CK(cudaMemcpy(&b, R[r].bad, 8, cudaMemcpyDeviceToHost));
+    bad += b;
+    if (!check && (done.load() + 1) * K <= kTsn) {
+      const size_t tot = (size_t)(done.load() + 1) * K;
+      std::vector<u64> t(tot);
+      CK(cudaMemcpy(t.data(), R[r].ts, tot * 8, cudaMemcpyDeviceToHost));
+      std::vector<double> d;
+      double s = 0;
+      for (size_t k = K; k < tot; ++k)
+        if (k % K != 0) {  // same replay, consecutive calls
+          const double v = (double)(long long)(t[k] - t[k - 1]) / 1e3;
+          d.push_back(v);
+          s += v;
+        }
+      if (!d.empty()) {
+        std::sort(d.begin(), d.end());
+        mean = std::max(mean, s / d.size());
+        p50 = std::max(p50, d[d.size() / 2]);
+        p99 = std::max(p99, d[d.size() * 99 / 100]);
+        mx = std::max(mx, d.back());
+      }
+    }
+  }
+  uint32_t aborted = 0;
+  for (int r = 0; r < W; ++r) {
+    int32_t a, b, c;
+    uint32_t ab = 0;
+    OK(onecat_comm_hier_status(comm[r], &a, &b, &c, &ab));
+    aborted |= ab;
+  }
+  std::printf(
+      "%-9s %s %6ld B: %s mean %.2f p50 %.2f p99 %.2f max %.1f us | wall/call %.2f us | calls %ld | "
+      "wrong %llu | hash-mismatch %ld | cpu-ref %ld wrong in %ld checks%s%s%s\n",
+      mode.c_str(), f32 ? "f32" : "f16", bytes, check ? "(check run, no timer)" : "in-graph",
+      mean, p50, p99, mx, calls ? el * 1e6 / (double)calls : 0.0, calls, bad, hash_bad, cpu_bad,
+      cpu_checked, aborted ? " ABORTED(spin timeout)" : "",
+      stop.load() == 9 ? " STOPPED(new uncorrectable AER)" : "",
+      neg ? " (negative control: wrong must be > 0)" : "");
+  const long unc = aer_report();
+  for (int r = 0; r < W; ++r) onecat_comm_destroy(comm[r]);
+  if (unc || stop.load() == 9) { std::printf("ABORT: new uncorrectable PCIe error\n"); return 9; }
+  if (aborted) return 6;
+  if (neg) return bad ? 0 : 7;
+  return (bad || hash_bad || cpu_bad) ? 5 : 0;
+}

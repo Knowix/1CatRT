@@ -872,6 +872,19 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
         self);
   }
 
+  // Hierarchical TP4 (PCIe two-switch boxes): switch-aware AR, then the
+  // standalone residual + RMSNorm kernel.
+  if (g.hier.mode != HierTp4Mode::OFF && total_elems <= kHierMaxElems) {
+    const OnecatStatus hs = hier_tp4_all_reduce(
+        comm, hidden_inout, hidden_inout, total_elems, ONECAT_DTYPE_FP16, stream);
+    if (hs == ONECAT_OK) {
+      return launch_rms_norm_residual_fp16(
+          comm->device_id, hidden_inout, residual_inout, norm_weight, eps,
+          gemma_style, num_tokens, hidden_size, stream);
+    }
+    if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
+  }
+
   // Fast path 2: Barrier-based fused P2P AR+Residual+RMSNorm (<= 16 CTAs so all
   // CTAs stay simultaneously resident even inside 16-SM Restricted Green Contexts).
   if (g.has_device_comm() && num_tokens <= 16 &&

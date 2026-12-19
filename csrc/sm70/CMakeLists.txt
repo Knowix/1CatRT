@@ -130,6 +130,18 @@ function(onecat_add_test_if_exists target_name base_relpath)
   endif()
 endfunction()
 
+# Manual 4-GPU hierarchical TP4 AllReduce harness (not a CTest: needs four
+# PCIe-switch V100s, the lab GPU lock and AER watch; see its header).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_tp4.cu")
+  add_executable(bench_hier_tp4 "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_tp4.cu")
+  target_include_directories(bench_hier_tp4 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_hier_tp4 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(bench_hier_tp4 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_hier_tp4 PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
