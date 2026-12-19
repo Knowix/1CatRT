@@ -364,6 +364,7 @@ impl DeepseekV41Rank {
         let t0 = std::time::Instant::now();
         self.spec_phase_start();
         let phys = self.spec_mut()?.slots.begin_round(round)?;
+        self.spec_engram_prewarm(&round.last_accepted_tokens, &phys);
 
         // Draft graph: meta of the real sequences padded with dummy ones, drafts back to the host.
         self.dspark_stage_draft_meta(
@@ -388,8 +389,7 @@ impl DeepseekV41Rank {
 
         // Verify graph: the step padded to `bucket * (K+1)` rows (Engram rows on the host).
         let step = build_verify_step(round, &drafts, &phys)?;
-        self.vram_rt.before_step(step.num_tokens);
-        self.prepare_verify_replay(sess, &step, bucket, k1, stream)?;
+        self.spec_verify_upload(sess, &step, bucket, k1, stream)?;
         self.spec_phase(Phase::HostMid, true);
         graph_cache.launch(
             spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, k, max_k),

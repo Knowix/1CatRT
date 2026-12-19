@@ -42,6 +42,7 @@ mod route_log;
 mod spec;
 mod spec_graph;
 mod spec_phase;
+mod spec_prefetch;
 mod stage_graph;
 mod types;
 mod verify;

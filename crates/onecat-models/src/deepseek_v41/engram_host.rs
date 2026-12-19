@@ -592,6 +592,67 @@ impl SharedEngramHost {
     }
 }
 
+impl SharedEngramHost {
+    /// Rows of `tokens[s]` as the first token of the next step on state slot `slots[s]`, from
+    /// the slot's committed history: the spec verify's row 0 (the last accepted token). Read-only;
+    /// slots out of range are skipped.
+    pub(super) fn first_row_ids(&self, slots: &[i32], tokens: &[i32]) -> Vec<u64> {
+        let Ok(guard) = self.cache.lock() else {
+            return Vec::new();
+        };
+        let mut ids = Vec::with_capacity(tokens.len() * DSV41_ENGRAM_HEADS);
+        for (&slot, &tid) in slots.iter().zip(tokens) {
+            if slot < 0 || (slot as usize) >= guard.histories.len() {
+                continue;
+            }
+            let c = match usize::try_from(tid) {
+                Ok(t) if t < self.token_map.len() => i64::from(self.token_map[t]),
+                _ => self.pad_compressed,
+            };
+            let mut out = [0u64; DSV41_ENGRAM_HEADS];
+            engram_row_ids(
+                &[c],
+                guard.histories[slot as usize],
+                self.pad_compressed,
+                &self.multipliers,
+                &self.primes,
+                &self.offsets,
+                &mut out,
+            );
+            ids.extend_from_slice(&out);
+        }
+        ids
+    }
+
+    /// `ONECAT_DSV41_SPEC_ENGRAM_PREFETCH=1`: warms the RAM row cache with [`Self::first_row_ids`]
+    /// on the pread pool and returns at once. Only the cache changes (exact rows read from the
+    /// table); no ticket, history or step row is touched, so a step's rows are the same bytes.
+    pub(super) fn prewarm_first_rows(&self, slots: &[i32], tokens: &[i32]) {
+        let ids = self.first_row_ids(slots, tokens);
+        if ids.is_empty() {
+            return;
+        }
+        let pool = Arc::clone(&self.pread_pool);
+        let (ram_cache, ram_pool) = (Arc::clone(&self.ram_cache), Arc::clone(&self.ram_pool));
+        let rows = Arc::clone(&self.rows);
+        self.pread_pool.spawn(move || {
+            let _ = warm_engram_rows(&pool, &ram_cache, &ram_pool, &rows, &ids);
+        });
+    }
+}
+
+/// Reads `ids` through the cached fill into a scratch buffer: disk-read rows land in the RAM cache.
+pub(super) fn warm_engram_rows(
+    pool: &EngramPreadPool,
+    ram_cache: &Mutex<EngramRowRamCache>,
+    ram_pool: &EngramRamPool,
+    rows: &EngramRows,
+    ids: &[u64],
+) -> Result<()> {
+    let mut scratch = vec![0u8; ids.len() * rows.row_bytes()];
+    fill_engram_rows_cached(pool, ram_cache, ram_pool, rows, ids, &mut scratch)
+}
+
 /// `unlock_before_copy` (ONECAT_DSV41_HOSTGAP=1): clone the ready payload (an `Arc`) and release the ticket lock
 /// before the H2D copy, so the TP ranks sharing one ticket upload in parallel instead of one after another.
 pub(super) fn wait_engram_ticket_and_upload(
