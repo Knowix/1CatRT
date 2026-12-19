@@ -371,6 +371,26 @@ OnecatStatus onecat_moe_exl3_forward(OnecatSession sess,
                                      const OnecatMoeExl3Desc* desc,
                                      OnecatStream stream);
 
+// decode2 path (opt-in, kernels/moe/moe_exl3_v2.cu): bit-identical output to
+// onecat_moe_exl3_forward at the same ksplit (class-uniform lanes, constant
+// window offsets). Same workspace (onecat_moe_exl3_workspace_size); hidden
+// and intermediate multiples of 128. expert_map (optional, [E_global]):
+// expert_ids are global router ids, mapped in-kernel to local ids (-1 =
+// other rank). flags: ONECAT_MOE_EXL3_F2_GROUP decodes each expert once for
+// up to 8 of its slots (same bits as per-slot; used when 1 < slots <= 256).
+#define ONECAT_MOE_EXL3_F2_GROUP 1
+OnecatStatus onecat_moe_exl3_forward2(OnecatSession sess,
+                                      const OnecatMoeExl3Desc* desc,
+                                      const int32_t* expert_map, int32_t flags,
+                                      OnecatStream stream);
+// Gemv of the decode2 path (tests / benchmarks): x in decode2 pair-permuted
+// order per 16-element k-tile (half2 pairs 0,4,1,5,2,6,3,7); n multiple of
+// 128; per-slot mode only (group_expert must be NULL); flags as above.
+OnecatStatus onecat_moe_exl3_gemv2(OnecatSession sess,
+                                   const OnecatMoeExl3GemvDesc* desc,
+                                   const int32_t* expert_map, int32_t flags,
+                                   OnecatStream stream);
+
 // ---- Wave-2.2.1 Native NVFP4 Skinny & Grouped MoE (Decode + Prefill) ----
 typedef struct OnecatMoeNvfp4PrepackDesc {
   const void* raw_codes;   // [num_experts, n_rows, k_cols/2] uint8 RAW E2M1
