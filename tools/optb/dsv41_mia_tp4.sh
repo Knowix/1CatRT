@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 # Mia EXL3 DeepSeek-V4.1-Flash-1214 on 4x V100-32GB: TP4, no PP (V2's MLA decode kernel takes 16 query
 # heads per rank, so DeepSeek-V4.1 runs at TP4 only). Attention / dense / norms TP4 as on main; routed EXL3
-# experts whole per GPU (EP4, LPT by bytes, ~96 per GPU per layer), summed by the existing TP all-reduce;
-# dense INT8-QPN8; Engram from the sidecar (Q5_K rows, cache 2^24 per layer). One process, GPUs 0-3.
+# experts whole per GPU (EP4, LPT by bytes, 96 per GPU per layer), summed by the existing TP all-reduce;
+# dense FP8_BLOCK32 (RULES.md DECISION; indexer.wq_b / compressor / indexer.wk stay FP16); Engram from the sidecar (Q5_K rows, cache 2^24 per layer). One process, GPUs 0-3.
 #
 #   dsv41_mia_tp4.sh plan          CPU only: metadata + per-GPU allocation plan (dsv41_exl3_plan), no GPU touched
 #   dsv41_mia_tp4.sh check         CPU only: download / sidecar / binaries / gate status
 #   dsv41_mia_tp4.sh pack          CPU only: build the TP4 aux pack (raw tensors only; EXL3 stays in place)
 #   dsv41_mia_tp4.sh first-token   GPU: `onecat bench`, short prompt, 16 greedy tokens, then exit
 #   dsv41_mia_tp4.sh serve         GPU: OpenAI server on $HOST:$PORT (foreground)
+#
+# DENSE_SOURCE=mia (default: Mia EXL3 dense -> FP16 -> FP8_BLOCK32) | official (option X: the official FP8 dense
+# tensors from $OFFICIAL_DENSE_DIR, the EXL3 hook only fills what option X does not cover, e.g. lm_head).
+# A/B at first token: run first-token once per source.
 #
 # GPU modes refuse to start unless OPTB_GPU_GATE=APPROVED and some process already holds ~/ai-lab/optb/gpu.lock.
 # They take no lock themselves: run them under the eval harness, which holds the lock, waits for idle GPUs and does
@@ -29,9 +33,11 @@ HEADERS=${HEADERS:-$HOME/ai-lab/bench/2026-12-18-optb/m3/mia-meta}
 LOGDIR=${LOGDIR:-$HOME/ai-lab/bench/2026-12-18-optb/m3/integ/runs}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8095}
-MAX_CONTEXT=${MAX_CONTEXT:-16384}
+MAX_CONTEXT=${MAX_CONTEXT:-16384}   # first runs: 16K (coordinator); raise after the VRAM peak is measured
 MAX_CONC=${MAX_CONC:-1}
-PREFILL_CHUNK=${PREFILL_CHUNK:-2048}
+PREFILL_CHUNK=${PREFILL_CHUNK:-512}     # GATE 2: first runs use 512
+DENSE_SOURCE=${DENSE_SOURCE:-mia}
+OFFICIAL_DENSE_DIR=${OFFICIAL_DENSE_DIR:-/srv/models/DeepSeek-V4.1-Flash-1214/official-dense}
 GMU=${GMU:-0.94}   # 0.94 x 32,510 MiB ~= 30,560 MiB <= the 30,720 MiB bar; THEORETICAL, check at first load
 
 # ---- engine environment ----
@@ -40,16 +46,24 @@ export ONECAT_EXL3_DIR=$MIA
 export ONECAT_EXL3_EXPERT_SPLIT=ep
 export ONECAT_EXL3_KSPLIT=${ONECAT_EXL3_KSPLIT:-1}
 export ONECAT_EXL3_MOE_TOKEN_CHUNK=${ONECAT_EXL3_MOE_TOKEN_CHUNK:-256}
-export ONECAT_DSV41_DENSE_FORMAT=${ONECAT_DSV41_DENSE_FORMAT:-int8}
+export ONECAT_DSV41_DENSE_FORMAT=${ONECAT_DSV41_DENSE_FORMAT:-fp8}
 export ONECAT_ENGRAM_DIR=$ENGRAM_DIR
 export ONECAT_ENGRAM_CACHE_BITS=${ONECAT_ENGRAM_CACHE_BITS:-24}
-export ONECAT_DSV41_KV_HEADROOM_MIB=${ONECAT_DSV41_KV_HEADROOM_MIB:-1024}
+export ONECAT_DSV41_KV_HEADROOM_MIB=${ONECAT_DSV41_KV_HEADROOM_MIB:-2304}   # GATE 2: 1024 would fill cards to ~31.8 GiB
 unset ONECAT_HIER_TP4   # GATE 5: stays off until m4's defects are fixed
 export LD_LIBRARY_PATH=$REPO/build/cpp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-4}
 
 say() { echo "[$(date -u +%FT%TZ)] $*"; }
 die() { echo "REFUSED: $*" >&2; exit 2; }
+
+case $DENSE_SOURCE in
+mia) export ONECAT_DSV41_DENSE_SOURCE=mia; unset ONECAT_DSV41_OFFICIAL_DENSE_DIR ;;
+official)
+    [ -d "$OFFICIAL_DENSE_DIR" ] || die "DENSE_SOURCE=official: $OFFICIAL_DENSE_DIR missing"
+    export ONECAT_DSV41_DENSE_SOURCE=official ONECAT_DSV41_OFFICIAL_DENSE_DIR=$OFFICIAL_DENSE_DIR ;;
+*) die "DENSE_SOURCE=$DENSE_SOURCE: expected mia | official" ;;
+esac
 sha_ok() { [ -f "$DL_LOG" ] && grep -q "SHA256 OK" "$DL_LOG"; }
 
 check() {
@@ -62,6 +76,8 @@ check() {
         if [ -f "$b" ]; then say "binary      $b ok"; else say "binary      $b MISSING"; fi
     done
     if [ -f "$PACK/stage_info.json" ]; then say "pack        $PACK ok"; else say "pack        $PACK not built"; fi
+    say "dense       format=$ONECAT_DSV41_DENSE_FORMAT source=$DENSE_SOURCE (official dir: $([ -d "$OFFICIAL_DENSE_DIR" ] && echo present || echo missing))"
+    say "context     MAX_CONTEXT=$MAX_CONTEXT PREFILL_CHUNK=$PREFILL_CHUNK"
     say "gpu gate    OPTB_GPU_GATE=${OPTB_GPU_GATE:-unset} (GPU modes need APPROVED)"
 }
 
@@ -81,11 +97,11 @@ gpu_preflight() {
 run_tp4() {
     local sub=$1; shift
     local tag; tag=$(date -u +%Y%m%dT%H%M%SZ)
-    say "$sub -> $LOGDIR/$sub-tp4-$tag.log"
+    say "$sub (dense $ONECAT_DSV41_DENSE_FORMAT, source $DENSE_SOURCE) -> $LOGDIR/$sub-tp4-$DENSE_SOURCE-$tag.log"
     set +e
     "$ONECAT" "$sub" --model "$MIA" --pack-dir "$PACK" --tp 4 --devices 0,1,2,3 --max-context "$MAX_CONTEXT" \
         --prefill-chunk "$PREFILL_CHUNK" --gpu-memory-util "$GMU" --mtp-steps 0 --no-cudagraph "$@" \
-        2>&1 | tee "$LOGDIR/$sub-tp4-$tag.log"
+        2>&1 | tee "$LOGDIR/$sub-tp4-$DENSE_SOURCE-$tag.log"
     local rc=${PIPESTATUS[0]}
     set -e
     nvidia-smi --query-gpu=index,memory.used --format=csv,noheader | sed 's/^/[after] /'
@@ -97,7 +113,7 @@ plan)
     [ -x "$PLAN_BIN" ] || die "planner missing: cargo build --release -p onecat-exl3 --bin dsv41_exl3_plan"
     "$PLAN_BIN" --exl3-dir "$MIA" --headers-dir "$HEADERS" --layer-split 40 --tp 4 --split ep \
         --dense "$ONECAT_DSV41_DENSE_FORMAT" --engram-cache-bits "$ONECAT_ENGRAM_CACHE_BITS" \
-        --max-context "${PLAN_MAX_CONTEXT:-262144}" --max-step-tokens "$PREFILL_CHUNK" --slots "${PLAN_SLOTS:-8}"
+        --max-context "${PLAN_MAX_CONTEXT:-$MAX_CONTEXT}" --max-step-tokens "$PREFILL_CHUNK" --slots "${PLAN_SLOTS:-8}"
     ;;
 check) check ;;
 pack)

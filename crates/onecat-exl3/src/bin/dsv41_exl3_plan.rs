@@ -4,7 +4,7 @@
 // RAM plan. Weight bytes are exact (headers); runtime buffers are formulas (THEORETICAL).
 //
 //   dsv41_exl3_plan --exl3-dir /srv/models/.../mia-exl3 [--headers-dir DIR] [--layer-split 20,20]
-//                   [--tp 2] [--split inter|ep] [--dense int8|fp8|fp16] [--engram-cache-bits 24]
+//                   [--tp 2] [--split inter|ep] [--dense fp8|int8|fp16] [--engram-cache-bits 24]
 //   TP4 (no PP): --layer-split 40 --tp 4 (split defaults to ep above TP2)
 //                   [--max-context 262144] [--max-step-tokens 2048] [--slots 8]
 //
@@ -56,7 +56,7 @@ fn parse_args() -> Result<Args> {
         kv.insert(key, v);
     }
     let get = |k: &str, d: &str| kv.get(k).cloned().unwrap_or_else(|| d.to_string());
-    let dense = match get("dense", "int8").as_str() {
+    let dense = match get("dense", "fp8").as_str() {
         "int8" => DenseMode::Int8Qpn8,
         "fp8" => DenseMode::Fp8Block32,
         "fp16" => DenseMode::Fp16,

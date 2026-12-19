@@ -75,7 +75,7 @@ pub(super) fn read_engram_small_host(
     let prefix = format!("layers.{layer_id}.engram");
     let total_cols = 5 * hidden_size; // 25600
     anyhow::ensure!(
-        tp_size > 0 && rank < tp_size && total_cols % (32 * tp_size) == 0,
+        tp_size > 0 && rank < tp_size && total_cols.is_multiple_of(32 * tp_size),
         "{prefix}: wkv rows {total_cols} cannot be split in 32-row scale blocks over TP{tp_size} (rank {rank})"
     );
     let want = [

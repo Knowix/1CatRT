@@ -42,7 +42,9 @@ pub enum DenseMode {
 
 /// Mirror of optb/dense `dense_fmt::keeps_fp16`: tensors that stay FP16 whatever the format.
 pub fn keeps_fp16(canonical: &str) -> bool {
-    canonical.ends_with(".attn.compressor.wkv")
+    // optb/dense b8088e878: indexer.wq_b also stays FP16 by default (auditor C.4).
+    canonical.ends_with(".attn.indexer.wq_b")
+        || canonical.ends_with(".attn.compressor.wkv")
         || canonical.ends_with(".attn.compressor.wgate")
         || canonical.ends_with(".attn.indexer.wk")
         || canonical == "lm_head"
@@ -290,6 +292,11 @@ pub fn rank_weight_bytes(
                 k * n + (k / 32) * (n / 32) * 4
             }
             DenseMode::Int8Qpn8 if keeps_fp16(&m.canonical) => lin.fp16_bytes(),
+            // TP4 shared down_proj (k = 2304 / 4 = 576) is not whole INT8 128-groups: optb/dense
+            // refuses INT8 there, so INT8 runs need it in FP8_BLOCK32; counted as FP8 here.
+            DenseMode::Int8Qpn8 if rule == TpRule::Row && !(k / tpu).is_multiple_of(128) => {
+                k * n + (k / 32) * (n / 32) * 4
+            }
             DenseMode::Int8Qpn8 => k * n + (k / 128) * n * 2,
         };
         let per_rank = match rule {
