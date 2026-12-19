@@ -125,6 +125,8 @@ impl DeepseekV41Rank {
         verify_k: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
+        super::engram_dump::note_graph_capture();
         let total_toks = batch_size * verify_k;
         let dims = self.step_io.prepare_verify_graph_capture(
             batch_size,

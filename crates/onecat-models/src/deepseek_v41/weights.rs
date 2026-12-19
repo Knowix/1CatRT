@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
@@ -22,7 +21,7 @@ use onecat_exl3::st::ShardedSafetensors;
 
 use super::EngramChannel;
 use super::dense_fmt::DenseStore;
-use super::engram::load_engram_gpu_weights;
+use super::engram::{engram_prepack_wkv_qpn8, load_engram_gpu_weights};
 use super::moe_exl3::load_exl3_layer_experts;
 use super::types::{
     CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
@@ -465,26 +464,10 @@ pub(super) fn prepack_stage_weights(
                 qpn8_prepacked_count += 1;
             }
         }
-        if let Some(engram) = &mut layer.engram {
-            let nbytes = (engram.local_cols as usize) * 6144;
-            if (engram.local_cols % 32) == 0 && nbytes > 0 && nbytes <= d_workspace.len() {
-                ops_moe::moe_fp8_qpn8_prepack(
-                    DevicePtr::from_buf(&engram.wkv_codes_fp8),
-                    DeviceMutPtr::from_buf(d_workspace),
-                    1,
-                    engram.local_cols,
-                    6144,
-                    stream,
-                )?;
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf(&engram.wkv_codes_fp8),
-                    DevicePtr::from_buf(d_workspace),
-                    nbytes,
-                    stream,
-                )?;
-                engram.wkv_qpn8 = true;
-                qpn8_prepacked_count += 1;
-            }
+        if let Some(engram) = &mut layer.engram
+            && engram_prepack_wkv_qpn8(engram, d_workspace, stream)?
+        {
+            qpn8_prepacked_count += 1;
         }
         if layer.moe.qpn_prepacked {
             ops_moe::moe_mxfp4_qpn_prepack(
