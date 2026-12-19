@@ -6,6 +6,7 @@
 //   dense       dense EXL3 slice -> had128 chunks, bounded-RAM trellis window reads
 //   plan        PP x TP topology, expert placement, exact per-GPU weight bytes
 //   expert_pack rank-local flat expert buffers + kernel tables, bounded-RAM streaming
+//   mtp         DSpark drafter (`mtp.*`) load plan: roles, EP experts, dense FP8 jobs, per-rank bytes
 //   engram_gguf Engram rows read in place from a Q5_K GGUF (pread + RAM cache + reference dequant)
 
 pub mod dense;
@@ -13,5 +14,6 @@ pub mod dsv41;
 pub mod engram_gguf;
 pub mod exl3;
 pub mod expert_pack;
+pub mod mtp;
 pub mod plan;
 pub mod st;

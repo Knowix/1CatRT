@@ -186,21 +186,31 @@ pub fn layer_experts(
     layer: usize,
     num_experts: usize,
 ) -> Result<Vec<[Exl3Linear; 3]>> {
+    layer_experts_prefixed(lins, &format!("layers.{layer}"), num_experts)
+}
+
+/// The routed expert linears under `{prefix}.ffn.experts.{e}.{w1,w2,w3}` (`prefix` = `layers.12`
+/// for a decoder layer, `mtp.0` for a DSpark drafter layer).
+pub fn layer_experts_prefixed(
+    lins: &BTreeMap<String, Exl3Linear>,
+    prefix: &str,
+    num_experts: usize,
+) -> Result<Vec<[Exl3Linear; 3]>> {
     let mut out = Vec::with_capacity(num_experts);
     for e in 0..num_experts {
         let g = |p: &str| -> Result<Exl3Linear> {
-            lins.get(&format!("layers.{layer}.ffn.experts.{e}.{p}"))
+            lins.get(&format!("{prefix}.ffn.experts.{e}.{p}"))
                 .cloned()
-                .ok_or_else(|| anyhow::anyhow!("layer {layer} expert {e} {p} missing"))
+                .ok_or_else(|| anyhow::anyhow!("{prefix} expert {e} {p} missing"))
         };
         let (w1, w2, w3) = (g("w1")?, g("w2")?, g("w3")?);
         ensure!(
             w1.k_x2 == w3.k_x2 && w1.k == w3.k && w1.n == w3.n,
-            "layer {layer} expert {e}: w1/w3 differ in K or shape (gate/up share offsets)"
+            "{prefix} expert {e}: w1/w3 differ in K or shape (gate/up share offsets)"
         );
         ensure!(
             w2.k == w1.n && w2.n == w1.k,
-            "layer {layer} expert {e}: w2 is not [inter -> hidden]"
+            "{prefix} expert {e}: w2 is not [inter -> hidden]"
         );
         out.push([w1, w2, w3]);
     }

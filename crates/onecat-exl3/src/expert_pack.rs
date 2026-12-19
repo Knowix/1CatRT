@@ -19,7 +19,9 @@ use anyhow::{Result, ensure};
 
 use crate::dsv41::ExpertProj;
 use crate::exl3::{Exl3Linear, TileWindow, read_trellis, rowmajor_window};
-use crate::plan::{ExpertSplit, check_inter_split, layer_experts, place_experts_lpt, whole_bytes};
+use crate::plan::{
+    ExpertSplit, check_inter_split, layer_experts_prefixed, place_experts_lpt, whole_bytes,
+};
 use crate::st::ShardedSafetensors;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -108,8 +110,28 @@ pub fn plan_layer(
     num_experts: usize,
     slice: RankSlice,
 ) -> Result<(ExpertLayerTables, Vec<[Exl3Linear; 3]>)> {
+    plan_layer_prefixed(
+        st,
+        lins,
+        &format!("layers.{layer}"),
+        layer,
+        num_experts,
+        slice,
+    )
+}
+
+/// `plan_layer` for experts named `{prefix}.ffn.experts.{e}.*` (the DSpark drafter's `mtp.{i}`
+/// layers); `layer` is only recorded in the returned tables and error messages.
+pub fn plan_layer_prefixed(
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    prefix: &str,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+) -> Result<(ExpertLayerTables, Vec<[Exl3Linear; 3]>)> {
     let _ = st;
-    let ex = layer_experts(lins, layer, num_experts)?;
+    let ex = layer_experts_prefixed(lins, prefix, num_experts)?;
     let (hidden, inter) = (ex[0][0].k, ex[0][0].n);
     let (tp, rank) = (slice.tp, slice.rank);
     ensure!(rank < tp, "rank {rank} >= tp {tp}");
