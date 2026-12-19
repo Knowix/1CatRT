@@ -186,6 +186,23 @@ pub fn hier_gather_check(comm: Option<&Comm>) -> Result<()> {
     Ok(())
 }
 
+/// Fails when the switch-aware hierarchical TP4 all-reduce has aborted on any
+/// rank (a bounded spin timed out). From then on its outputs are NaN, so the
+/// caller must fail the step. Reads one pinned host word; `Ok` when the path is
+/// off or there is no communicator.
+pub fn hier_check(comm: Option<&Comm>) -> Result<()> {
+    if let Some(c) = comm {
+        let (mode, _, _, aborted) = c.hier_status()?;
+        if mode != 0 && aborted {
+            anyhow::bail!(
+                "hierarchical TP4 all-reduce aborted (spin timeout on a peer GPU); \
+                 outputs since then are invalid, restart the engine"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Logs one stderr line with the pair-first gather state of this rank (`when` =
 /// "start" / "alive" / "end"); silent when the path is off or there is no comm.
 pub fn hier_gather_log(comm: Option<&Comm>, rank: usize, when: &str) {
@@ -250,6 +267,33 @@ pub fn prefill_comm_heartbeat(comm: Option<&Comm>, rank: usize, last: &mut std::
     if last.elapsed() >= std::time::Duration::from_secs(30) {
         *last = std::time::Instant::now();
         prefill_comm_log(comm, rank, "alive");
+    }
+}
+
+/// Logs one stderr line with the hierarchical TP4 all-reduce state of this
+/// rank (`when` = "start" / "end"); silent when the path is off or there is no
+/// comm. A/B runs read the "end" line for `aborted=0`.
+pub fn hier_log(comm: Option<&Comm>, rank: usize, when: &str) {
+    let Some(c) = comm else { return };
+    match c.hier_status() {
+        Ok((0, ..)) => {}
+        Ok((mode, exact, pos, aborted)) => eprintln!(
+            "[1cat-comm] hier_status {when} rank={rank} mode={} exact={} position={pos} aborted={}",
+            if mode == 1 { "host" } else { "p2p" },
+            u8::from(exact),
+            u8::from(aborted)
+        ),
+        Err(e) => eprintln!("[1cat-comm] hier_status {when} rank={rank} query failed: {e}"),
+    }
+}
+
+/// At most one "alive" hier_status line per 30 s (checked when a worker command
+/// arrives), so a run whose server is killed before the "end" line still shows
+/// the abort word close to its end.
+pub fn hier_heartbeat(comm: Option<&Comm>, rank: usize, last: &mut std::time::Instant) {
+    if last.elapsed() >= std::time::Duration::from_secs(30) {
+        *last = std::time::Instant::now();
+        hier_log(comm, rank, "alive");
     }
 }
 

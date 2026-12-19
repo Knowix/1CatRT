@@ -134,7 +134,7 @@ __global__ __launch_bounds__(kHgThreads, 4) void p2p_hier_gather_kernel(HierGath
   const int nunits = (nhalf + 2) / 3;
   const bool has = u < nunits;
   const bool stamp = (seq & kHgStampMask) == 0u;
-  const size_t sl = static_cast<size_t>(nhalf);  // halves per slice
+  const size_t sl = static_cast<size_t>(a.stride_bytes >> 1);  // halves between rank slices
   const auto* in = static_cast<const uint16_t*>(a.in);
   auto* out = static_cast<uint16_t*>(a.out);
 
@@ -423,28 +423,38 @@ bool hg_overlap(uintptr_t a, size_t an, uintptr_t b, size_t bn) {
   return a < b + bn && b < a + an;
 }
 
-OnecatStatus hg_launch(OnecatComm comm, const void* send_buf, void* recv_buf, size_t slice_bytes,
-                       OnecatStream stream, bool a2a) {
-  if (!comm || !comm->p2p_group) return ONECAT_ERR_UNSUPPORTED;
-  P2PGroup& g = *comm->p2p_group;
-  const HierGatherState& h = g.hgather;
-  if (h.mode == HierGatherMode::OFF || g.world_size != 4 || comm->rank < 0 || comm->rank > 3 ||
-      !hier_gather_call_fits(slice_bytes, send_buf, recv_buf, comm->rank, a2a)) {
-    return ONECAT_ERR_UNSUPPORTED;
-  }
-  if (*reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) {
-    onecat::detail::set_last_error(
-        "hierarchical TP4 gather aborted earlier (bounded spin timed out on a rank); "
-        "outputs since then are 0xFF, recreate the comm group");
-    return ONECAT_ERR_ABORTED;
-  }
-  detail::ScopedDevice sd(comm->device_id);
-  ONECAT_CUDA_CHECK(sd.err);
+// Parity, alignment, overlap and in-place rules on a full slice of S bytes.
+bool hg_layout_ok(size_t slice_bytes, const void* send_buf, const void* recv_buf, int32_t rank,
+                  bool all_to_all) noexcept {
+  if ((slice_bytes & 1u) != 0u) return false;
+  if (send_buf == nullptr || recv_buf == nullptr || rank < 0 || rank > 3) return false;
+  const auto s = reinterpret_cast<uintptr_t>(send_buf);
+  const auto r = reinterpret_cast<uintptr_t>(recv_buf);
+  if (((s | r) & 1u) != 0u) return false;
+  const size_t recv_bytes = 4u * slice_bytes;
+  if (all_to_all) return !hg_overlap(s, recv_bytes, r, recv_bytes);
+  if (s == r + static_cast<uintptr_t>(rank) * slice_bytes) return true;  // exactly in place
+  return !hg_overlap(s, slice_bytes, r, recv_bytes);
+}
+
+OnecatStatus hg_aborted() {
+  onecat::detail::set_last_error(
+      "hierarchical TP4 gather aborted earlier (bounded spin timed out on a rank); "
+      "outputs since then are 0xFF, recreate the comm group");
+  return ONECAT_ERR_ABORTED;
+}
+
+// One in-cap kernel call: `len` bytes of every rank slice, rank slices `stride`
+// bytes apart (stride == len for an unchunked call).
+OnecatStatus hg_launch_one(OnecatComm comm, const HierGatherState& h, const void* send_buf,
+                           void* recv_buf, size_t len, size_t stride, OnecatStream stream,
+                           bool a2a) {
   HierGatherArgs a = h.args[comm->rank][a2a ? 1 : 0];
   a.in = send_buf;
   a.out = recv_buf;
-  a.slice_bytes = static_cast<int32_t>(slice_bytes);
-  const int nunits = static_cast<int>((slice_bytes / 2u + 2u) / 3u);
+  a.slice_bytes = static_cast<int32_t>(len);
+  a.stride_bytes = static_cast<int32_t>(stride);
+  const int nunits = static_cast<int>((len / 2u + 2u) / 3u);
   const int blocks = (nunits + kHgThreads - 1) / kHgThreads;
   cudaStream_t cs = detail::unwrap_stream(stream);
   if (a2a) {
@@ -453,6 +463,45 @@ OnecatStatus hg_launch(OnecatComm comm, const void* send_buf, void* recv_buf, si
     p2p_hier_gather_kernel<false><<<blocks, kHgThreads, 0, cs>>>(a);
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+OnecatStatus hg_launch(OnecatComm comm, const void* send_buf, void* recv_buf, size_t slice_bytes,
+                       OnecatStream stream, bool a2a) {
+  if (!comm || !comm->p2p_group) return ONECAT_ERR_UNSUPPORTED;
+  P2PGroup& g = *comm->p2p_group;
+  const HierGatherState& h = g.hgather;
+  if (h.mode == HierGatherMode::OFF || g.world_size != 4 || comm->rank < 0 || comm->rank > 3) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const bool single = hier_gather_call_fits(slice_bytes, send_buf, recv_buf, comm->rank, a2a);
+  if (!single && !(h.multirow && hier_gather_multirow_fits(slice_bytes, send_buf, recv_buf,
+                                                            comm->rank, a2a))) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (*reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) return hg_aborted();
+  detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  if (single) {
+    return hg_launch_one(comm, h, send_buf, recv_buf, slice_bytes, slice_bytes, stream, a2a);
+  }
+  // Multi-row: chunk i = bytes [off, off + len) of every rank slice, back to back on
+  // the same stream. From here on only OK or an error is returned (never UNSUPPORTED).
+  size_t chunk = 0;
+  const int32_t n = hier_chunk_plan(slice_bytes, kHgMaxSliceBytes, kHgMultiRowMaxSliceBytes,
+                                    kHgMultiRowMaxChunks, &chunk);
+  const auto* in = static_cast<const uint8_t*>(send_buf);
+  auto* out = static_cast<uint8_t*>(recv_buf);
+  for (int32_t i = 0; i < n; ++i) {
+    const size_t off = static_cast<size_t>(i) * chunk;
+    const size_t len = hier_chunk_len(slice_bytes, chunk, n, i);
+    if (i > 0 && *reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) {
+      return hg_aborted();
+    }
+    const OnecatStatus st =
+        hg_launch_one(comm, h, in + off, out + off, len, slice_bytes, stream, a2a);
+    if (st != ONECAT_OK) return st == ONECAT_ERR_UNSUPPORTED ? ONECAT_ERR_INTERNAL : st;
+  }
   return ONECAT_OK;
 }
 
@@ -473,6 +522,7 @@ void HierGatherState::release() noexcept {
   if (abort_host) (void)cudaFreeHost(abort_host);
   abort_host = nullptr;
   mode = HierGatherMode::OFF;
+  multirow = false;
 }
 
 void hier_gather_setup(P2PGroup& g) {
@@ -570,21 +620,36 @@ void hier_gather_setup(P2PGroup& g) {
                "(larger calls flat)\n",
                h.dev[rank_at[0]], h.dev[rank_at[1]], h.dev[rank_at[2]], h.dev[rank_at[3]],
                host_l2 ? "pinned host RAM" : "direct cross-switch P2P", kHgMaxSliceBytes);
+  const int32_t mrv = hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW"));
+  h.multirow = mrv == 1;
+  if (mrv == 1) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical pair-first gather multi-row chunking on: slices of "
+                 "%zu..%zu bytes run as <= %d back-to-back calls of <= %zu bytes/slice (larger "
+                 "calls flat)\n",
+                 kHgMaxSliceBytes + 1u, kHgMultiRowMaxSliceBytes, kHgMultiRowMaxChunks,
+                 kHgMaxSliceBytes);
+  } else if (mrv < 0) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical pair-first gather multi-row chunking off (unknown "
+                 "ONECAT_HIER_MULTIROW value); slices above %zu bytes flat\n",
+                 kHgMaxSliceBytes);
+  }
 }
 
 bool hier_gather_call_fits(size_t slice_bytes, const void* send_buf, const void* recv_buf,
                            int32_t rank, bool all_to_all) noexcept {
-  if (slice_bytes < 2u || slice_bytes > kHgMaxSliceBytes || (slice_bytes & 1u) != 0u) {
+  if (slice_bytes < 2u || slice_bytes > kHgMaxSliceBytes) return false;
+  return hg_layout_ok(slice_bytes, send_buf, recv_buf, rank, all_to_all);
+}
+
+bool hier_gather_multirow_fits(size_t slice_bytes, const void* send_buf, const void* recv_buf,
+                               int32_t rank, bool all_to_all) noexcept {
+  if (hier_chunk_plan(slice_bytes, kHgMaxSliceBytes, kHgMultiRowMaxSliceBytes,
+                      kHgMultiRowMaxChunks, nullptr) == 0) {
     return false;
   }
-  if (send_buf == nullptr || recv_buf == nullptr || rank < 0 || rank > 3) return false;
-  const auto s = reinterpret_cast<uintptr_t>(send_buf);
-  const auto r = reinterpret_cast<uintptr_t>(recv_buf);
-  if (((s | r) & 1u) != 0u) return false;
-  const size_t recv_bytes = 4u * slice_bytes;
-  if (all_to_all) return !hg_overlap(s, recv_bytes, r, recv_bytes);
-  if (s == r + static_cast<uintptr_t>(rank) * slice_bytes) return true;  // exactly in place
-  return !hg_overlap(s, slice_bytes, r, recv_bytes);
+  return hg_layout_ok(slice_bytes, send_buf, recv_buf, rank, all_to_all);
 }
 
 OnecatStatus hier_tp4_all_gather(OnecatComm comm, const void* send_buf, void* recv_buf,

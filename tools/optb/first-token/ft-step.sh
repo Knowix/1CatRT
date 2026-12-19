@@ -26,6 +26,17 @@
 #     RSS: max VmHWM over the step's processes, and the last value seen before they exit;
 #   * evalh's TERM (its guard) kills the step session too;
 #   * never returns while a step process or any GPU compute app is still alive (evalh then releases the lock).
+# optb/integ-hier only (m4 A/B arm, auditor CHECKPOINT-3 D + CHECKPOINT-4 C):
+#   * OPTB_HIER_ARM= (unset: flat, ONECAT_HIER_TP4 unset) | p2p | host -> ONECAT_HIER_TP4; ONECAT_HIER_TP4_EXACT and
+#     ONECAT_HIER_TP4_DENY are always unset (exact modes only);
+#   * hier arms: the "[1cat-comm] TP=4 hierarchical switch-aware AR on" line must name the arm's level-2 path, "FP16
+#     exact" and "<= 40960 bytes/call" within 180 s, else kill rc 97 (also on "hierarchical TP4 AR off"); any
+#     "hier_status ... aborted=1" or "hierarchical TP4 all-reduce aborted" line -> kill, rc 95 (stops the A/B);
+#     wall-time cap from the step's start: p2p 1,800 s, host 300 s (FT_HIER_CAP_S may only lower it) -> kill, rc 96;
+#   * flat arm: a hierarchical "on" line kills the step (rc 97);
+#   * FT_BENCH (default m3/first-token) = step/log root with pushed.sha; FT_PIN_FILE overrides the pin file; the pinned
+#     tree is the one this script lives in (FT_WT overrides);
+#   * the summary lists the hierarchical mode line, hier_status counts per kind, the last line per rank, aborts.
 # optb/m4-gather only (pair-first TP4 all_gather / all_to_all A/B arm, m4 GATHER-PLAN.md 4b):
 #   * OPTB_GATHER_ARM= (unset or flat: ONECAT_HIER_GATHER unset) | host | p2p -> ONECAT_HIER_GATHER=host|p2p; any
 #     ONECAT_HIER_GATHER from the caller is dropped; a gather arm refuses (rc 2) while ONECAT_HIER_TP4_DENY is set
@@ -44,7 +55,18 @@ NAME=$1; shift; COMM=0; [ "${1:-}" = comm ] && { COMM=1; shift; }; [ "${1:-}" = 
 B=${FT_BENCH:-$HOME/ai-lab/bench/2026-12-18-optb/m3/first-token}; W=${FT_WT:-$(cd "$(dirname "$0")/../../.." && pwd)}
 O=${FT_STEPS_DIR:-$B/steps}/$NAME; mkdir -p $O; LOG=$O/step.log; : > $LOG
 say(){ echo "[$(date -u +%FT%T.%2NZ)] $*" | tee -a $LOG; }
-export CUDA_DEVICE_ORDER=PCI_BUS_ID NCCL_P2P_DISABLE=1 NCCL_DEBUG=INFO; unset ONECAT_HIER_TP4
+export CUDA_DEVICE_ORDER=PCI_BUS_ID NCCL_P2P_DISABLE=1 NCCL_DEBUG=INFO
+DENY0=${ONECAT_HIER_TP4_DENY:-}   # the caller's M1 deny list, read before it is unset (the gather arm refuses on it)
+unset ONECAT_HIER_TP4_EXACT ONECAT_HIER_TP4_DENY
+ARM=${OPTB_HIER_ARM:-flat}; CAP=0; WANT_L2=""
+case $ARM in
+  flat) unset ONECAT_HIER_TP4 ;;
+  p2p)  export ONECAT_HIER_TP4=p2p; CAP=1800; WANT_L2="level 2 via direct cross-switch P2P" ;;
+  host) export ONECAT_HIER_TP4=host; CAP=300; WANT_L2="level 2 via pinned host RAM" ;;
+  *) say "REFUSED: OPTB_HIER_ARM=$ARM (p2p | host | unset)"; exit 2 ;;
+esac
+[ "$ARM" != flat ] && [ -n "${FT_HIER_CAP_S:-}" ] && [ "$FT_HIER_CAP_S" -lt "$CAP" ] && CAP=$FT_HIER_CAP_S
+say "arm $ARM: ONECAT_HIER_TP4=${ONECAT_HIER_TP4:-unset}, EXACT/DENY unset, wall-time cap ${CAP}s (0 = none)"
 GARM=${OPTB_GATHER_ARM:-flat}; GCAP=0; GWANT=""; unset ONECAT_HIER_GATHER
 case $GARM in
   flat) ;;
@@ -53,7 +75,7 @@ case $GARM in
   *) say "REFUSED: OPTB_GATHER_ARM=$GARM (host | p2p | flat | unset)"; exit 2 ;;
 esac
 if [ "$GARM" != flat ]; then
-  [ -n "${ONECAT_HIER_TP4_DENY:-}" ] && { say "REFUSED: gather arm $GARM with ONECAT_HIER_TP4_DENY=$ONECAT_HIER_TP4_DENY set (the M1 deny list turns the path off; not overridden here)"; exit 2; }
+  [ -n "$DENY0" ] && { say "REFUSED: gather arm $GARM with ONECAT_HIER_TP4_DENY=$DENY0 set (the M1 deny list turns the path off; not overridden here)"; exit 2; }
   if [ -n "${FT_GATHER_CAP_S:-}" ]; then
     [[ $FT_GATHER_CAP_S =~ ^[1-9][0-9]*$ ]] || { say "REFUSED: FT_GATHER_CAP_S=$FT_GATHER_CAP_S (positive integer seconds)"; exit 2; }
     [ "$FT_GATHER_CAP_S" -lt "$GCAP" ] && GCAP=$FT_GATHER_CAP_S
@@ -136,7 +158,7 @@ gcheck(){ local h m ab
 # so a TERM from evalh (its AER/Xid guard) is turned into a kill of the step session here.
 setsid "$@" >> $LOG 2>&1 < /dev/null &
 PID=$!
-t0=$(date +%s.%N); why=""; blocked=0; comm_ok=0; g_ok=0; g_abort=0; g_cap=0; g_mode=0; rss_peak=0; rss_last=""; flag20=0; nb=0; it=0
+t0=$(date +%s.%N); why=""; blocked=0; comm_ok=0; hier_ok=0; hier_abort=0; capkill=0; g_ok=0; g_abort=0; g_cap=0; g_mode=0; rss_peak=0; rss_last=""; flag20=0; nb=0; it=0
 trap 'why="$why TERM/INT from evalh;"' TERM INT
 while kill -0 $PID 2>/dev/null; do
   sleep 1; it=$((it+1)); t=$(awk -v a=$t0 -v b=$(date +%s.%N) 'BEGIN{printf "%.1f", b-a}'); snap $O/wn
@@ -169,6 +191,19 @@ while kill -0 $PID 2>/dev/null; do
       else why="$why wrong comm backend: $c;"; fi
     elif [ ${t%.*} -gt 180 ]; then why="$why no [A*] Comm line after ${t}s;"; fi
   fi
+  if [ "$ARM" != flat ]; then
+    if [ $hier_ok = 0 ]; then
+      h=$(grep -a -m1 '\[1cat-comm\] TP=4 hierarchical switch-aware AR on:' $LOG)
+      if [ -n "$h" ]; then
+        if grep -qF "$WANT_L2" <<< "$h" && grep -qF 'FP16 exact' <<< "$h" && grep -qF '<= 40960 bytes/call' <<< "$h"; then
+          hier_ok=1; say "hier OK: $h"; else why="$why wrong hierarchical mode line: $h;"; fi
+      elif grep -aq 'hierarchical TP4 AR off' $LOG; then why="$why hierarchical path did not engage: $(grep -a -m1 'hierarchical TP4 AR off' $LOG);"
+      elif [ ${t%.*} -gt 180 ]; then why="$why no hierarchical mode line after ${t}s;"; fi
+    fi
+    ab=$(grep -aE '^\[1cat-comm\] hier_status [a-z]+ rank=[0-9]+ .*aborted=1|hierarchical TP4 all-reduce aborted' $LOG | grep -av 'WATCHER KILL' | head -1)
+    [ -n "$ab" ] && { hier_abort=1; why="$why HIER ABORT: $ab;"; }
+    [ ${t%.*} -ge $CAP ] && { capkill=1; why="$why wall-time cap ${CAP}s of arm $ARM reached;"; }
+  elif grep -aq 'TP=4 hierarchical switch-aware AR on' $LOG; then why="$why flat arm but the hierarchical path is on;"; fi
   gcheck ${t%.*}
   for p in $(ps -o pid= -s $PID 2>/dev/null); do
     [ -z "${libmap:-}" ] && libmap=$(grep -m1 -o '/[^ ]*lib1cat_sm70.so' /proc/$p/maps 2>/dev/null) && [ -n "$libmap" ] && say "loaded lib (pid $p maps): $libmap"
@@ -202,15 +237,24 @@ grep " run $RUNID:" $EVT 2>/dev/null | while IFS= read -r l; do say "SUMMARY swi
 say "SUMMARY kv: ${KV:-none}"
 grep -aE 'DSV41 VRAM runtime' $LOG | grep -aE 'end of run' | while IFS= read -r l; do say "SUMMARY ${l:0:400}"; done
 grep -aE '^(Prompt|Output|Tokens) +:' $LOG | while IFS= read -r l; do say "SUMMARY $l"; done
+if [ "$ARM" != flat ]; then
+  say "SUMMARY hier arm $ARM ok=$hier_ok abort=$hier_abort capkill=$capkill cap=${CAP}s mode: $(grep -a -m1 'TP=4 hierarchical switch-aware AR on' $LOG)"
+  HS='^\[1cat-comm\] hier_status'
+  say "SUMMARY hier_status lines: start $(grep -ac "$HS start" $LOG), alive $(grep -ac "$HS alive" $LOG), end $(grep -ac "$HS end" $LOG), aborted=1 $(grep -ac "$HS .*aborted=1" $LOG)"
+  for r in 0 1 2 3; do l=$(grep -a "$HS [a-z]* rank=$r " $LOG | tail -1); say "SUMMARY hier_status last rank $r: ${l:-none}"; done
+fi
 say "SUMMARY gather arm $GARM ok=$g_ok abort=$g_abort capkill=$g_cap modekill=$g_mode cap=${GCAP}s mode: $(grep -a -m1 'TP=4 hierarchical pair-first gather on' $LOG)"
 GSS='^\[1cat-comm\] hier_gather_status'
 say "SUMMARY hier_gather_status lines: start $(grep -ac "$GSS start " $LOG), alive $(grep -ac "$GSS alive " $LOG), end $(grep -ac "$GSS end " $LOG), aborted=1 $(grep -aEc "$GSS .*aborted=1" $LOG)"
 for r in 0 1 2 3; do l=$(grep -aE "$GSS [a-z]+ rank=$r " $LOG | tail -1); say "SUMMARY hier_gather_status last rank $r: ${l:-none}"; done
 grep -a SUMMARY $LOG > $O/summary.txt
 [ -e $O/blocked ] && exit 99
+[ $hier_abort = 1 ] && exit 95
 [ $g_abort = 1 ] && exit 95
+[ $capkill = 1 ] && exit 96
 [ $g_cap = 1 ] && exit 96
 [ $g_mode = 1 ] && exit 97
+[ -e $O/killed ] && grep -q 'hierarchical mode line\|did not engage\|flat arm but' <<< "$why" && exit 97
 [ -e $O/killed ] && { grep -q 'wrong comm\|no \[A\*\] Comm' <<< "$why" && exit 97; exit 98; }
 [ $COMM = 1 ] && [ $comm_ok = 0 ] && [ $rc = 0 ] && { say "STOP: no pcie_host_mapped_ll [ACTIVE] line"; exit 97; }
 exit $rc

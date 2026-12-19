@@ -6521,6 +6521,13 @@ unsafe extern "C" {
         out_piece_bytes: *mut i32,
         out_aborted: *mut u32,
     ) -> OnecatStatus;
+    pub fn onecat_comm_hier_status(
+        comm: OnecatComm,
+        out_mode: *mut i32,
+        out_exact: *mut i32,
+        out_position: *mut i32,
+        out_aborted: *mut u32,
+    ) -> OnecatStatus;
     pub fn onecat_comm_all_reduce(
         comm: OnecatComm,
         send_buf: *const c_void,

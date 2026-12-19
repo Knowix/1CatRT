@@ -78,6 +78,7 @@ pub(super) fn rank_worker_main(
     }
     ops_comm::hier_gather_log(ctx.comm.as_ref(), rank, "start");
     ops_comm::prefill_comm_log(ctx.comm.as_ref(), rank, "start");
+    ops_comm::hier_log(ctx.comm.as_ref(), rank, "start");
 
     let primary_stream = ctx.sess.compute_stream();
     let mut main_restricted: Option<SmPartition> = None;
@@ -109,9 +110,11 @@ pub(super) fn rank_worker_main(
     let mut cmd_pacer = super::single_node_dispatch::WorkerCmdPacer::new(world_size > 1);
     let mut hier_gather_beat = std::time::Instant::now();
     let mut prefill_comm_beat = std::time::Instant::now();
+    let mut hier_beat = std::time::Instant::now();
     while let Ok(cmd) = cmd_pacer.recv(&cmd_rx) {
         ops_comm::hier_gather_heartbeat(ctx.comm.as_ref(), rank, &mut hier_gather_beat);
         ops_comm::prefill_comm_heartbeat(ctx.comm.as_ref(), rank, &mut prefill_comm_beat);
+        ops_comm::hier_heartbeat(ctx.comm.as_ref(), rank, &mut hier_beat);
         match cmd {
             WorkerCmd::Adapter(update) => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
@@ -342,13 +345,16 @@ pub(super) fn rank_worker_main(
     }
     ops_comm::hier_gather_log(ctx.comm.as_ref(), rank, "end");
     ops_comm::prefill_comm_log(ctx.comm.as_ref(), rank, "end");
+    ops_comm::hier_log(ctx.comm.as_ref(), rank, "end");
 }
 
-/// Abort words of the opt-in comm paths after a step: pair-first gather (optb/m4-gather), then
-/// prefill bulk comm (optb/prefill-comm). `Ok` when a path is off or there is no communicator.
+/// Abort words of the opt-in comm paths after a step: pair-first gather (optb/m4-gather), prefill
+/// bulk comm (optb/prefill-comm), then hierarchical all-reduce (optb/m4). `Ok` when a path is off
+/// or there is no communicator.
 fn comm_paths_check(ctx: &RankCtx) -> Result<()> {
     ops_comm::hier_gather_check(ctx.comm.as_ref())?;
-    ops_comm::prefill_comm_check(ctx.comm.as_ref())
+    ops_comm::prefill_comm_check(ctx.comm.as_ref())?;
+    ops_comm::hier_check(ctx.comm.as_ref())
 }
 
 fn execute_rank_embed_chunk(

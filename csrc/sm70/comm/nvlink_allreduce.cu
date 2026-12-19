@@ -1145,6 +1145,11 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return p2p_all_reduce_non_p2p_fallback(comm, send_buf, recv_buf, count,
                                            dtype, stream);
   }
+  if (g.hier.mode != HierTp4Mode::OFF) {
+    const OnecatStatus hs =
+        hier_tp4_all_reduce(comm, send_buf, recv_buf, count, dtype, stream);
+    if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
+  }
 
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);

@@ -18,12 +18,18 @@
 //           mix    : irregular: random collective, random even slice in [2, BYTES]
 //                    or one of the engine sizes; use an odd K so the call-counter
 //                    parity shifts every replay
+//           rows   : the engine plan of one decode / verify step with BYTES = T rows
+//                    (1..8): every slice T times the T = 1 size (Q 16,384 T, O/LSE
+//                    16,448 T, indexer 2,080 T, top-k 4,096 T, Engram 12,800 T); with
+//                    ONECAT_HIER_MULTIROW=on the slices above 20,480 B run chunked
 //           cap    : cycles ag 20,480 / ag 20,482 / a2a 20,480 / a2a 20,482 / ag 2,082
 //                    with the 2,082 call on a 1-byte offset buffer (BYTES ignored).
 //                    Checks hier_gather_call_fits, that the oversized / misaligned
 //                    calls return UNSUPPORTED from the pair-first entry point before
 //                    any GPU work, and (block-0 counters) that exactly the in-cap
-//                    calls took the pair-first path
+//                    calls took the pair-first path. With ONECAT_HIER_MULTIROW=on the
+//                    20,482 calls are multi-row (chunked) calls; the direct refusal
+//                    test then uses 131,586 B (above the multi-row ceiling)
 //   ITERS   total calls (rounded up to a multiple of K)
 //   CHECK   1 = fresh inputs every call; every output byte of every call checked on
 //               the device against the generator, and (MODE != flat) the same call
@@ -39,6 +45,9 @@
 //   K       calls per CUDA graph (default 100; engine: 94)
 //   INPLACE 1 = all_gather in place (send = recv + rank * S); ignored for a2a
 //   MAXSEC  stop after this many seconds of replay (0 = run all ITERS)
+// env ONECAT_HIER_MULTIROW=on: passed through to the library (slices of 20,482 ..
+//   131,584 B run as <= 7 back-to-back in-cap calls); the route check then expects
+//   that many block-0 counter steps per call.
 // env M4_BUSY_US=N: co-residency test (160 x 1024-thread spin kernel next to every
 //   replay on a second stream of the same card).
 // exit: 0 ok, 4 mode not active, 5 wrong data, 6 timeout/abort, 7 negative control
@@ -47,6 +56,7 @@
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 #include "runtime/internal.hpp"
+#include "comm/nvlink_hier_chunk.cuh"
 
 namespace onecat::comm {  // internal lib1cat_sm70 symbols
 bool hier_gather_call_fits(size_t slice_bytes, const void* send_buf, const void* recv_buf,
@@ -206,16 +216,29 @@ int main(int argc, char** argv) {
   const double maxsec = argc > 9 ? std::atof(argv[9]) : 0.0;
   const bool is_null = mode == "null";
   const bool want_hier = !(mode == "flat" || is_null);
+  const bool multirow =
+      onecat::comm::hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW")) == 1;
+  // Pair-first launches (block-0 counter steps) one call makes.
+  auto launches = [&](const Call& c) -> long {
+    if (c.off != 0) return 0;
+    if (c.bytes <= kCapSlice) return 1;
+    if (!multirow) return 0;
+    return onecat::comm::hier_chunk_plan((size_t)c.bytes, (size_t)kCapSlice,
+                                         onecat::comm::kHgMultiRowMaxSliceBytes,
+                                         onecat::comm::kHgMultiRowMaxChunks, nullptr);
+  };
   std::vector<Call> plan;
   bool plan_ok = true;
-  if (kind == "engine") {
+  if (kind == "engine" || kind == "rows") {
+    const int T = kind == "rows" ? (int)bytes : 1;
+    plan_ok = T >= 1 && T <= 8;
     // Layer schedule of crates/onecat-models/src/deepseek_v41/types.rs: Engram on layers 1
     // and 14, index sources 2/8/14/20/24/28/32/36, compressed attention (DCP) on 2..39.
     for (int l = 0; l < 40; ++l) {
       const bool idx = l == 2 || l == 8 || l == 14 || l == 20 || l == 24 || l == 28 || l == 32 || l == 36;
-      if (l == 1 || l == 14) plan.push_back({0, 12800, 0});
-      if (idx) { plan.push_back({0, 2080, 0}); plan.push_back({0, 4096, 0}); }
-      if (l >= 2) { plan.push_back({0, 16384, 0}); plan.push_back({1, 16448, 0}); }
+      if (l == 1 || l == 14) plan.push_back({0, 12800 * T, 0});
+      if (idx) { plan.push_back({0, 2080 * T, 0}); plan.push_back({0, 4096 * T, 0}); }
+      if (l >= 2) { plan.push_back({0, 16384 * T, 0}); plan.push_back({1, 16448 * T, 0}); }
     }
     K = (int)plan.size();
   } else if (kind == "cap") {
@@ -225,7 +248,7 @@ int main(int argc, char** argv) {
     plan_ok = K % 5 == 0;
   } else if (kind == "ag" || kind == "a2a") {
     for (int k = 0; k < K; ++k) plan.push_back({kind == "a2a" ? 1 : 0, (int)bytes, 0});
-    plan_ok = bytes >= 2 && bytes % 2 == 0 && bytes <= 65536;
+    plan_ok = bytes >= 2 && bytes % 2 == 0 && bytes <= 262144;
   } else if (kind == "mix") {
     static const int es[5] = {2080, 4096, 12800, 16384, 16448};
     uint32_t lcg = 0x13579BDFu;
@@ -237,7 +260,7 @@ int main(int argc, char** argv) {
       b = std::min<int>(b, (int)bytes);
       plan.push_back({a2a, b, 0});
     }
-    plan_ok = bytes >= 2 && bytes % 2 == 0 && bytes <= 65536;
+    plan_ok = bytes >= 2 && bytes % 2 == 0 && bytes <= 262144;
   } else {
     plan_ok = false;
   }
@@ -281,7 +304,8 @@ int main(int argc, char** argv) {
     }
   }
   if (kind == "cap") {
-    alignas(256) static uint8_t hb[2][4 * 20482 + 512];
+    const long refuse = multirow ? (long)onecat::comm::kHgMultiRowMaxSliceBytes + 2 : 20482;
+    alignas(256) static uint8_t hb[2][4 * ((long)onecat::comm::kHgMultiRowMaxSliceBytes + 2) + 512];
     bool fit_ok = true;
     for (int k = 0; k < 5; ++k) {
       const Call& c = plan[k];
@@ -291,17 +315,19 @@ int main(int argc, char** argv) {
       fit_ok = fit_ok && fits == (c.bytes <= kCapSlice && c.off == 0);
     }
     // Ineligible calls are refused before any GPU work, so lone direct calls are safe.
-    const int s1 = (int)onecat::comm::hier_tp4_all_gather(comm[0], hb[0], hb[1], 20482, nullptr);
-    const int s2 = (int)onecat::comm::hier_tp4_all_to_all(comm[0], hb[0], hb[1], 20482, nullptr);
+    const int s1 = (int)onecat::comm::hier_tp4_all_gather(comm[0], hb[0], hb[1], (size_t)refuse, nullptr);
+    const int s2 = (int)onecat::comm::hier_tp4_all_to_all(comm[0], hb[0], hb[1], (size_t)refuse, nullptr);
     const int s3 = (int)onecat::comm::hier_tp4_all_gather(comm[0], hb[0] + 1, hb[1] + 1, 2082, nullptr);
     const int U = (int)ONECAT_ERR_UNSUPPORTED;
     const bool st_ok = !want_hier || (s1 == U && s2 == U && s3 == U);
     std::printf("cap: hier_gather_call_fits ag/a2a 20480 | 20482 | misaligned 2082 %s | direct "
-                "pair-first calls 20482 ag -> %d, 20482 a2a -> %d, misaligned 2082 -> %d "
-                "(UNSUPPORTED = %d) %s\n",
-                fit_ok ? "OK" : "WRONG", s1, s2, s3, U, st_ok ? "OK" : "WRONG");
+                "pair-first calls %ld ag -> %d, %ld a2a -> %d, misaligned 2082 -> %d "
+                "(UNSUPPORTED = %d) %s | multi-row %s\n",
+                fit_ok ? "OK" : "WRONG", refuse, s1, refuse, s2, s3, U, st_ok ? "OK" : "WRONG",
+                multirow ? "on (20482 calls chunked)" : "off");
     if (!fit_ok || !st_ok) return 5;
   }
+  std::printf("# multirow=%d\n", multirow ? 1 : 0);
   std::printf("# mode=%s hier_mode=%d positions r0..r3=%d,%d,%d,%d kind=%s K=%d inplace=%d calls/graph"
               " ag %ld a2a %ld, max slice %d B\n",
               mode.c_str(), hmode[0], hpos[0], hpos[1], hpos[2], hpos[3], kind.c_str(), K, inplace,
@@ -527,10 +553,7 @@ int main(int argc, char** argv) {
   long route_bad = 0;
   if (want_hier) {
     long exp_ag = 0, exp_a2a = 0;
-    for (const Call& c : plan) {
-      const bool hier = c.bytes <= kCapSlice && c.off == 0;
-      if (hier) (c.a2a ? exp_a2a : exp_ag)++;
-    }
+    for (const Call& c : plan) (c.a2a ? exp_a2a : exp_ag) += launches(c);
     const long reps = done.load() + 1;  // + warm-up replay
     for (int r = 0; r < W; ++r) {
       const long long ag = onecat::comm::hier_gather_block0_calls(comm[r], 0) - c0[r][0];

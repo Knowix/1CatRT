@@ -1313,6 +1313,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   // Optional pipelined pair-first TP4 bulk collectives for prefill-sized calls
   // (init-time env + PCI topology probe); stays OFF and keeps the flat path otherwise.
   onecat::comm::prefill_comm_setup(*group);
+  // Optional switch-aware hierarchical TP4 AllReduce (init-time env + PCI
+  // topology probe); stays OFF and keeps the flat host-mapped path otherwise.
+  onecat::comm::hier_tp4_setup(*group);
 
   // Publish full-mesh peer pointer table to each rank's device memory.
   // In host_mapped mode, resolve each pinned portable buffer's device pointer
@@ -1384,6 +1387,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       }
       if (group->pcomm.mode != onecat::comm::PcMode::OFF) {
         onecat::comm::preload_comm_prefill_bulk_module();
+      }
+      if (group->hier.mode != onecat::comm::HierTp4Mode::OFF) {
+        onecat::comm::preload_comm_hier_module();
       }
       (void)cudaGetLastError();
     }
