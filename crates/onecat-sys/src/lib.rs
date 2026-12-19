@@ -963,6 +963,17 @@ impl Comm {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
     }
 
+    /// Switch-aware pair-first TP4 all_gather / all_to_all status:
+    /// `(mode, position, aborted)`; mode 0 = off (flat path), 1 = cross hop via
+    /// pinned host RAM, 2 = cross hop via direct cross-switch P2P.
+    pub fn hier_gather_status(&self) -> Result<(i32, i32, bool)> {
+        let (mut mode, mut pos, mut aborted) = (0i32, -1i32, 0u32);
+        check(unsafe {
+            ffi::onecat_comm_hier_gather_status(self.raw, &mut mode, &mut pos, &mut aborted)
+        })?;
+        Ok((mode, pos, aborted != 0))
+    }
+
     /// Switch-aware hierarchical TP4 AllReduce status:
     /// `(mode, exact, position, aborted)`; mode 0 = off (flat path),
     /// 1 = level 2 via pinned host RAM, 2 = level 2 via cross-switch P2P.

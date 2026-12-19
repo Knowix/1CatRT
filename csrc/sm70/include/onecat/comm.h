@@ -39,6 +39,14 @@ int32_t onecat_comm_rank(OnecatComm comm);
 int32_t onecat_comm_world_size(OnecatComm comm);
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
+// Switch-aware pair-first TP4 all_gather / all_to_all status (PCIe two-switch
+// boxes, ONECAT_HIER_GATHER). mode: 0 = off (flat path), 1 = cross hop via
+// pinned host RAM, 2 = cross hop via direct cross-switch P2P. position: 0..3
+// (pairs {0,1} and {2,3} share a switch), -1 when off. aborted: a spin timed out.
+OnecatStatus onecat_comm_hier_gather_status(OnecatComm comm, int32_t* out_mode,
+                                            int32_t* out_position,
+                                            uint32_t* out_aborted);
+
 // Switch-aware hierarchical TP4 AllReduce status (PCIe two-switch boxes).
 // mode: 0 = off (flat path), 1 = level 2 via pinned host RAM, 2 = level 2 via
 // direct cross-switch P2P. exact: FP32 pair partials. position: 0..3 (pairs

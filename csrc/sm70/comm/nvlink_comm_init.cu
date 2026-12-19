@@ -835,6 +835,22 @@ OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream) {
 OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t slice_count,
                             OnecatDtype dtype, OnecatStream stream) {
+  // Pair-first path first (bytes only, identical result); UNSUPPORTED -> flat.
+  if (slice_count != 0 && comm->p2p_group &&
+      comm->p2p_group->hgather.mode != HierGatherMode::OFF) {
+    const size_t eb = dtype_element_bytes(dtype);
+    if (eb != 0) {
+      const OnecatStatus hs =
+          hier_tp4_all_to_all(comm, send_buf, recv_buf, slice_count * eb, stream);
+      if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
+    }
+  }
+  return p2p_all_to_all_flat(comm, send_buf, recv_buf, slice_count, dtype, stream);
+}
+
+OnecatStatus p2p_all_to_all_flat(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t slice_count,
+                                 OnecatDtype dtype, OnecatStream stream) {
   if (slice_count == 0) {
     return ONECAT_OK;
   }
@@ -1283,6 +1299,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     }
   }
 
+  // Optional switch-aware pair-first TP4 all_gather / all_to_all (init-time env
+  // + PCI topology probe); stays OFF and keeps the flat host-mapped path otherwise.
+  onecat::comm::hier_gather_setup(*group);
+
   // Optional switch-aware hierarchical TP4 AllReduce (init-time env + PCI
   // topology probe); stays OFF and keeps the flat host-mapped path otherwise.
   onecat::comm::hier_tp4_setup(*group);
@@ -1352,6 +1372,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_allreduce_module(world_size);
       onecat::comm::preload_comm_fused_norm_module(world_size);
       onecat::comm::preload_comm_direct_push_module(world_size);
+      if (group->hgather.mode != onecat::comm::HierGatherMode::OFF) {
+        onecat::comm::preload_comm_hier_gather_module();
+      }
       if (group->hier.mode != onecat::comm::HierTp4Mode::OFF) {
         onecat::comm::preload_comm_hier_module();
       }

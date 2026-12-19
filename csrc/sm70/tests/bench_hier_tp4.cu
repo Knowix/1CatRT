@@ -12,6 +12,10 @@
 //   DTYPE   f16 | f32 : every call that dtype, BYTES payload bytes per rank
 //           layer     : FP16 of BYTES then FP32 of the same element count, alternating
 //                       (decode layer pattern: attention output, then MoE combine)
+//           rows      : decode / verify step with BYTES = T rows (1..8): FP16 of 5,120 T
+//                       elements (MLA output) then FP32 of 5,120 T (MoE combine),
+//                       alternating; with ONECAT_HIER_MULTIROW=on the calls above
+//                       40,960 B run as back-to-back in-cap calls
 //           mix       : irregular mixed-format sequence: runs of 1-3 calls of one
 //                       dtype, element counts random in [1, BYTES/esz] or whole
 //                       5120-element rows, payload <= BYTES; use an odd K so the
@@ -36,6 +40,9 @@
 //               call on every rank must return ONECAT_ERR_ABORTED
 //   K       all-reduces per CUDA graph (default 100)   INPLACE  1 (default) / 0
 //   MAXSEC  stop after this many seconds of replay (0 = run all ITERS)
+// env ONECAT_HIER_MULTIROW=on: passed through to the library; calls of 40,962 ..
+//   163,840 B then take the hierarchical order (chunked) instead of the flat one, and
+//   the cap test's direct refusals use 163,842 / 163,844 B (above the multi-row ceiling).
 // env M4_BUSY_US=N: co-residency test. Next to every graph replay a 160 x 1024-thread
 //   kernel spins N us on a second stream of the same card (all SMs busy), so the
 //   all-reduce blocks must wait for SM slots; there must be no abort and no wrong data.
@@ -45,6 +52,7 @@
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 #include "runtime/internal.hpp"
+#include "comm/nvlink_hier_chunk.cuh"
 
 namespace onecat::comm {  // internal lib1cat_sm70 symbols (comm/nvlink_hier_tp4.cuh)
 bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept;
@@ -216,7 +224,14 @@ int main(int argc, char** argv) {
   const std::string base = fast ? mode.substr(0, mode.size() - 5) : mode;
   // Per-call plan (index = call % K): dtype and element count.
   std::vector<int> pf32(K > 0 ? K : 1), pn(K > 0 ? K : 1);
-  bool plan_ok = K > 0 && bytes > 0 && bytes % 4 == 0;
+  bool plan_ok = K > 0 && bytes > 0 && (bytes % 4 == 0 || dt == "rows");
+  const bool multirow =
+      onecat::comm::hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW")) == 1;
+  // Payloads that take the hierarchical path: in-cap, or multi-row when enabled.
+  auto hier_bytes = [&](long b) {
+    return b <= kCapBytes ||
+           (multirow && b <= (long)onecat::comm::kHierArMultiRowMaxBytes);
+  };
   if (plan_ok) {
     uint32_t lcg = 0x2468ACE1u;
     auto rnd = [&](uint32_t m) { lcg = lcg * 1664525u + 1013904223u; return (mix32(lcg) % m); };
@@ -225,6 +240,10 @@ int main(int argc, char** argv) {
       if (dt == "f16" || dt == "f32") {
         pf32[k] = dt == "f32";
         pn[k] = (int)(bytes / (pf32[k] ? 4 : 2));
+      } else if (dt == "rows") {
+        pf32[k] = k & 1;
+        pn[k] = (int)(5120 * bytes);
+        plan_ok = plan_ok && bytes >= 1 && bytes <= 8;
       } else if (dt == "layer") {
         pf32[k] = k & 1;
         pn[k] = (int)(bytes / 2);
@@ -250,7 +269,7 @@ int main(int argc, char** argv) {
   int nmax_bytes = 0;
   for (int k = 0; plan_ok && k < K; ++k) {
     nmax_bytes = std::max(nmax_bytes, pn[k] * (pf32[k] ? 4 : 2));
-    if (pn[k] <= 0 || pn[k] > 49152) plan_ok = false;
+    if (pn[k] <= 0 || pn[k] > 81920) plan_ok = false;  // <= 163,840 B (multi-row ceiling)
   }
   if (!plan_ok || iters <= 0 || neg < 0 || neg > 2 ||
       (base != "flat" && base != "auto" && base != "host" && base != "p2p" && !is_null) ||
@@ -303,7 +322,7 @@ int main(int argc, char** argv) {
   const Ref qflat{0, 2, 1, 3, 0, 1};
   std::vector<Ref> pq(K, q);
   for (int k = 0; k < K; ++k)
-    if ((long)pn[k] * (pf32[k] ? 4 : 2) > kCapBytes) pq[k] = qflat;
+    if (!hier_bytes((long)pn[k] * (pf32[k] ? 4 : 2))) pq[k] = qflat;
   if (dt == "cap") {
     int st16 = -1, st32 = -1;
     bool fit_ok = true;
@@ -313,13 +332,15 @@ int main(int argc, char** argv) {
       fit_ok = fit_ok && fits == ((long)pn[k] * (pf32[k] ? 4 : 2) <= kCapBytes);
     }
     // Oversized calls are refused before any GPU work, so a lone direct call is safe.
-    st16 = (int)onecat::comm::hier_tp4_all_reduce(comm[0], nullptr, nullptr, 20481,
+    const size_t r16 = multirow ? onecat::comm::kHierArMultiRowMaxBytes / 2 + 1 : 20481;
+    const size_t r32 = multirow ? onecat::comm::kHierArMultiRowMaxBytes / 4 + 1 : 10241;
+    st16 = (int)onecat::comm::hier_tp4_all_reduce(comm[0], nullptr, nullptr, r16,
                                                   ONECAT_DTYPE_FP16, nullptr);
-    st32 = (int)onecat::comm::hier_tp4_all_reduce(comm[0], nullptr, nullptr, 10241,
+    st32 = (int)onecat::comm::hier_tp4_all_reduce(comm[0], nullptr, nullptr, r32,
                                                   ONECAT_DTYPE_FP32, nullptr);
     long d_in = 0, d_over = 0, e_in = 0, e_over = 0;
     for (int k = 0; k < K; ++k) {
-      const bool over = (long)pn[k] * (pf32[k] ? 4 : 2) > kCapBytes;
+      const bool over = !hier_bytes((long)pn[k] * (pf32[k] ? 4 : 2));
       for (int i = 0; i < pn[k]; ++i) {
         const bool d = ref_bits(pf32[k], (uint32_t)i, (uint32_t)k, q, pn[k]) !=
                        ref_bits(pf32[k], (uint32_t)i, (uint32_t)k, qflat, pn[k]);
@@ -328,20 +349,21 @@ int main(int argc, char** argv) {
       }
     }
     std::printf("cap: hier_tp4_call_fits FP16 20480/20481 FP32 10240/10241 %s | direct "
-                "hier_tp4_all_reduce FP16 20481 elems (40,962 B) -> status %d, FP32 10241 "
-                "(40,964 B) -> status %d (UNSUPPORTED = %d) %s | elements where hier and flat "
-                "order differ in the first replay: in-cap calls %ld of %ld, oversized calls "
+                "hier_tp4_all_reduce FP16 %zu elems -> status %d, FP32 %zu -> status %d "
+                "(UNSUPPORTED = %d) %s | multi-row %s | elements where hier and flat "
+                "order differ in the first replay: hierarchical calls %ld of %ld, flat calls "
                 "%ld of %ld\n",
-                fit_ok ? "OK" : "WRONG", st16, st32, (int)ONECAT_ERR_UNSUPPORTED,
+                fit_ok ? "OK" : "WRONG", r16, st16, r32, st32, (int)ONECAT_ERR_UNSUPPORTED,
                 (st16 == (int)ONECAT_ERR_UNSUPPORTED && st32 == (int)ONECAT_ERR_UNSUPPORTED)
                     ? "OK" : "WRONG",
-                d_in, e_in, d_over, e_over);
+                multirow ? "on" : "off", d_in, e_in, d_over, e_over);
     if (!fit_ok || st16 != (int)ONECAT_ERR_UNSUPPORTED || st32 != (int)ONECAT_ERR_UNSUPPORTED)
       return 5;
   }
   {
     long f16c = 0, f32c = 0, e16 = 0, e32 = 0;
     for (int k = 0; k < K; ++k) (pf32[k] ? f32c : f16c)++, (pf32[k] ? e32 : e16) += pn[k];
+    std::printf("# multirow=%d\n", multirow ? 1 : 0);
     std::printf("# mode=%s hier_mode=%d exact=%d pairs=(%d,%d)+(%d,%d) dtype=%s n=%d K=%d inplace=%d"
                 " | plan per graph: %ld FP16 calls (%ld elems), %ld FP32 calls (%ld elems), max %d B\n",
                 mode.c_str(), hmode[0], hexact[0], q.a0, q.a1, q.b0, q.b1, dt.c_str(), n, K,
