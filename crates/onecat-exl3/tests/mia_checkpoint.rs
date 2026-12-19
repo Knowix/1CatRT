@@ -245,6 +245,42 @@ fn mia_real_shards_parse_and_pack() {
                 t.total_bytes()
             );
         }
+        // TP4 EP4 (the layout V2 can run): whole experts, each expert on exactly one rank,
+        // global -> local map consistent, packed bytes == plan.
+        if layer == 0 {
+            let mut owners = vec![0usize; 384];
+            let mut total = 0u64;
+            for rank in 0..4 {
+                let s = RankSlice {
+                    tp: 4,
+                    rank,
+                    split: ExpertSplit::ExpertParallel,
+                };
+                let (t, local) = plan_layer(&st, &lins, layer, 384, s).unwrap();
+                for (j, &e) in t.local_experts.iter().enumerate() {
+                    owners[e] += 1;
+                    assert_eq!(t.global_to_local[e], j as i32);
+                }
+                let n_local = t.global_to_local.iter().filter(|&&x| x >= 0).count();
+                assert_eq!(n_local, t.local_experts.len());
+                assert_eq!(t.offs13_words.len(), n_local);
+                let mut c = CountSink::default();
+                pack_layer(&st, &t, &local, &mut c).unwrap();
+                assert_eq!(c.bytes, t.part_bytes);
+                total += t.total_bytes();
+                println!(
+                    "EP4 layer {layer} rank {rank}: {} experts, packed {} B (plan {} B)",
+                    n_local,
+                    c.bytes.values().sum::<u64>(),
+                    t.total_bytes()
+                );
+            }
+            assert!(
+                owners.iter().all(|&o| o == 1),
+                "every expert on exactly one rank"
+            );
+            println!("EP4 layer {layer}: {total} B over 4 ranks");
+        }
     }
 }
 
