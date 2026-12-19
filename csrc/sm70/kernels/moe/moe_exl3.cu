@@ -6,13 +6,16 @@
 // SM70, ported from 1CatAI/1CatRT PR #1792 (V1 exl3_moe_sm70.cu, commit
 // 8fe588ee5) to pure CUDA and to half-bit rates: per-expert K2 = 2 * bits in
 // {2, 3, 4, 5} (K = 1, 1.5, 2, 2.5). Weights are decoded on the fly from the
-// trellis in ExLlamaV3's own tile layout (sm80 order, no repack) and
-// multiplied with mma.m8n8k4 (fp32 accumulate); nothing is dequantized to
+// trellis (ExLlamaV3's own sm80 tile order, no tile repack; tiles either in
+// ExLlamaV3's native [k/16, n/16] order or strip-major [n/32, k/16, 2]) and
+// multiplied with mma.m8n8k4 (fp32 accumulate) or, with
+// ONECAT_MOE_EXL3_DOT_HFMA2, a per-lane HFMA2 dot; nothing is dequantized to
 // memory.
 //
 // One slot = one (token, routed expert) pair, s = t * top_k + j; expert -1
 // marks a slot this launch skips (expert parallelism).
-//   pre : Xg'[s] = had128(x[t] * suh_g[e]), Xu' likewise            fp16
+//   pre : e[s] = map(ids[s]); Xg'[s] = had128(x[t] * suh_g[e]), Xu' likewise
+//   (grp: slots bucketed by expert, <= 8 per group, decode once per group)
 //   gemv: Y'[s] = X'[s] @ What[e] (gate + up in one launch)          fp32
 //   mid : H[s] = had128(silu(had128(Yg') svh_g) (had128(Yu') svh_u) suh_d)
 //   gemv: O'[s] = H[s] @ What_d[e]                                   fp32
@@ -30,6 +33,7 @@ namespace {
 using onecat::sm70::exl3::decode_column;
 using onecat::sm70::exl3::fwht128;
 using onecat::sm70::exl3::Geo;
+using onecat::sm70::exl3::H2U32;
 using onecat::sm70::exl3::kCbMul1;
 using onecat::sm70::exl3::LaneWin;
 using onecat::sm70::exl3::LaneWords;
@@ -37,12 +41,15 @@ using onecat::sm70::exl3::mma884;
 
 constexpr int kWarps = 4;      // gemv: warps per block, each a k-slice
 constexpr int kMinBlocks = 8;  // gemv: blocks per SM (caps regs at 64; no spill)
-constexpr int kPrefetch = 2;   // gemv: k-tiles whose words are in flight
 constexpr int kGlueWarps = 4;  // glue kernels: one warp per 128-chunk
 constexpr int kMaxKSplit = 8;
 constexpr int kMaxGridY = 65535;
 constexpr int kMinK2 = 2;
 constexpr int kMaxK2 = 5;
+constexpr int kMaxGroupSlots = 1024;  // token grouping: one block, one thread per slot
+constexpr uint32_t kFlagDot = ONECAT_MOE_EXL3_DOT_HFMA2;
+constexpr uint32_t kFlagGroup = ONECAT_MOE_EXL3_GROUP_TOKENS;
+constexpr uint32_t kFlagStrip = ONECAT_MOE_EXL3_STRIP_MAJOR;
 
 // One projection of a launch (a fused gate + up launch carries two).
 struct Proj {
@@ -60,11 +67,13 @@ struct GemvArgs {
   const int32_t* group_rows;   // [G * 8]
   int32_t ny;           // S (per-slot) or G (grouped)
   int32_t k, n, ksplit;
+  int32_t strip;        // tiles strip-major [n/32, k/16, 2] instead of [k/16, n/16]
   int64_t split_stride; // S * n
 };
 
 // Lane roles in the m8n8k4 quad-pair layout (PR #1792): lane covers column
-// c of tile t of the 32-column strip and holds A row `row`.
+// c of tile t of the 32-column strip and holds A row `row`. (t, c) is a
+// bijection of the 32 lanes onto the strip's columns 16 t + c.
 struct LaneRole {
   int q, t, c, row;
   __device__ __forceinline__ LaneRole() {
@@ -84,65 +93,101 @@ __device__ __forceinline__ void warp_range(int lo, int hi, int warp, int& a,
   b = lo + min((warp + 1) * per, len);
 }
 
-// Accumulate k-tiles [a, b) of this lane's column into d; `on` gates the A
-// row (activations of rows the lane does not own are zero).
-template <int K2, int CB>
-__device__ __forceinline__ void mma_ktiles(float (&d)[8],
-                                           const uint32_t* __restrict__ p0,
-                                           int64_t stride,
-                                           const half* __restrict__ xr,
-                                           bool on, int a, int b,
-                                           const LaneWin<K2>& win) {
-  for (int tk0 = a; tk0 < b; tk0 += kPrefetch) {
-    LaneWords<K2> lw[kPrefetch];
+// First word of tile t of the strip at column n0, k-tile 0, and the word
+// stride between consecutive k-tiles. Native: [k/16, n/16, 4 K2] words;
+// strip-major: [n/32, k/16, 2, 4 K2] (one strip's k-tiles contiguous).
+template <int K2>
+__device__ __forceinline__ const uint32_t* tile_base(const uint32_t* tr,
+                                                     const GemvArgs& g, int n0,
+                                                     int t, int64_t& stride) {
+  constexpr int kTW = Geo<K2>::kTW;
+  if (g.strip) {
+    stride = 2 * kTW;
+    return tr + (static_cast<int64_t>(n0 >> 5) * (g.k >> 4) * 2 + t) * kTW;
+  }
+  stride = static_cast<int64_t>(g.n >> 4) * kTW;
+  return tr + static_cast<int64_t>((n0 >> 4) + t) * kTW;
+}
+
+// Accumulate `count` consecutive k-tiles of this lane's column, starting at
+// words p / activations xt, into d. The next k-tile's words are loaded one
+// iteration ahead through a running pointer (no per-tile 64-bit index math).
+// kDot = false: m8n8k4 with fp32 accumulate, `on` gates the A row (rows the
+// lane does not own are zero). kDot = true: the lane already holds all 16
+// rows of its column, so it dots them with the 16 activations itself: two
+// HFMA2 chains of 4 (fp16), one HADD2, then fp32 accumulation into d[0..1].
+template <int K2, int CB, bool kDot>
+__device__ __forceinline__ void ktiles(float (&d)[8],
+                                       const uint32_t* __restrict__ p,
+                                       int64_t stride,
+                                       const half* __restrict__ xt, bool on,
+                                       int count, const LaneWin<K2>& win) {
+  if (count <= 0) return;
+  LaneWords<K2> cur;
+  cur.load(p, win);
+#pragma unroll 1
+  for (int i = 0; i < count; ++i) {
+    // The last iteration re-reads its own tile (an L1 hit) instead of branching.
+    p += (i + 1 < count) ? stride : 0;
+    LaneWords<K2> nxt;
+    nxt.load(p, win);
+    const bool ld = kDot || on;
+    const uint4 lo = ld ? __ldg(reinterpret_cast<const uint4*>(xt))
+                        : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 hi = ld ? __ldg(reinterpret_cast<const uint4*>(xt + 8))
+                        : make_uint4(0u, 0u, 0u, 0u);
+    xt += 16;
+    const uint32_t xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+    uint32_t bb[4][2];
+    decode_column<K2, CB>(cur, win.o0, bb);
+    if constexpr (kDot) {
+      // Run u = rows (2u, 2u+1 | 2u+8, 2u+9): bb[u][0] pairs with x pair u,
+      // bb[u][1] with x pair u + 4.
+      H2U32 a0, a1, w, xv;
+      w.u = bb[0][0]; xv.u = xw[0]; a0.h = __hmul2(w.h, xv.h);
+      w.u = bb[0][1]; xv.u = xw[4]; a1.h = __hmul2(w.h, xv.h);
 #pragma unroll
-    for (int p = 0; p < kPrefetch; ++p) {
-      if (tk0 + p < b) {
-        lw[p].load(p0 + static_cast<int64_t>(tk0 + p) * stride, win);
-      } else {
-        lw[p].zero();
+      for (int u = 1; u < 4; ++u) {
+        w.u = bb[u][0]; xv.u = xw[u]; a0.h = __hfma2(w.h, xv.h, a0.h);
+        w.u = bb[u][1]; xv.u = xw[u + 4]; a1.h = __hfma2(w.h, xv.h, a1.h);
       }
-    }
-#pragma unroll
-    for (int p = 0; p < kPrefetch; ++p) {
-      if (tk0 + p >= b) break;
-      const half* xt = xr + (tk0 + p) * 16;
-      const uint4 lo = on ? __ldg(reinterpret_cast<const uint4*>(xt))
-                          : make_uint4(0u, 0u, 0u, 0u);
-      const uint4 hi = on ? __ldg(reinterpret_cast<const uint4*>(xt + 8))
-                          : make_uint4(0u, 0u, 0u, 0u);
-      const uint32_t xw[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-      uint32_t bb[4][2];
-      decode_column<K2, CB>(lw[p], win.o0, bb);
+      a0.h = __hadd2(a0.h, a1.h);
+      const float2 f = __half22float2(a0.h);
+      d[0] += f.x;
+      d[1] += f.y;
+    } else {
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
-        // Run u holds rows (2u, 2u+1, 2u+8, 2u+9): A = activation pairs u, u+4.
         const uint32_t av[2] = {xw[u], xw[u + 4]};
         mma884(d, av, bb[u]);
       }
     }
+    cur = nxt;
   }
 }
 
 // One block's share of one slot: columns n0 .. n0 + 31 of y = x @ What over
 // k-tiles [tk_lo, tk_hi).
-template <int K2, int CB>
+template <int K2, int CB, bool kDot>
 __device__ __forceinline__ void gemv_slot(const uint32_t* __restrict__ tr,
+                                          const GemvArgs& g,
                                           const half* __restrict__ xr,
                                           float* __restrict__ yr, int n0,
-                                          int ntn, int tk_lo, int tk_hi,
+                                          int tk_lo, int tk_hi,
                                           float (&red)[kWarps][32]) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const LaneRole r;
   const LaneWin<K2> win(r.c);
-  constexpr int kTW = Geo<K2>::kTW;
-  const uint32_t* p0 = tr + static_cast<int64_t>((n0 >> 4) + r.t) * kTW;
+  int64_t stride;
+  const uint32_t* p0 = tile_base<K2>(tr, g, n0, r.t, stride);
   int a, b;
   warp_range(tk_lo, tk_hi, warp, a, b);
   float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  mma_ktiles<K2, CB>(d, p0, static_cast<int64_t>(ntn) * kTW, xr, r.row == 0,
-                     a, b, win);
-  if (lane < 16 && !(lane & 1)) {
+  ktiles<K2, CB, kDot>(d, p0 + a * stride, stride, xr + a * 16, r.row == 0,
+                       b - a, win);
+  if constexpr (kDot) {
+    red[warp][16 * r.t + r.c] = d[0] + d[1];
+  } else if (lane < 16 && !(lane & 1)) {
     red[warp][8 * r.q + (lane & 2)] = d[0];
     red[warp][8 * r.q + (lane & 2) + 1] = d[1];
     red[warp][8 * r.q + 4 + (lane & 2)] = d[4];
@@ -161,24 +206,24 @@ __device__ __forceinline__ void gemv_slot(const uint32_t* __restrict__ tr,
 // one expert; the tiles are decoded once for all eight rows.
 template <int K2, int CB>
 __device__ __forceinline__ void gemv_group(const uint32_t* __restrict__ tr,
+                                           const GemvArgs& g,
                                            const int32_t* __restrict__ gr,
                                            const half* __restrict__ x,
-                                           float* __restrict__ y, int k, int n,
-                                           int n0, int ntn, int tk_lo,
-                                           int tk_hi,
+                                           float* __restrict__ y, int n0,
+                                           int tk_lo, int tk_hi,
                                            float (&red)[kWarps][8][32]) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const LaneRole r;
   const LaneWin<K2> win(r.c);
-  constexpr int kTW = Geo<K2>::kTW;
   const int slot = gr[r.row];
-  const half* xr = x + static_cast<int64_t>(slot < 0 ? 0 : slot) * k;
-  const uint32_t* p0 = tr + static_cast<int64_t>((n0 >> 4) + r.t) * kTW;
+  const half* xr = x + static_cast<int64_t>(slot < 0 ? 0 : slot) * g.k;
+  int64_t stride;
+  const uint32_t* p0 = tile_base<K2>(tr, g, n0, r.t, stride);
   int a, b;
   warp_range(tk_lo, tk_hi, warp, a, b);
   float d[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-  mma_ktiles<K2, CB>(d, p0, static_cast<int64_t>(ntn) * kTW, xr, slot >= 0,
-                     a, b, win);
+  ktiles<K2, CB, false>(d, p0 + a * stride, stride, xr + a * 16, slot >= 0,
+                        b - a, win);
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     red[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
@@ -192,7 +237,7 @@ __device__ __forceinline__ void gemv_group(const uint32_t* __restrict__ tr,
     float acc = 0.f;
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) acc += red[w][m][nn];
-    y[static_cast<int64_t>(so) * n + n0 + nn] = acc;
+    y[static_cast<int64_t>(so) * g.n + n0 + nn] = acc;
   }
 }
 
@@ -219,7 +264,7 @@ __device__ __forceinline__ void ksplit_range(const GemvArgs& g, int& lo,
   }
 
 // grid (n / 32, S or 2S, ksplit): slot s multiplies expert slot_expert[s].
-template <int K2F>
+template <int K2F, bool kDot>
 __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
     exl3_moe_gemv_kernel(const GemvArgs g) {
   int s = blockIdx.y;
@@ -235,15 +280,15 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
   const uint32_t* tr = p.trellis + p.offs[e];
   const half* xr = p.x + static_cast<int64_t>(s) * g.k;
   float* yr = p.y + blockIdx.z * g.split_stride + static_cast<int64_t>(s) * g.n;
-  const int n0 = blockIdx.x * 32, ntn = g.n >> 4;
+  const int n0 = blockIdx.x * 32;
   __shared__ float red[kWarps][32];
-#define EXL3_SLOT(KK) gemv_slot<KK, kCbMul1>(tr, xr, yr, n0, ntn, lo, hi, red)
+#define EXL3_SLOT(KK) gemv_slot<KK, kCbMul1, kDot>(tr, g, xr, yr, n0, lo, hi, red)
   EXL3_K2_DISPATCH(K2F, (K2F != 0 ? 0 : p.k2[e]), EXL3_SLOT)
 #undef EXL3_SLOT
 }
 
 // grid (n / 32, G or 2G, ksplit): group g = rows group_rows[g * 8 ..] of
-// expert group_expert[g].
+// expert group_expert[g]; groups with expert -1 exit (shape-static grids).
 template <int K2F>
 __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
     exl3_moe_group_kernel(const GemvArgs g) {
@@ -260,20 +305,74 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
   ksplit_range(g, lo, hi);
   const uint32_t* tr = p.trellis + p.offs[e];
   float* yz = p.y + blockIdx.z * g.split_stride;
-  const int n0 = blockIdx.x * 32, ntn = g.n >> 4;
+  const int n0 = blockIdx.x * 32;
   __shared__ float red[kWarps][8][32];
 #define EXL3_GROUP(KK) \
-  gemv_group<KK, kCbMul1>(tr, gr, p.x, yz, g.k, g.n, n0, ntn, lo, hi, red)
+  gemv_group<KK, kCbMul1>(tr, g, gr, p.x, yz, n0, lo, hi, red)
   EXL3_K2_DISPATCH(K2F, (K2F != 0 ? 0 : p.k2[e]), EXL3_GROUP)
 #undef EXL3_GROUP
 }
 #undef EXL3_K2_DISPATCH
 
+// ---- token grouping: one block, one thread per slot (S <= kMaxGroupSlots) ----
+// Deterministic: groups are ordered by each expert's first slot, slots stay
+// in ascending order inside an expert, 8 rows per group. Unused group
+// entries are -1 (the grouped gemv grid is sized for S groups).
+__global__ void __launch_bounds__(kMaxGroupSlots)
+    exl3_moe_group_build_kernel(const int32_t* __restrict__ lid, int S,
+                                int32_t* __restrict__ gexp,
+                                int32_t* __restrict__ grows) {
+  __shared__ int se[kMaxGroupSlots];
+  __shared__ int base[kMaxGroupSlots];
+  __shared__ int wsum[32];
+  const int s = threadIdx.x, lane = s & 31, wid = s >> 5;
+  const int e = s < S ? lid[s] : -1;
+  se[s] = e;
+  for (int i = s; i < S * 8; i += blockDim.x) grows[i] = -1;
+  if (s < S) gexp[s] = -1;
+  __syncthreads();
+  int rank = 0, cnt = 0, first = -1;
+  if (e >= 0) {
+    for (int j = 0; j < S; ++j) {
+      if (se[j] != e) continue;
+      if (first < 0) first = j;
+      rank += j < s;
+      ++cnt;
+    }
+  }
+  const int ng = (e >= 0 && rank == 0) ? (cnt + 7) >> 3 : 0;
+  int v = ng;  // block exclusive scan of ng over slots
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int t = __shfl_up_sync(0xffffffffu, v, o);
+    if (lane >= o) v += t;
+  }
+  if (lane == 31) wsum[wid] = v;
+  __syncthreads();
+  if (wid == 0) {
+    int w = lane < static_cast<int>(blockDim.x >> 5) ? wsum[lane] : 0;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int t = __shfl_up_sync(0xffffffffu, w, o);
+      if (lane >= o) w += t;
+    }
+    wsum[lane] = w;
+  }
+  __syncthreads();
+  base[s] = v - ng + (wid ? wsum[wid - 1] : 0);
+  __syncthreads();
+  if (e >= 0) {
+    const int gi = base[first] + (rank >> 3);
+    grows[gi * 8 + (rank & 7)] = s;
+    if ((rank & 7) == 0) gexp[gi] = e;
+  }
+}
+
 // ---- glue (pre / mid / post), one warp per 128-chunk ----
 
 __device__ __forceinline__ void load4h(const half* p, float (&v)[4]) {
   const uint2 r = *reinterpret_cast<const uint2*>(p);
-  onecat::sm70::exl3::H2U32 a, b;
+  H2U32 a, b;
   a.u = r.x;
   b.u = r.y;
   const float2 f0 = __half22float2(a.h), f1 = __half22float2(b.h);
@@ -284,7 +383,7 @@ __device__ __forceinline__ void load4h(const half* p, float (&v)[4]) {
 }
 
 __device__ __forceinline__ void store4h(half* p, const float (&v)[4]) {
-  onecat::sm70::exl3::H2U32 a, b;
+  H2U32 a, b;
   a.h = __floats2half2_rn(v[0], v[1]);
   b.h = __floats2half2_rn(v[2], v[3]);
   *reinterpret_cast<uint2*>(p) = make_uint2(a.u, b.u);
@@ -299,13 +398,18 @@ __device__ __forceinline__ int glue_offset() {
 
 int glue_blocks(int width) { return (width / 128 + kGlueWarps - 1) / kGlueWarps; }
 
+// Also resolves each slot's local expert (map: global -> local or -1; NULL =
+// identity) into lid[s] for every later kernel of the forward.
 __global__ void __launch_bounds__(kGlueWarps * 32)
     exl3_moe_pre_kernel(const half* __restrict__ x, const int32_t* __restrict__ eid,
+                        const int32_t* __restrict__ map, int32_t* __restrict__ lid,
                         const half* __restrict__ suh_g,
                         const half* __restrict__ suh_u, half* __restrict__ xg,
                         half* __restrict__ xu, int k, int top_k) {
   const int s = blockIdx.y;
-  const int e = eid[s];
+  int e = eid[s];
+  if (e >= 0 && map != nullptr) e = map[e];
+  if (blockIdx.x == 0 && threadIdx.x == 0) lid[s] = e < 0 ? -1 : e;
   if (e < 0) return;
   const int o = glue_offset();
   if (o >= k) return;
@@ -325,16 +429,16 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
 
 __global__ void __launch_bounds__(kGlueWarps * 32)
     exl3_moe_mid_kernel(const float* __restrict__ yg, const float* __restrict__ yu,
-                        const int32_t* __restrict__ eid,
+                        const int32_t* __restrict__ lid,
                         const half* __restrict__ svh_g,
                         const half* __restrict__ svh_u,
                         const half* __restrict__ suh_d, half* __restrict__ h,
                         int n, float limit, int ksplit, int64_t split_stride) {
   const int s = blockIdx.y;
-  if (eid[s] < 0) return;
+  if (lid[s] < 0) return;
   const int o = glue_offset();
   if (o >= n) return;
-  const int64_t e = static_cast<int64_t>(eid[s]) * n + o;
+  const int64_t e = static_cast<int64_t>(lid[s]) * n + o;
   float g[4] = {0.f, 0.f, 0.f, 0.f}, u[4] = {0.f, 0.f, 0.f, 0.f};
   float sg[4], su[4], sd[4];
   for (int z = 0; z < ksplit; ++z) {  // split-K partials, fixed order
@@ -364,7 +468,7 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
 
 __global__ void __launch_bounds__(kGlueWarps * 32)
     exl3_moe_post_kernel(const float* __restrict__ yd,
-                         const int32_t* __restrict__ eid,
+                         const int32_t* __restrict__ lid,
                          const float* __restrict__ w,
                          const half* __restrict__ svh_d, float* __restrict__ out,
                          int n, int top_k, int ksplit, int64_t split_stride) {
@@ -374,7 +478,7 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
   for (int j = 0; j < top_k; ++j) {
     const int s = t * top_k + j;
-    const int e = eid[s];
+    const int e = lid[s];
     if (e < 0) continue;  // warp-uniform: every lane reads the same slot
     float v[4] = {0.f, 0.f, 0.f, 0.f}, sv[4];
     for (int z = 0; z < ksplit; ++z) {  // split-K partials, fixed order
@@ -400,24 +504,26 @@ OnecatStatus fail(const char* msg) {
 }
 
 template <int K2F>
-void launch_gemv_t(const GemvArgs& g, bool grouped, bool two,
+void launch_gemv_t(const GemvArgs& g, bool grouped, bool dot, bool two,
                    cudaStream_t st) {
   const dim3 grid(g.n / 32, two ? 2 * g.ny : g.ny, g.ksplit);
   if (grouped) {
     exl3_moe_group_kernel<K2F><<<grid, kWarps * 32, 0, st>>>(g);
+  } else if (dot) {
+    exl3_moe_gemv_kernel<K2F, true><<<grid, kWarps * 32, 0, st>>>(g);
   } else {
-    exl3_moe_gemv_kernel<K2F><<<grid, kWarps * 32, 0, st>>>(g);
+    exl3_moe_gemv_kernel<K2F, false><<<grid, kWarps * 32, 0, st>>>(g);
   }
 }
 
 OnecatStatus launch_gemv(const GemvArgs& g, int uniform_k2, bool grouped,
-                         bool two, cudaStream_t st) {
+                         bool dot, bool two, cudaStream_t st) {
   switch (uniform_k2) {
-    case 0: launch_gemv_t<0>(g, grouped, two, st); break;
-    case 2: launch_gemv_t<2>(g, grouped, two, st); break;
-    case 3: launch_gemv_t<3>(g, grouped, two, st); break;
-    case 4: launch_gemv_t<4>(g, grouped, two, st); break;
-    case 5: launch_gemv_t<5>(g, grouped, two, st); break;
+    case 0: launch_gemv_t<0>(g, grouped, dot, two, st); break;
+    case 2: launch_gemv_t<2>(g, grouped, dot, two, st); break;
+    case 3: launch_gemv_t<3>(g, grouped, dot, two, st); break;
+    case 4: launch_gemv_t<4>(g, grouped, dot, two, st); break;
+    case 5: launch_gemv_t<5>(g, grouped, dot, two, st); break;
     default: return fail("exl3 gemv: uniform_k2 must be 0 or 2..5");
   }
   return onecat::sm70::check_kernel_launch("exl3_moe_gemv");
@@ -439,7 +545,7 @@ OnecatStatus check_gemm_shape(int k, int n, int ksplit, int ny, bool two) {
 size_t align256(size_t v) { return (v + 255u) & ~static_cast<size_t>(255u); }
 
 struct FwdLayout {
-  size_t xg, xu, yg, yu, h, yd, total;
+  size_t xg, xu, yg, yu, h, yd, lid, gexp, grows, total;
 };
 
 FwdLayout forward_layout(const OnecatMoeExl3Desc& d) {
@@ -453,6 +559,9 @@ FwdLayout forward_layout(const OnecatMoeExl3Desc& d) {
   L.yu = off; off += align256(Z * S * I * sizeof(float));
   L.h = off;  off += align256(S * I * sizeof(half));
   L.yd = off; off += align256(Z * S * H * sizeof(float));
+  L.lid = off; off += align256(S * sizeof(int32_t));
+  L.gexp = off; off += align256(S * sizeof(int32_t));
+  L.grows = off; off += align256(S * 8 * sizeof(int32_t));
   L.total = off;
   return L;
 }
@@ -475,6 +584,9 @@ OnecatStatus check_forward(const OnecatMoeExl3Desc* d) {
   if (d->uniform_k2 != 0 && (d->uniform_k2 < kMinK2 || d->uniform_k2 > kMaxK2)) {
     return fail("onecat_moe_exl3_forward: uniform_k2 must be 0 or 2..5");
   }
+  if (d->flags & ~(kFlagDot | kFlagGroup | kFlagStrip)) {
+    return fail("onecat_moe_exl3_forward: unknown flags");
+  }
   return ONECAT_OK;
 }
 
@@ -489,6 +601,13 @@ extern "C" OnecatStatus onecat_moe_exl3_gemv(OnecatSession sess,
                                              OnecatStream stream) {
   if (desc == nullptr) return fail("onecat_moe_exl3_gemv: null desc");
   const bool grouped = desc->group_expert != nullptr;
+  const bool dot = (desc->flags & kFlagDot) != 0;
+  if (desc->flags & ~(kFlagDot | kFlagStrip)) {
+    return fail("onecat_moe_exl3_gemv: unknown flags (GROUP_TOKENS is a forward flag)");
+  }
+  if (grouped && dot) {
+    return fail("onecat_moe_exl3_gemv: DOT_HFMA2 is per-slot only");
+  }
   const int ny = grouped ? desc->num_groups : desc->num_slots;
   if (ny < 0 || desc->num_slots < 0) return fail("onecat_moe_exl3_gemv: negative count");
   if (ny == 0) return ONECAT_OK;
@@ -516,8 +635,9 @@ extern "C" OnecatStatus onecat_moe_exl3_gemv(OnecatSession sess,
   g.k = desc->k;
   g.n = desc->n;
   g.ksplit = desc->ksplit;
+  g.strip = (desc->flags & kFlagStrip) != 0;
   g.split_stride = static_cast<int64_t>(desc->num_slots) * desc->n;
-  return launch_gemv(g, desc->uniform_k2, grouped, false,
+  return launch_gemv(g, desc->uniform_k2, grouped, dot, false,
                      onecat::detail::unwrap_stream(stream));
 }
 
@@ -564,6 +684,9 @@ extern "C" OnecatStatus onecat_moe_exl3_forward(OnecatSession sess,
   float* yu = reinterpret_cast<float*>(ws + L.yu);
   half* hb = reinterpret_cast<half*>(ws + L.h);
   float* yd = reinterpret_cast<float*>(ws + L.yd);
+  int32_t* lid = reinterpret_cast<int32_t*>(ws + L.lid);
+  int32_t* gexp = reinterpret_cast<int32_t*>(ws + L.gexp);
+  int32_t* grows = reinterpret_cast<int32_t*>(ws + L.grows);
   if (S == 0) {
     ONECAT_CUDA_CHECK(cudaMemsetAsync(d.output, 0,
                                       static_cast<size_t>(d.num_tokens) * H * sizeof(float), cs));
@@ -571,26 +694,40 @@ extern "C" OnecatStatus onecat_moe_exl3_forward(OnecatSession sess,
   }
   if ((st = check_gemm_shape(H, I, d.ksplit, S, true)) != ONECAT_OK) return st;
   if ((st = check_gemm_shape(I, H, d.ksplit, S, false)) != ONECAT_OK) return st;
+  // Grouping pays only when two slots can share an expert; one token's top_k
+  // experts are distinct. Over kMaxGroupSlots slots the per-slot path runs.
+  const bool grouped = (d.flags & kFlagGroup) && d.num_tokens > 1 && S <= kMaxGroupSlots;
+  const bool dot = (d.flags & kFlagDot) && !grouped;
 
   exl3_moe_pre_kernel<<<dim3(glue_blocks(H), S), kGlueWarps * 32, 0, cs>>>(
-      static_cast<const half*>(d.hidden_states), d.expert_ids,
+      static_cast<const half*>(d.hidden_states), d.expert_ids, d.expert_map, lid,
       static_cast<const half*>(d.w1_suh), static_cast<const half*>(d.w3_suh), xg,
       xu, H, d.top_k);
   if ((st = onecat::sm70::check_kernel_launch("exl3_moe_pre")) != ONECAT_OK) return st;
+  if (grouped) {
+    const int threads = (S + 31) / 32 * 32;
+    exl3_moe_group_build_kernel<<<1, threads, 0, cs>>>(lid, S, gexp, grows);
+    if ((st = onecat::sm70::check_kernel_launch("exl3_moe_group_build")) != ONECAT_OK) {
+      return st;
+    }
+  }
 
   GemvArgs g{};
   g.a = Proj{static_cast<const uint32_t*>(d.w1_trellis), d.w13_offsets, d.w13_k2, xg, yg};
   g.b = Proj{static_cast<const uint32_t*>(d.w3_trellis), d.w13_offsets, d.w13_k2, xu, yu};
-  g.slot_expert = d.expert_ids;
-  g.ny = S;
+  g.slot_expert = lid;
+  g.group_expert = gexp;
+  g.group_rows = grows;
+  g.ny = S;  // groups: at most S (unused ones exit)
   g.k = H;
   g.n = I;
   g.ksplit = d.ksplit;
+  g.strip = (d.flags & kFlagStrip) != 0;
   g.split_stride = static_cast<int64_t>(S) * I;
-  if ((st = launch_gemv(g, d.uniform_k2, false, true, cs)) != ONECAT_OK) return st;
+  if ((st = launch_gemv(g, d.uniform_k2, grouped, dot, true, cs)) != ONECAT_OK) return st;
 
   exl3_moe_mid_kernel<<<dim3(glue_blocks(I), S), kGlueWarps * 32, 0, cs>>>(
-      yg, yu, d.expert_ids, static_cast<const half*>(d.w1_svh),
+      yg, yu, lid, static_cast<const half*>(d.w1_svh),
       static_cast<const half*>(d.w3_svh), static_cast<const half*>(d.w2_suh), hb,
       I, d.swiglu_limit, d.ksplit, g.split_stride);
   if ((st = onecat::sm70::check_kernel_launch("exl3_moe_mid")) != ONECAT_OK) return st;
@@ -600,10 +737,10 @@ extern "C" OnecatStatus onecat_moe_exl3_forward(OnecatSession sess,
   g.k = I;
   g.n = H;
   g.split_stride = static_cast<int64_t>(S) * H;
-  if ((st = launch_gemv(g, d.uniform_k2, false, false, cs)) != ONECAT_OK) return st;
+  if ((st = launch_gemv(g, d.uniform_k2, grouped, dot, false, cs)) != ONECAT_OK) return st;
 
   exl3_moe_post_kernel<<<dim3(glue_blocks(H), d.num_tokens), kGlueWarps * 32, 0, cs>>>(
-      yd, d.expert_ids, d.expert_weights, static_cast<const half*>(d.w2_svh),
+      yd, lid, d.expert_weights, static_cast<const half*>(d.w2_svh),
       d.output, H, d.top_k, d.ksplit, g.split_stride);
   return onecat::sm70::check_kernel_launch("exl3_moe_post");
 }

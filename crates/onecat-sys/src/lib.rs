@@ -52,6 +52,9 @@ pub use ffi::{
     OnecatVisionRope2dDesc, OnecatVisionSdpaDesc, OnecatVisionSpatialMergeDesc,
     OnecatVramPoolStats, OnecatWideResDesc,
 };
+pub use ffi::{
+    ONECAT_MOE_EXL3_DOT_HFMA2, ONECAT_MOE_EXL3_GROUP_TOKENS, ONECAT_MOE_EXL3_STRIP_MAJOR,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OnecatError {

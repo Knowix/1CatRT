@@ -11,7 +11,8 @@
 //      inputs at DeepSeek-V4.1 expert shapes vs fp64 matmul over What.
 //   4. onecat_moe_exl3_forward (mixed rates, -1 slots, swiglu clamp) vs host.
 //   5. Optional: `test_exl3_moe --real <dir>` repeats 2-4 on real checkpoint
-//      tensors; `--bench` (or `--bench-only`) times the fused gemv / forward on one V100.
+//      tensors, plus 10-repeat bit-determinism of every forward variant; `--bench` (or `--bench-only`) times the fused gemv / forward on one V100;
+//      `--bench-ep <rates>` times an EP4-shaped decode layer (see bench_ep).
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero getenv().
 
 #include "onecat/ops.h"
@@ -230,6 +231,14 @@ struct Dev {
     cudaDeviceSynchronize();
   }
   ~Dev() { if (p) cudaFree(p); }
+  void assign(const std::vector<T>& h) {  // replace the buffer with a copy of h
+    if (p) cudaFree(p);
+    p = nullptr;
+    n = h.size();
+    if (cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)) != cudaSuccess) p = nullptr;
+    if (p) cudaMemcpy(p, h.data(), n * sizeof(T), cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
+  }
   Dev(const Dev&) = delete;
   Dev& operator=(const Dev&) = delete;
   std::vector<T> get() const {
@@ -291,6 +300,14 @@ struct ErrStat {
 // norm error must stay below u * sqrt(k) (4.3e-6 at k = 5120).
 double fp32_sum_bound(int k) { return std::ldexp(1.0, -24) * std::sqrt(static_cast<double>(k)); }
 
+// ONECAT_MOE_EXL3_DOT_HFMA2 bar (vs fp64 over the same fp16 operands): each
+// 16-row k-tile partial is summed in fp16 (two HFMA2 chains of 4 + one HADD2,
+// about 5 roundings of at most u = 2^-11 relative each), then accumulated in
+// fp32. Independent rounding errors give norm_rel ~ u / sqrt(3) * sqrt(5)
+// ~= 6e-4 (THEORETICAL); the bar allows about 3x that.
+constexpr double kDotNormBar = 2e-3;
+constexpr double kDotAbsBar = 1e-2;
+
 // ---------------------------------------------------------------------------
 // 1-2: codebook and dequant
 // ---------------------------------------------------------------------------
@@ -336,7 +353,7 @@ bool test_codebooks() {
 
 bool run_dequant(const std::vector<uint16_t>& tr, int k, int n, int k2, int cb,
                  int n_start, int n_count, const char* label, OnecatStream stream,
-                 double* max_err_out = nullptr) {
+                 double* max_err_out = nullptr, bool transposed = false) {
   bool ok = true;
   const auto ref = ref_dequant(tr, k, n, k2, cb);
   Dev<uint16_t> dtr(tr), dout(static_cast<size_t>(k) * n_count);
@@ -347,10 +364,11 @@ bool run_dequant(const std::vector<uint16_t>& tr, int k, int n, int k2, int cb,
   d.n_total = n;
   d.n_start = n_start;
   d.n_count = n_count;
-  d.ldo = n_count;
+  d.ldo = transposed ? k : n_count;
   d.k2 = k2;
   d.codebook = cb;
   d.apply_hadamard = false;
+  d.out_transposed = transposed;
   CHECK_OK(onecat_dequant_exl3_to_fp16(&d, stream));
   CHECK_CUDA(cudaStreamSynchronize(nullptr));
   CHECK_CUDA(cudaDeviceSynchronize());
@@ -359,7 +377,8 @@ bool run_dequant(const std::vector<uint16_t>& tr, int k, int n, int k2, int cb,
   double max_err = 0;
   for (int r = 0; r < k; ++r) {
     for (int c = 0; c < n_count; ++c) {
-      const uint16_t g = got[static_cast<size_t>(r) * n_count + c];
+      const uint16_t g = transposed ? got[static_cast<size_t>(c) * k + r]
+                                    : got[static_cast<size_t>(r) * n_count + c];
       const uint16_t e = ref[static_cast<size_t>(r) * n + n_start + c];
       if (g != e && bad < 4) {
         std::fprintf(stderr, "  %s mismatch r=%d c=%d (tile %d,%d elem %d) got %04x want %04x\n", label,
@@ -370,8 +389,9 @@ bool run_dequant(const std::vector<uint16_t>& tr, int k, int n, int k2, int cb,
     }
   }
   EXPECT(bad == 0, "%s: %zu fp16 values differ (max abs err %.3g)", label, bad, max_err);
-  std::printf("[%s] dequant What %-28s k=%d n=%d cols=[%d,%d) K2=%d cb=%d: %zu/%zu differ, max_abs_err=%.3g\n",
-              bad ? "FAIL" : "PASS", label, k, n, n_start, n_start + n_count, k2, cb, bad,
+  std::printf("[%s] dequant What %-28s k=%d n=%d cols=[%d,%d) K2=%d cb=%d%s: %zu/%zu differ, max_abs_err=%.3g\n",
+              bad ? "FAIL" : "PASS", label, k, n, n_start, n_start + n_count, k2, cb,
+              transposed ? " transposed" : "", bad,
               static_cast<size_t>(k) * n_count, max_err);
   if (max_err_out) *max_err_out = max_err;
   return ok;
@@ -379,7 +399,7 @@ bool run_dequant(const std::vector<uint16_t>& tr, int k, int n, int k2, int cb,
 
 bool run_dequant_had(const std::vector<uint16_t>& tr, const std::vector<uint16_t>& suh,
                      const std::vector<uint16_t>& svh, int k, int n, int k2,
-                     const char* label, OnecatStream stream) {
+                     const char* label, OnecatStream stream, bool transposed = false) {
   bool ok = true;
   const auto what = ref_dequant(tr, k, n, k2, kCbMul1);
   const auto ref = ref_reconstruct(what, k, n, suh, svh);
@@ -395,18 +415,25 @@ bool run_dequant_had(const std::vector<uint16_t>& tr, const std::vector<uint16_t
   d.n_total = n;
   d.n_start = 0;
   d.n_count = n;
-  d.ldo = n;
+  d.ldo = transposed ? k : n;
   d.k2 = k2;
   d.codebook = kCbMul1;
   d.apply_hadamard = true;
+  d.out_transposed = transposed;
   CHECK_OK(onecat_dequant_exl3_to_fp16(&d, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
   const auto got = dout.get();
   ErrStat es;
-  for (size_t i = 0; i < got.size(); ++i) es.add(h2f(got[i]), ref[i]);
+  for (int r = 0; r < k; ++r) {
+    for (int c = 0; c < n; ++c) {
+      const size_t gi = transposed ? static_cast<size_t>(c) * k + r : static_cast<size_t>(r) * n + c;
+      es.add(h2f(got[gi]), ref[static_cast<size_t>(r) * n + c]);
+    }
+  }
   EXPECT(es.max_abs <= 1e-3, "%s: reconstruct max abs err %.3g > 1e-3", label, es.max_abs);
-  std::printf("[%s] dequant W=diag(suh)H.What.H diag(svh) %-20s k=%d n=%d K2=%d: max_abs_err=%.3g (max|W|=%.3g, norm_rel=%.3g)\n",
-              es.max_abs <= 1e-3 ? "PASS" : "FAIL", label, k, n, k2, es.max_abs, es.max_ref,
+  std::printf("[%s] dequant W=diag(suh)H.What.H diag(svh) %-20s k=%d n=%d K2=%d%s: max_abs_err=%.3g (max|W|=%.3g, norm_rel=%.3g)\n",
+              es.max_abs <= 1e-3 ? "PASS" : "FAIL", label, k, n, k2, transposed ? " transposed" : "",
+              es.max_abs, es.max_ref,
               es.norm_rel());
   return ok;
 }
@@ -434,6 +461,13 @@ bool test_dequant(OnecatStream stream) {
     const auto tr = random_trellis(rng, 256, 1024, 12);
     ok = run_dequant(tr, 256, 1024, 12, kCbMul1, 0, 1024, "slice-full", stream) && ok;
     ok = run_dequant(tr, 256, 1024, 12, kCbMul1, 384, 256, "slice", stream) && ok;
+    ok = run_dequant(tr, 256, 1024, 12, kCbMul1, 384, 256, "slice", stream, nullptr, true) && ok;
+  }
+  {  // [out, in] (transposed) output with the Hadamard path
+    const auto tr = random_trellis(rng, 512, 384, 10);
+    const auto suh = random_scales(rng, 512, 0.005f, 0.05f);
+    const auto svh = random_scales(rng, 384, 0.005f, 0.05f);
+    ok = run_dequant_had(tr, suh, svh, 512, 384, 10, "[32,24]", stream, true) && ok;
   }
   for (int k2 : {10, 12, 3, 5}) {
     const auto tr = random_trellis(rng, 5120, 2304, k2);
@@ -471,14 +505,45 @@ ExpertSet make_experts(std::mt19937_64& rng, int k, int n, const std::vector<int
 struct GemvRun {
   int k, n, ksplit, uniform_k2;
   bool grouped;
+  uint32_t flags = 0;  // ONECAT_MOE_EXL3_DOT_HFMA2 | ONECAT_MOE_EXL3_STRIP_MAJOR
 };
+
+// ExLlamaV3 native [k/16, n/16, 8 k2] -> strip-major [n/32, k/16, 2, 8 k2]
+// (tile contents unchanged), per expert; offsets stay valid.
+std::vector<uint16_t> to_strip_major(const std::vector<uint16_t>& w, const std::vector<int64_t>& offs,
+                                     const std::vector<int32_t>& rates, int k, int n) {
+  std::vector<uint16_t> o(w.size());
+  const int kt = k / 16, nt = n / 16;
+  for (size_t e = 0; e < offs.size(); ++e) {
+    const size_t tw = 8 * static_cast<size_t>(rates[e]);  // uint16 per tile
+    const size_t b = static_cast<size_t>(offs[e]) * 2;
+    for (int tk = 0; tk < kt; ++tk) {
+      for (int tn = 0; tn < nt; ++tn) {
+        const size_t src = b + (static_cast<size_t>(tk) * nt + tn) * tw;
+        const size_t dst = b + ((static_cast<size_t>(tn / 2) * kt + tk) * 2 + (tn & 1)) * tw;
+        std::copy(w.begin() + src, w.begin() + src + tw, o.begin() + dst);
+      }
+    }
+  }
+  return o;
+}
+
+const char* flag_name(uint32_t f) {
+  static char buf[64];
+  std::snprintf(buf, sizeof buf, "%s%s%s%s", f ? "" : "mma", (f & ONECAT_MOE_EXL3_DOT_HFMA2) ? "dot" : "",
+                (f & ONECAT_MOE_EXL3_GROUP_TOKENS) ? "+group" : "", (f & ONECAT_MOE_EXL3_STRIP_MAJOR) ? "+strip" : "");
+  return buf;
+}
 
 // y[s] = x[s] @ What[slot_expert[s]] through the C ABI; returns summed partials.
 bool run_gemv(const ExpertSet& es, const std::vector<int32_t>& slot_expert,
               const std::vector<uint16_t>& x, const GemvRun& g,
               std::vector<float>& y_out, OnecatStream stream) {
   const int S = static_cast<int>(slot_expert.size());
-  Dev<uint16_t> dtr(es.words16), dx(x);
+  Dev<uint16_t> dtr((g.flags & ONECAT_MOE_EXL3_STRIP_MAJOR)
+                        ? to_strip_major(es.words16, es.offs, es.k2, g.k, g.n)
+                        : es.words16),
+      dx(x);
   Dev<int64_t> doffs(es.offs);
   Dev<int32_t> dk2(es.k2), dslot(slot_expert);
   Dev<float> dy(static_cast<size_t>(g.ksplit) * S * g.n);
@@ -512,6 +577,7 @@ bool run_gemv(const ExpertSet& es, const std::vector<int32_t>& slot_expert,
   d.ksplit = g.ksplit;
   d.uniform_k2 = g.uniform_k2;
   d.codebook = kCbMul1;
+  d.flags = g.flags;
   CHECK_OK(onecat_moe_exl3_gemv(nullptr, &d, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
   const auto y = dy.get();
@@ -536,8 +602,11 @@ bool test_gemv_onehot(OnecatStream stream) {
     slot_expert[s] = s / k;
     x[static_cast<size_t>(s) * k + s % k] = h_bits(__float2half_rn(1.f));
   }
+  constexpr uint32_t kDot = ONECAT_MOE_EXL3_DOT_HFMA2, kStrip = ONECAT_MOE_EXL3_STRIP_MAJOR;
   for (const GemvRun g : {GemvRun{k, n, 1, 0, false}, GemvRun{k, n, 3, 0, false},
-                          GemvRun{k, n, 1, 0, true}, GemvRun{k, n, 2, 0, true}}) {
+                          GemvRun{k, n, 1, 0, true}, GemvRun{k, n, 2, 0, true},
+                          GemvRun{k, n, 1, 0, false, kStrip}, GemvRun{k, n, 2, 0, true, kStrip},
+                          GemvRun{k, n, 1, 0, false, kDot}, GemvRun{k, n, 3, 0, false, kDot | kStrip}}) {
     std::vector<float> y;
     if (!run_gemv(es, slot_expert, x, g, y, stream)) return false;
     size_t bad = 0;
@@ -548,17 +617,19 @@ bool test_gemv_onehot(OnecatStream stream) {
       }
     }
     EXPECT(bad == 0, "one-hot gemv (ksplit %d grouped %d): %zu values differ", g.ksplit, g.grouped, bad);
-    std::printf("[%s] fused gemv one-hot, mixed K2={2,3,4,5} ksplit=%d %s: %zu/%d values differ from What\n",
-                bad ? "FAIL" : "PASS", g.ksplit, g.grouped ? "grouped" : "per-slot", bad, S * n);
+    std::printf("[%s] fused gemv one-hot, mixed K2={2,3,4,5} ksplit=%d %s %s: %zu/%d values differ from What\n",
+                bad ? "FAIL" : "PASS", g.ksplit, g.grouped ? "grouped" : "per-slot", flag_name(g.flags), bad, S * n);
   }
   for (int r : rates) {  // uniform-rate kernels
     const ExpertSet eu = make_experts(rng, k, n, {r, r});
     std::vector<int32_t> se(2 * k);
     for (int s = 0; s < 2 * k; ++s) se[s] = s / k;
     std::vector<float> y;
-    for (bool grouped : {false, true}) {
+    for (int mode = 0; mode < 3; ++mode) {
+      const bool grouped = mode == 1;
+      const uint32_t fl = mode == 2 ? kDot : 0u;
       if (!run_gemv(eu, se, std::vector<uint16_t>(x.begin(), x.begin() + 2 * k * k),
-                    GemvRun{k, n, 1, r, grouped}, y, stream)) {
+                    GemvRun{k, n, 1, r, grouped, fl}, y, stream)) {
         return false;
       }
       size_t bad = 0;
@@ -569,8 +640,8 @@ bool test_gemv_onehot(OnecatStream stream) {
         }
       }
       EXPECT(bad == 0, "one-hot uniform K2=%d: %zu differ", r, bad);
-      std::printf("[%s] fused gemv one-hot, uniform K2=%d %s: %zu/%d differ\n", bad ? "FAIL" : "PASS",
-                  r, grouped ? "grouped" : "per-slot", bad, 2 * k * n);
+      std::printf("[%s] fused gemv one-hot, uniform K2=%d %s %s: %zu/%d differ\n", bad ? "FAIL" : "PASS",
+                  r, grouped ? "grouped" : "per-slot", flag_name(fl), bad, 2 * k * n);
     }
   }
   return ok;
@@ -596,18 +667,31 @@ bool test_gemv_random(OnecatStream stream) {
           for (int c = 0; c < n; ++c) yr[c] += xv * h2f(wr[c]);
         }
       }
+      std::vector<float> y_native;
       for (const GemvRun g : {GemvRun{k, n, 1, 0, false}, GemvRun{k, n, 4, k2, false},
-                              GemvRun{k, n, 1, 0, true}}) {
+                              GemvRun{k, n, 1, 0, true},
+                              GemvRun{k, n, 1, 0, false, ONECAT_MOE_EXL3_STRIP_MAJOR},
+                              GemvRun{k, n, 1, 0, false, ONECAT_MOE_EXL3_DOT_HFMA2},
+                              GemvRun{k, n, 4, k2, false, ONECAT_MOE_EXL3_DOT_HFMA2}}) {
         std::vector<float> y;
         if (!run_gemv(es, slot_expert, x, g, y, stream)) return false;
+        if (g.ksplit == 1 && !g.grouped && g.flags == 0) y_native = y;
+        if (g.flags == ONECAT_MOE_EXL3_STRIP_MAJOR) {  // same arithmetic, other address map
+          size_t diff = 0;
+          for (size_t i = 0; i < y.size(); ++i) diff += y[i] != y_native[i];
+          EXPECT(diff == 0, "strip-major gemv K2=%d: %zu values differ from native", k2, diff);
+        }
         ErrStat st;
         for (size_t i = 0; i < y.size(); ++i) st.add(y[i], ref[i]);
-        const bool pass = st.max_abs <= 1e-5 * st.max_ref + 1e-6 &&
-                          st.norm_rel() <= fp32_sum_bound(k);
+        const bool dot = (g.flags & ONECAT_MOE_EXL3_DOT_HFMA2) != 0;
+        const bool pass = dot ? (st.norm_rel() <= kDotNormBar && st.max_abs <= kDotAbsBar * st.max_ref)
+                              : (st.max_abs <= 1e-5 * st.max_ref + 1e-6 &&
+                                 st.norm_rel() <= fp32_sum_bound(k));
         EXPECT(pass, "random gemv K2=%d k=%d n=%d: max_abs=%.3g max_ref=%.3g", k2, k, n, st.max_abs, st.max_ref);
-        std::printf("[%s] fused gemv vs fp64 matmul over What, K2=%d k=%d n=%d S=%d ksplit=%d %s%s: max_abs=%.3g (max|y|=%.3g) max_rel=%.3g norm_rel=%.3g\n",
+        std::printf("[%s] fused gemv vs fp64 matmul over What, K2=%d k=%d n=%d S=%d ksplit=%d %s%s %s: max_abs=%.3g (max|y|=%.3g) max_rel=%.3g norm_rel=%.3g\n",
                     pass ? "PASS" : "FAIL", k2, k, n, S, g.ksplit, g.grouped ? "grouped" : "per-slot",
-                    g.uniform_k2 ? " uniform" : " mixed", st.max_abs, st.max_ref, st.max_rel, st.norm_rel());
+                    g.uniform_k2 ? " uniform" : " mixed", flag_name(g.flags), st.max_abs, st.max_ref,
+                    st.max_rel, st.norm_rel());
       }
     }
   }
@@ -689,29 +773,53 @@ std::vector<double> ref_forward(const MoeWeights& m, const std::vector<uint16_t>
   return out;
 }
 
-bool run_forward(const MoeWeights& m, int T, int top_k, float limit, int ksplit,
-                 unsigned seed, const char* label, OnecatSession sess, OnecatStream stream) {
-  bool ok = true;
+struct FwdInputs {
+  std::vector<uint16_t> x;
+  std::vector<int32_t> ids;  // local expert ids, -1 = not this rank
+  std::vector<float> wts;
+};
+
+FwdInputs make_inputs(const MoeWeights& m, int T, int top_k, unsigned seed, bool drop_one = true) {
   std::mt19937_64 rng(seed);
-  const int H = m.H, I = m.I, E = m.E, S = T * top_k;
-  const auto x = random_x(rng, static_cast<size_t>(T) * H, 1.f);
-  std::vector<int32_t> ids(S);
-  std::vector<float> wts(S);
+  FwdInputs in;
+  const int E = m.E, S = T * top_k;
+  in.x = random_x(rng, static_cast<size_t>(T) * m.H, 1.f);
+  in.ids.resize(S);
+  in.wts.resize(S);
   for (int t = 0; t < T; ++t) {
     std::vector<int> perm(E);
     for (int e = 0; e < E; ++e) perm[e] = e;
     std::shuffle(perm.begin(), perm.end(), rng);
     for (int j = 0; j < top_k; ++j) {
-      ids[t * top_k + j] = perm[j % E];
-      wts[t * top_k + j] = 0.1f + 0.3f * static_cast<float>(rng() % 1000) / 1000.f;
+      in.ids[t * top_k + j] = perm[j % E];
+      in.wts[t * top_k + j] = 0.1f + 0.3f * static_cast<float>(rng() % 1000) / 1000.f;
     }
   }
-  if (S > 2) ids[1] = -1;  // a slot owned by another rank
-  Dev<uint16_t> dx(x), d1(m.w1.words16), d3(m.w3.words16), d2(m.w2.words16);
+  if (drop_one && S > 2) in.ids[1] = -1;  // a slot owned by another rank
+  return in;
+}
+
+// One forward through the C ABI. use_map: pass global ids 4 e + 1 with an
+// expert_map [4 E] (global 4 e + 2 = an expert of another rank, map -1).
+bool gpu_forward(const MoeWeights& m, const FwdInputs& in, int T, int top_k, float limit,
+                 int ksplit, uint32_t flags, bool use_map, std::vector<float>& out,
+                 OnecatSession sess, OnecatStream stream) {
+  const int H = m.H, I = m.I, E = m.E;
+  const bool strip = (flags & ONECAT_MOE_EXL3_STRIP_MAJOR) != 0;
+  std::vector<int32_t> ids = in.ids, map;
+  if (use_map) {
+    map.assign(static_cast<size_t>(4) * E, -1);
+    for (int e = 0; e < E; ++e) map[4 * e + 1] = e;
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = ids[i] >= 0 ? 4 * ids[i] + 1 : 4 * (static_cast<int>(i) % E) + 2;
+  }
+  Dev<uint16_t> dx(in.x);
+  Dev<uint16_t> d1(strip ? to_strip_major(m.w1.words16, m.w1.offs, m.w1.k2, H, I) : m.w1.words16);
+  Dev<uint16_t> d3(strip ? to_strip_major(m.w3.words16, m.w3.offs, m.w3.k2, H, I) : m.w3.words16);
+  Dev<uint16_t> d2(strip ? to_strip_major(m.w2.words16, m.w2.offs, m.w2.k2, I, H) : m.w2.words16);
   Dev<uint16_t> s1u(m.s1u), s1v(m.s1v), s3u(m.s3u), s3v(m.s3v), s2u(m.s2u), s2v(m.s2v);
   Dev<int64_t> o13(m.w1.offs), o2(m.w2.offs);
-  Dev<int32_t> k13(m.w1.k2), k2(m.w2.k2), dids(ids);
-  Dev<float> dw(wts), dout(static_cast<size_t>(T) * H);
+  Dev<int32_t> k13(m.w1.k2), k2(m.w2.k2), dids(ids), dmap(use_map ? map : std::vector<int32_t>(1, 0));
+  Dev<float> dw(in.wts), dout(static_cast<size_t>(T) * H);
   OnecatMoeExl3Desc d{};
   d.hidden_states = dx.p;
   d.expert_ids = dids.p;
@@ -739,6 +847,8 @@ bool run_forward(const MoeWeights& m, int T, int top_k, float limit, int ksplit,
   d.uniform_k2 = 0;
   d.codebook = kCbMul1;
   d.swiglu_limit = limit;
+  d.flags = flags;
+  d.expert_map = use_map ? dmap.p : nullptr;
   size_t ws_bytes = 0;
   CHECK_OK(onecat_moe_exl3_workspace_size(&d, &ws_bytes));
   Dev<uint8_t> ws(ws_bytes);
@@ -746,16 +856,93 @@ bool run_forward(const MoeWeights& m, int T, int top_k, float limit, int ksplit,
   d.workspace_bytes = ws_bytes;
   CHECK_OK(onecat_moe_exl3_forward(sess, &d, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
-  const auto got = dout.get();
-  const auto ref16 = ref_forward(m, x, ids, wts, T, top_k, limit, true);
-  const auto ref64 = ref_forward(m, x, ids, wts, T, top_k, limit, false);
+  out = dout.get();
+  return true;
+}
+
+bool run_forward(const MoeWeights& m, int T, int top_k, float limit, int ksplit,
+                 unsigned seed, const char* label, OnecatSession sess, OnecatStream stream,
+                 uint32_t flags = 0) {
+  bool ok = true;
+  const FwdInputs in = make_inputs(m, T, top_k, seed);
+  std::vector<float> got;
+  if (!gpu_forward(m, in, T, top_k, limit, ksplit, flags, false, got, sess, stream)) return false;
+  const auto ref16 = ref_forward(m, in.x, in.ids, in.wts, T, top_k, limit, true);
+  const auto ref64 = ref_forward(m, in.x, in.ids, in.wts, T, top_k, limit, false);
   ErrStat a, b;
   for (size_t i = 0; i < got.size(); ++i) { a.add(got[i], ref16[i]); b.add(got[i], ref64[i]); }
-  const bool pass = a.norm_rel() <= 1e-3 && a.max_abs <= 1e-2 * a.max_ref;
+  const bool dot = (flags & ONECAT_MOE_EXL3_DOT_HFMA2) != 0;
+  const double bar = dot ? 3e-3 : 1e-3;
+  const bool pass = a.norm_rel() <= bar && a.max_abs <= 1e-2 * a.max_ref;
   EXPECT(pass, "%s forward: norm_rel %.3g max_abs %.3g max_ref %.3g", label, a.norm_rel(), a.max_abs, a.max_ref);
-  std::printf("[%s] forward %-14s T=%d top_k=%d ksplit=%d limit=%.1f: vs fp16-staged ref max_abs=%.3g (max|y|=%.3g) norm_rel=%.3g | vs pure fp64 ref max_abs=%.3g norm_rel=%.3g\n",
-              pass ? "PASS" : "FAIL", label, T, top_k, ksplit, limit, a.max_abs, a.max_ref,
-              a.norm_rel(), b.max_abs, b.norm_rel());
+  std::printf("[%s] forward %-14s T=%d top_k=%d ksplit=%d limit=%.1f %-10s: vs fp16-staged ref max_abs=%.3g (max|y|=%.3g) norm_rel=%.3g | vs pure fp64 ref max_abs=%.3g norm_rel=%.3g\n",
+              pass ? "PASS" : "FAIL", label, T, top_k, ksplit, limit, flag_name(flags), a.max_abs,
+              a.max_ref, a.norm_rel(), b.max_abs, b.norm_rel());
+  return ok;
+}
+
+// Paths that must not change a single bit: token grouping (same per-row MMA
+// chain), strip-major tiles (same arithmetic, other addresses), the expert
+// map (EP ids), and their combination, against the plain per-slot forward.
+bool test_forward_variants(const MoeWeights& m, int T, int top_k, int ksplit, unsigned seed,
+                           const char* label, OnecatSession sess, OnecatStream stream) {
+  bool ok = true;
+  const FwdInputs in = make_inputs(m, T, top_k, seed);
+  std::vector<float> base;
+  if (!gpu_forward(m, in, T, top_k, 10.f, ksplit, 0, false, base, sess, stream)) return false;
+  struct V { uint32_t flags; bool map; };
+  constexpr uint32_t kG = ONECAT_MOE_EXL3_GROUP_TOKENS, kS = ONECAT_MOE_EXL3_STRIP_MAJOR;
+  for (const V v : {V{kG, false}, V{kS, false}, V{0, true}, V{kG | kS, true}}) {
+    std::vector<float> y;
+    if (!gpu_forward(m, in, T, top_k, 10.f, ksplit, v.flags, v.map, y, sess, stream)) return false;
+    size_t diff = 0;
+    for (size_t i = 0; i < y.size(); ++i) diff += y[i] != base[i];
+    EXPECT(diff == 0, "%s forward %s%s: %zu values differ from per-slot", label, flag_name(v.flags),
+           v.map ? "+map" : "", diff);
+    std::printf("[%s] forward %-14s T=%d top_k=%d ksplit=%d %s%s == per-slot mma: %zu/%zu values differ\n",
+                diff ? "FAIL" : "PASS", label, T, top_k, ksplit, flag_name(v.flags), v.map ? "+map" : "",
+                diff, y.size());
+  }
+  return ok;
+}
+
+// Run-to-run determinism: the forward has no float atomics (split-K partials
+// and the top-k expert combine are summed in a fixed order, the token grouping
+// is an integer scan), so every repeat must give the same bits. Each repeat
+// allocates fresh buffers and a fresh workspace. The FNV-1a hash is printed so
+// two processes can be compared too.
+uint64_t fnv1a(const std::vector<float>& v) {
+  uint64_t h = 1469598103934665603ull;
+  const auto* b = reinterpret_cast<const unsigned char*>(v.data());
+  for (size_t i = 0; i < v.size() * sizeof(float); ++i) h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+
+bool test_determinism(const MoeWeights& m, const char* label, int reps, OnecatSession sess,
+                      OnecatStream stream) {
+  bool ok = true;
+  constexpr uint32_t kD = ONECAT_MOE_EXL3_DOT_HFMA2, kG = ONECAT_MOE_EXL3_GROUP_TOKENS,
+                     kS = ONECAT_MOE_EXL3_STRIP_MAJOR;
+  struct V { uint32_t flags; bool map; };
+  for (const int T : {1, 4, 8}) {
+    const FwdInputs in = make_inputs(m, T, 4, 41 + T);
+    for (const int ks : {1, 2, 4}) {
+      for (const V v : {V{0, false}, V{kD, false}, V{kG, false}, V{kG | kS, true}}) {
+        std::vector<float> first, y;
+        if (!gpu_forward(m, in, T, 4, 10.f, ks, v.flags, v.map, first, sess, stream)) return false;
+        int bad = 0;
+        for (int r = 1; r < reps; ++r) {
+          if (!gpu_forward(m, in, T, 4, 10.f, ks, v.flags, v.map, y, sess, stream)) return false;
+          bad += std::memcmp(y.data(), first.data(), y.size() * sizeof(float)) != 0;
+        }
+        EXPECT(bad == 0, "%s determinism T=%d ksplit=%d %s%s: %d of %d repeats differ", label, T, ks,
+               flag_name(v.flags), v.map ? "+map" : "", bad, reps - 1);
+        std::printf("[%s] determinism %-14s T=%d top_k=4 ksplit=%d %-12s%-4s: %d/%d repeats differ from repeat 0, fnv1a=%016llx\n",
+                    bad ? "FAIL" : "PASS", label, T, ks, flag_name(v.flags), v.map ? "+map" : "", bad,
+                    reps - 1, static_cast<unsigned long long>(fnv1a(first)));
+      }
+    }
+  }
   return ok;
 }
 
@@ -777,6 +964,10 @@ bool test_forward(OnecatSession sess, OnecatStream stream) {
   m.s2v = random_scales(rng, m.E * m.H, 0.2f, 1.f);
   bool ok = run_forward(m, 4, 6, 10.f, 1, 11, "mixed-K2", sess, stream);
   ok = run_forward(m, 3, 4, 0.f, 2, 12, "mixed-K2", sess, stream) && ok;
+  ok = run_forward(m, 4, 6, 10.f, 1, 11, "mixed-K2", sess, stream, ONECAT_MOE_EXL3_DOT_HFMA2) && ok;
+  // T = 9 with top_k 6 of 6 experts: every expert has 9 slots -> 2 groups each
+  ok = test_forward_variants(m, 9, 6, 1, 13, "mixed-K2", sess, stream) && ok;
+  ok = test_forward_variants(m, 4, 5, 2, 14, "mixed-K2", sess, stream) && ok;
   return ok;
 }
 
@@ -828,25 +1019,32 @@ bool test_real(const std::string& dir, OnecatSession sess, OnecatStream stream) 
       es.offs = {0};
       es.k2 = {k2};
       es.what.push_back(ref_dequant(tr, k, n, k2, kCbMul1));
-      const int S = 4;
-      const std::vector<int32_t> se(S, 0);
-      const auto x = random_x(rng, static_cast<size_t>(S) * k, 1.f);
-      std::vector<double> ref(static_cast<size_t>(S) * n, 0.0);
-      for (int s = 0; s < S; ++s) {
-        for (int r = 0; r < k; ++r) {
-          const double xv = h2f(x[static_cast<size_t>(s) * k + r]);
-          for (int c = 0; c < n; ++c) ref[static_cast<size_t>(s) * n + c] += xv * h2f(es.what[0][static_cast<size_t>(r) * n + c]);
+      // T = 1 / 4 / 8 rows through this expert: default MMA path and the
+      // DOT_HFMA2 path, both vs fp64 over What (the DOT error bar on real data).
+      for (const int S : {1, 4, 8}) {
+        const std::vector<int32_t> se(S, 0);
+        const auto x = random_x(rng, static_cast<size_t>(S) * k, 1.f);
+        std::vector<double> ref(static_cast<size_t>(S) * n, 0.0);
+        for (int s = 0; s < S; ++s) {
+          for (int r = 0; r < k; ++r) {
+            const double xv = h2f(x[static_cast<size_t>(s) * k + r]);
+            for (int c = 0; c < n; ++c) ref[static_cast<size_t>(s) * n + c] += xv * h2f(es.what[0][static_cast<size_t>(r) * n + c]);
+          }
+        }
+        for (const uint32_t fl : {0u, ONECAT_MOE_EXL3_DOT_HFMA2}) {
+          std::vector<float> y;
+          if (!run_gemv(es, se, x, GemvRun{k, n, 1, 0, false, fl}, y, stream)) return false;
+          ErrStat st;
+          for (size_t i = 0; i < y.size(); ++i) st.add(y[i], ref[i]);
+          const bool pass = fl ? (st.norm_rel() <= kDotNormBar && st.max_abs <= kDotAbsBar * st.max_ref)
+                               : (st.max_abs <= 1e-5 * st.max_ref + 1e-6 &&
+                                  st.norm_rel() <= fp32_sum_bound(k));
+          EXPECT(pass, "%s real gemv %s max_abs %.3g norm_rel %.3g", name, flag_name(fl), st.max_abs, st.norm_rel());
+          std::printf("[%s] fused gemv real %-34s K2=%d T=%d %-4s: max_abs=%.3g (max|y|=%.3g) max_rel=%.3g norm_rel=%.3g\n",
+                      pass ? "PASS" : "FAIL", name, k2, S, flag_name(fl), st.max_abs, st.max_ref, st.max_rel,
+                      st.norm_rel());
         }
       }
-      std::vector<float> y;
-      if (!run_gemv(es, se, x, GemvRun{k, n, 1, 0, false}, y, stream)) return false;
-      ErrStat st;
-      for (size_t i = 0; i < y.size(); ++i) st.add(y[i], ref[i]);
-      const bool pass = st.max_abs <= 1e-5 * st.max_ref + 1e-6 &&
-                        st.norm_rel() <= fp32_sum_bound(k);
-      EXPECT(pass, "%s real gemv max_abs %.3g norm_rel %.3g", name, st.max_abs, st.norm_rel());
-      std::printf("[%s] fused gemv real %-34s K2=%d: max_abs=%.3g (max|y|=%.3g) max_rel=%.3g norm_rel=%.3g\n",
-                  pass ? "PASS" : "FAIL", name, k2, st.max_abs, st.max_ref, st.max_rel, st.norm_rel());
     }
   }
   std::fclose(f);
@@ -880,7 +1078,14 @@ bool test_real(const std::string& dir, OnecatSession sess, OnecatStream stream) 
   if (have) {
     std::printf("[INFO] real layer-0 experts 0..3 rates: w13 K2 = %d %d %d %d, w2 K2 = %d %d %d %d\n",
                 m.w1.k2[0], m.w1.k2[1], m.w1.k2[2], m.w1.k2[3], m.w2.k2[0], m.w2.k2[1], m.w2.k2[2], m.w2.k2[3]);
-    ok = run_forward(m, 4, 4, 10.f, 1, 21, "real L0 e0-3", sess, stream) && ok;
+    for (const int T : {1, 4, 8}) {
+      for (const uint32_t fl : {0u, ONECAT_MOE_EXL3_DOT_HFMA2, ONECAT_MOE_EXL3_GROUP_TOKENS}) {
+        if (T == 1 && fl == ONECAT_MOE_EXL3_GROUP_TOKENS) continue;
+        ok = run_forward(m, T, 4, 10.f, 1, 21 + T, "real L0 e0-3", sess, stream, fl) && ok;
+      }
+    }
+    ok = test_forward_variants(m, 8, 4, 1, 31, "real L0 e0-3", sess, stream) && ok;
+    ok = test_determinism(m, "real L0 e0-3", 10, sess, stream) && ok;
   }
   return ok;
 }
@@ -946,9 +1151,10 @@ bool bench(OnecatSession sess, OnecatStream stream) {
         g.x = gx.p; g.y = gy.p; g.num_slots = S; g.k = H; g.n = I; g.ksplit = ksplit;
         g.codebook = kCbMul1;
         const int iters = 200;
-        float ms_gemv[2] = {0, 0}, ms_fwd = 0;
-        for (int u = 0; u < 2; ++u) {
-          g.uniform_k2 = u ? k2 : 0;
+        float ms_gemv[3] = {0, 0, 0}, ms_fwdv[3] = {0, 0, 0};
+        for (int u = 0; u < 3; ++u) {
+          g.uniform_k2 = u == 1 ? k2 : 0;
+          g.flags = u == 2 ? ONECAT_MOE_EXL3_DOT_HFMA2 : 0u;
           for (int w = 0; w < 10; ++w) CHECK_OK(onecat_moe_exl3_gemv(sess, &g, stream));
           CHECK_CUDA(cudaDeviceSynchronize());
           cudaEventRecord(e0, cs);
@@ -958,19 +1164,26 @@ bool bench(OnecatSession sess, OnecatStream stream) {
           cudaEventElapsedTime(&ms_gemv[u], e0, e1);
           ms_gemv[u] /= iters;
         }
-        for (int w = 0; w < 10; ++w) CHECK_OK(onecat_moe_exl3_forward(nullptr, &d, nullptr));
-        CHECK_CUDA(cudaDeviceSynchronize());
-        cudaEventRecord(e0, cs);
-        for (int it = 0; it < iters; ++it) CHECK_OK(onecat_moe_exl3_forward(nullptr, &d, nullptr));
-        cudaEventRecord(e1, cs);
-        CHECK_CUDA(cudaEventSynchronize(e1));
-        cudaEventElapsedTime(&ms_fwd, e0, e1);
-        ms_fwd /= iters;
+        const uint32_t fwd_flags[3] = {0u, ONECAT_MOE_EXL3_DOT_HFMA2, ONECAT_MOE_EXL3_GROUP_TOKENS};
+        for (int u = 0; u < 3; ++u) {
+          d.flags = fwd_flags[u];
+          for (int w = 0; w < 10; ++w) CHECK_OK(onecat_moe_exl3_forward(nullptr, &d, nullptr));
+          CHECK_CUDA(cudaDeviceSynchronize());
+          cudaEventRecord(e0, cs);
+          for (int it = 0; it < iters; ++it) CHECK_OK(onecat_moe_exl3_forward(nullptr, &d, nullptr));
+          cudaEventRecord(e1, cs);
+          CHECK_CUDA(cudaEventSynchronize(e1));
+          cudaEventElapsedTime(&ms_fwdv[u], e0, e1);
+          ms_fwdv[u] /= iters;
+        }
+        const double ms_fwd = ms_fwdv[0];
         const double gemv_bytes = S * proj_bytes, fwd_bytes = 3.0 * S * proj_bytes;
-        std::printf("[BENCH] K=%.1f (K2=%d) T=%d S=%2d uniq=%2d ksplit=%d | gate gemv mixed %7.1f us %6.1f GB/s, uniform %7.1f us %6.1f GB/s | forward %7.1f us %6.1f GB/s (unique-expert bytes %6.1f GB/s)\n",
+        std::printf("[BENCH] K=%.1f (K2=%d) T=%d S=%2d uniq=%2d ksplit=%d | gate gemv mixed %7.1f us %6.1f GB/s, uniform %7.1f us %6.1f GB/s, dot %7.1f us %6.1f GB/s | forward %7.1f us %6.1f GB/s (unique-expert bytes %6.1f GB/s), dot %7.1f us, group %7.1f us\n",
                     k2 / 2.0, k2, T, S, nuniq, ksplit, ms_gemv[0] * 1e3, gemv_bytes / ms_gemv[0] / 1e6,
-                    ms_gemv[1] * 1e3, gemv_bytes / ms_gemv[1] / 1e6, ms_fwd * 1e3,
-                    fwd_bytes / ms_fwd / 1e6, 3.0 * nuniq * proj_bytes / ms_fwd / 1e6);
+                    ms_gemv[1] * 1e3, gemv_bytes / ms_gemv[1] / 1e6, ms_gemv[2] * 1e3,
+                    gemv_bytes / ms_gemv[2] / 1e6, ms_fwd * 1e3,
+                    fwd_bytes / ms_fwd / 1e6, 3.0 * nuniq * proj_bytes / ms_fwd / 1e6, ms_fwdv[1] * 1e3,
+                    ms_fwdv[2] * 1e3);
       }
     }
   }
@@ -981,13 +1194,188 @@ bool bench(OnecatSession sess, OnecatStream stream) {
 
 }  // namespace
 
+// EP4-shaped decode benchmark: each of 4 GPUs owns whole experts (owner =
+// global id % 4, 96 of 384), every token picks 6 distinct experts uniformly.
+// All 4 owners run here, one after another, on one V100; per routing draw the
+// layer's MoE time is the slowest owner (the ranks run in parallel). Expert
+// rates come from <rates> (lines "e k2_w13 k2_w2", e.g. Mia layer 0); trellis
+// contents are random (speed does not depend on them).
+bool bench_ep(const std::string& rates_path, OnecatSession sess, OnecatStream stream) {
+  bool ok = true;
+  const int H = 5120, I = 2304, NE = 384, NO = 4, top_k = 6, draws = 64;
+  std::vector<int> r13(NE, 3), r2(NE, 3);
+  {
+    FILE* f = std::fopen(rates_path.c_str(), "r");
+    if (!f) {
+      std::fprintf(stderr, "[FAIL] cannot open %s\n", rates_path.c_str());
+      ++g_failures;
+      return false;
+    }
+    int e, a, b, n = 0;
+    while (std::fscanf(f, "%d %d %d", &e, &a, &b) == 3) {
+      if (e >= 0 && e < NE) { r13[e] = a; r2[e] = b; ++n; }
+    }
+    std::fclose(f);
+    EXPECT(n == NE, "rates file has %d of %d experts", n, NE);
+  }
+  struct Owner {
+    std::vector<int32_t> map, k13, k2;
+    std::vector<int64_t> o13, o2;
+    Dev<uint32_t> w1, w3, w2;
+    Dev<uint16_t> su1, sv1, su3, sv3, su2, sv2;
+    Dev<int64_t> do13, do2;
+    Dev<int32_t> dk13, dk2, dmap;
+    double bytes = 0;
+  };
+  std::vector<Owner> own(NO);
+  uint64_t st = 0x9E3779B97F4A7C15ull;
+  auto fill = [&](Dev<uint32_t>& d, size_t words) {  // xorshift junk, device-side size only matters
+    std::vector<uint32_t> h(words);
+    for (auto& v : h) { st ^= st << 13; st ^= st >> 7; st ^= st << 17; v = static_cast<uint32_t>(st); }
+    d.assign(h);
+  };
+  std::mt19937_64 rng(0xEB4);
+  for (int o = 0; o < NO; ++o) {
+    Owner& w = own[o];
+    w.map.assign(NE, -1);
+    int64_t a13 = 0, a2 = 0;
+    for (int e = o; e < NE; e += NO) {
+      w.map[e] = static_cast<int32_t>(w.k13.size());
+      w.k13.push_back(r13[e]);
+      w.k2.push_back(r2[e]);
+      w.o13.push_back(a13);
+      w.o2.push_back(a2);
+      a13 += static_cast<int64_t>(H / 16) * (I / 16) * 4 * r13[e];
+      a2 += static_cast<int64_t>(I / 16) * (H / 16) * 4 * r2[e];
+    }
+    const int El = static_cast<int>(w.k13.size());
+    w.bytes = 4.0 * (2 * a13 + a2);
+    fill(w.w1, a13);
+    fill(w.w3, a13);
+    fill(w.w2, a2);
+    auto sc = [&](Dev<uint16_t>& d, int n, float lo, float hi) {
+      d.assign(random_scales(rng, n, lo, hi));
+    };
+    sc(w.su1, El * H, 0.005f, 0.03f); sc(w.su3, El * H, 0.005f, 0.03f); sc(w.su2, El * I, 0.005f, 0.03f);
+    sc(w.sv1, El * I, 0.2f, 1.f); sc(w.sv3, El * I, 0.2f, 1.f); sc(w.sv2, El * H, 0.2f, 1.f);
+    w.do13.assign(w.o13);
+    w.do2.assign(w.o2);
+    w.dk13.assign(w.k13);
+    w.dk2.assign(w.k2);
+    w.dmap.assign(w.map);
+  }
+  std::printf("\n[EPBENCH] EP4 on one V100: 4 owners x 96 experts (owner = id %% 4), rates from %s, uniform 6-of-384 routing, %d draws per T; layer time = slowest owner per draw\n",
+              rates_path.c_str(), draws);
+  for (int o = 0; o < NO; ++o) {
+    std::printf("[EPBENCH] owner %d: routed bytes %.1f MiB (w1+w3+w2 trellis)\n", o, own[o].bytes / 1048576.0);
+  }
+  struct Cfg { uint32_t flags; int ksplit; };
+  constexpr uint32_t kD = ONECAT_MOE_EXL3_DOT_HFMA2, kG = ONECAT_MOE_EXL3_GROUP_TOKENS;
+  const Cfg cfgs[] = {{0, 1}, {0, 2}, {0, 4}, {kD, 1}, {kD, 2}, {kD, 4}, {kG, 1}, {kG, 2}, {kG, 4}};
+  cudaStream_t cs = nullptr;
+  for (const int T : {1, 4, 8}) {
+    const int S = T * top_k;
+    // routing draws: global ids, 6 distinct per token
+    std::vector<std::vector<int32_t>> ids(draws, std::vector<int32_t>(S));
+    std::vector<double> local_slots(NO, 0.0);
+    int max_local = 0;
+    for (int r = 0; r < draws; ++r) {
+      for (int t = 0; t < T; ++t) {
+        std::vector<int> pick;
+        while (static_cast<int>(pick.size()) < top_k) {
+          const int e = static_cast<int>(rng() % NE);
+          if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
+        }
+        for (int j = 0; j < top_k; ++j) ids[r][t * top_k + j] = pick[j];
+      }
+      for (int o = 0; o < NO; ++o) {
+        int c = 0;
+        for (int v : ids[r]) c += v % NO == o;
+        local_slots[o] += c;
+        max_local = std::max(max_local, c);
+      }
+    }
+    std::vector<int32_t> flat;
+    for (const auto& v : ids) flat.insert(flat.end(), v.begin(), v.end());
+    Dev<int32_t> dids(flat);
+    const auto x = random_x(rng, static_cast<size_t>(T) * H, 1.f);
+    Dev<uint16_t> dx(x);
+    Dev<float> dw(std::vector<float>(S, 1.f / top_k)), dout(static_cast<size_t>(T) * H);
+    std::printf("[EPBENCH] T=%d: mean local slots per owner %.2f %.2f %.2f %.2f (of %d), max %d\n", T,
+                local_slots[0] / draws, local_slots[1] / draws, local_slots[2] / draws, local_slots[3] / draws,
+                S, max_local);
+    for (const Cfg c : cfgs) {
+      if ((c.flags & kG) && T == 1) continue;
+      OnecatMoeExl3Desc d{};
+      d.hidden_states = dx.p; d.expert_weights = dw.p; d.output = dout.p;
+      d.num_tokens = T; d.top_k = top_k; d.hidden_size = H; d.intermediate_size = I;
+      d.ksplit = c.ksplit; d.uniform_k2 = 0; d.codebook = kCbMul1; d.swiglu_limit = 10.f;
+      d.flags = c.flags;
+      d.num_experts = NE / NO;
+      size_t wsb = 0;
+      CHECK_OK(onecat_moe_exl3_workspace_size(&d, &wsb));
+      Dev<uint8_t> ws(wsb);
+      d.workspace = ws.p;
+      d.workspace_bytes = wsb;
+      auto set_owner = [&](int o, int r) {
+        Owner& w = own[o];
+        d.expert_ids = dids.p + static_cast<size_t>(r) * S;
+        d.expert_map = w.dmap.p;
+        d.w1_trellis = w.w1.p; d.w3_trellis = w.w3.p; d.w2_trellis = w.w2.p;
+        d.w13_offsets = w.do13.p; d.w13_k2 = w.dk13.p; d.w2_offsets = w.do2.p; d.w2_k2 = w.dk2.p;
+        d.w1_suh = w.su1.p; d.w1_svh = w.sv1.p; d.w3_suh = w.su3.p; d.w3_svh = w.sv3.p;
+        d.w2_suh = w.su2.p; d.w2_svh = w.sv2.p;
+      };
+      for (int r = 0; r < 4; ++r) {  // warm-up
+        for (int o = 0; o < NO; ++o) { set_owner(o, r); CHECK_OK(onecat_moe_exl3_forward(sess, &d, nullptr)); }
+      }
+      CHECK_CUDA(cudaDeviceSynchronize());
+      std::vector<cudaEvent_t> ev(static_cast<size_t>(draws) * NO * 2);
+      for (auto& e : ev) cudaEventCreate(&e);
+      for (int r = 0; r < draws; ++r) {
+        for (int o = 0; o < NO; ++o) {
+          set_owner(o, r);
+          cudaEventRecord(ev[(r * NO + o) * 2], cs);
+          CHECK_OK(onecat_moe_exl3_forward(nullptr, &d, nullptr));
+          cudaEventRecord(ev[(r * NO + o) * 2 + 1], cs);
+        }
+      }
+      CHECK_CUDA(cudaDeviceSynchronize());
+      std::vector<double> mx(draws), all;
+      double sum_owner = 0;
+      for (int r = 0; r < draws; ++r) {
+        double m = 0;
+        for (int o = 0; o < NO; ++o) {
+          float ms = 0;
+          cudaEventElapsedTime(&ms, ev[(r * NO + o) * 2], ev[(r * NO + o) * 2 + 1]);
+          m = std::max(m, ms * 1e3);
+          sum_owner += ms * 1e3;
+          all.push_back(ms * 1e3);
+        }
+        mx[r] = m;
+      }
+      for (auto& e : ev) cudaEventDestroy(e);
+      std::sort(mx.begin(), mx.end());
+      std::sort(all.begin(), all.end());
+      double mean_mx = 0;
+      for (double v : mx) mean_mx += v;
+      mean_mx /= draws;
+      std::printf("[EPBENCH] T=%d %-10s ksplit=%d | per-layer slowest owner: mean %7.1f us, p50 %7.1f, p90 %7.1f | one owner: mean %6.1f us, min %6.1f | 40 layers: %6.2f ms/step, %6.2f ms/token (THEORETICAL projection, routed MoE only)\n",
+                  T, flag_name(c.flags), c.ksplit, mean_mx, mx[draws / 2], mx[draws * 9 / 10],
+                  sum_owner / (draws * NO), all.front(), 40.0 * mean_mx / 1e3, 40.0 * mean_mx / 1e3 / T);
+    }
+  }
+  return ok;
+}
+
 int main(int argc, char** argv) {
-  std::string real_dir;
+  std::string real_dir, ep_rates;
   bool do_bench = false, bench_only = false;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--real") && i + 1 < argc) real_dir = argv[++i];
     else if (!std::strcmp(argv[i], "--bench")) do_bench = true;
     else if (!std::strcmp(argv[i], "--bench-only")) do_bench = bench_only = true;
+    else if (!std::strcmp(argv[i], "--bench-ep") && i + 1 < argc) { ep_rates = argv[++i]; bench_only = true; }
   }
   OnecatSession sess = nullptr;
   if (onecat_session_create(0, &sess) != ONECAT_OK) {
@@ -1006,6 +1394,7 @@ int main(int argc, char** argv) {
   }
   if (!real_dir.empty()) ok = test_real(real_dir, sess, stream) && ok;
   if (do_bench) ok = bench(sess, stream) && ok;
+  if (!ep_rates.empty()) ok = bench_ep(ep_rates, sess, stream) && ok;
   onecat_session_destroy(sess);
   if (ok && g_failures == 0) {
     std::printf("\n[PASS] test_exl3_moe\n");

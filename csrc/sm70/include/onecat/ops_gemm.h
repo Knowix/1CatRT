@@ -463,6 +463,8 @@ OnecatStatus onecat_dequant_wna16_to_fp16(OnecatSession sess,
 // out_fp16[k, ldo]: What (apply_hadamard = false) or the original-basis
 // W = diag(suh) H128 What H128 diag(svh) (apply_hadamard = true; needs
 // 128-aligned k / n_start / n_count and FP32 scratch [k, n_count]).
+// out_transposed writes out_fp16[c * ldo + r] instead (the [out, in] layout
+// of a 1CatRT linear; ldo >= k).
 typedef struct OnecatDequantExl3Desc {
   const void* trellis;
   const void* suh;       // [k] FP16
@@ -477,6 +479,7 @@ typedef struct OnecatDequantExl3Desc {
   int32_t k2;
   int32_t codebook;
   bool apply_hadamard;
+  bool out_transposed;
 } OnecatDequantExl3Desc;
 
 OnecatStatus onecat_dequant_exl3_to_fp16(const OnecatDequantExl3Desc* desc,

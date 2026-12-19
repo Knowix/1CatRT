@@ -307,6 +307,20 @@ OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
 // odd k2 = ExLlamaV3 half-integer rate). codebook uses ExLlamaV3 cb ids and
 // must be 2 (mul1). uniform_k2 = 2..5 asserts every expert of the launch has
 // that rate (expert_k2 may then be NULL); 0 reads expert_k2 per expert.
+//
+// flags (bit set):
+//   DOT_HFMA2    per-slot GEMV multiplies with a per-lane HFMA2 dot instead of
+//                mma.m8n8k4: fp16 sums of 8 products per 16-row k-tile, fp32
+//                across k-tiles (faster, NOT bit-compatible with the default
+//                fp32-accumulate path; see test_exl3_moe for its error bar).
+//   GROUP_TOKENS forward only: slots of the same expert share one decode
+//                (<= 8 per group) when num_tokens > 1 and slots <= 1024.
+//   STRIP_MAJOR  each expert's tiles are strip-major [n/32, k/16, 2, 8 * k2]
+//                int16 (tile contents unchanged) instead of [k/16, n/16, 8 * k2].
+#define ONECAT_MOE_EXL3_DOT_HFMA2 0x1u
+#define ONECAT_MOE_EXL3_GROUP_TOKENS 0x2u
+#define ONECAT_MOE_EXL3_STRIP_MAJOR 0x4u
+
 typedef struct OnecatMoeExl3GemvDesc {
   const void* trellis;            // uint32 words of all experts
   const int64_t* expert_offsets;  // [num_experts] device, word offset per expert
@@ -323,6 +337,7 @@ typedef struct OnecatMoeExl3GemvDesc {
   int32_t ksplit;                 // 1..8 (consumer sums partials in order)
   int32_t uniform_k2;
   int32_t codebook;
+  uint32_t flags;                 // ONECAT_MOE_EXL3_DOT_HFMA2 | _STRIP_MAJOR
 } OnecatMoeExl3GemvDesc;
 
 OnecatStatus onecat_moe_exl3_gemv(OnecatSession sess,
@@ -332,7 +347,9 @@ OnecatStatus onecat_moe_exl3_gemv(OnecatSession sess,
 // Full routed MoE: pre (had128 * suh) -> gate+up gemv -> clamped SwiGLU mid
 // -> down gemv -> weighted top_k sum. w1 = gate, w3 = up (sharing offsets /
 // k2), w2 = down. suh / svh are per-expert FP16 [E, dim]. output is the
-// FP32 sum over this launch's experts (-1 ids contribute nothing).
+// FP32 sum over this launch's experts (-1 ids contribute nothing). With
+// expert_map, expert_ids hold global ids and every per-expert array (offsets,
+// k2, suh / svh rows) is indexed by the mapped local id.
 typedef struct OnecatMoeExl3Desc {
   const void* hidden_states;      // [num_tokens, hidden_size] FP16
   const int32_t* expert_ids;      // [num_tokens, top_k]; -1 = not this rank
@@ -362,6 +379,9 @@ typedef struct OnecatMoeExl3Desc {
   int32_t uniform_k2;             // 0, or 2..5 for all three projections
   int32_t codebook;               // 2 (mul1)
   float swiglu_limit;             // <= 0 disables clamp (DSv4.1 uses 10.0)
+  uint32_t flags;                 // ONECAT_MOE_EXL3_* (0 = MMA, per-slot, native)
+  const int32_t* expert_map;      // Optional [num_global] device: expert_ids are
+                                  // global ids, map -> local index or -1 (EP)
 } OnecatMoeExl3Desc;
 
 OnecatStatus onecat_moe_exl3_workspace_size(const OnecatMoeExl3Desc* desc,

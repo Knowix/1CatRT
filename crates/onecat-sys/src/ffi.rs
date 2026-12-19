@@ -3531,6 +3531,13 @@ impl Default for OnecatMoeWna16Desc {
     }
 }
 
+/// `OnecatMoeExl3*Desc::flags`: per-slot GEMV uses a per-lane HFMA2 dot (fp16 k-tile partials).
+pub const ONECAT_MOE_EXL3_DOT_HFMA2: u32 = 0x1;
+/// Forward only: slots of the same expert share one decode (num_tokens > 1, slots <= 1024).
+pub const ONECAT_MOE_EXL3_GROUP_TOKENS: u32 = 0x2;
+/// Expert tiles are strip-major `[n/32, k/16, 2, 8 * k2]` int16.
+pub const ONECAT_MOE_EXL3_STRIP_MAJOR: u32 = 0x4;
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeExl3GemvDesc {
@@ -3549,6 +3556,7 @@ pub struct OnecatMoeExl3GemvDesc {
     pub ksplit: i32,
     pub uniform_k2: i32,
     pub codebook: i32,
+    pub flags: u32,
 }
 
 impl Default for OnecatMoeExl3GemvDesc {
@@ -3569,6 +3577,7 @@ impl Default for OnecatMoeExl3GemvDesc {
             ksplit: 0,
             uniform_k2: 0,
             codebook: 0,
+            flags: 0,
         }
     }
 }
@@ -3604,6 +3613,8 @@ pub struct OnecatMoeExl3Desc {
     pub uniform_k2: i32,
     pub codebook: i32,
     pub swiglu_limit: f32,
+    pub flags: u32,
+    pub expert_map: *const i32,
 }
 
 impl Default for OnecatMoeExl3Desc {
@@ -3637,6 +3648,8 @@ impl Default for OnecatMoeExl3Desc {
             uniform_k2: 0,
             codebook: 0,
             swiglu_limit: 0.0,
+            flags: 0,
+            expert_map: std::ptr::null(),
         }
     }
 }
@@ -3657,6 +3670,7 @@ pub struct OnecatDequantExl3Desc {
     pub k2: i32,
     pub codebook: i32,
     pub apply_hadamard: bool,
+    pub out_transposed: bool,
 }
 
 impl Default for OnecatDequantExl3Desc {
@@ -3675,6 +3689,7 @@ impl Default for OnecatDequantExl3Desc {
             k2: 0,
             codebook: 0,
             apply_hadamard: false,
+            out_transposed: false,
         }
     }
 }

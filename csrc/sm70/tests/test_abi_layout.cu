@@ -22,7 +22,7 @@ int main() {
   static_assert(sizeof(OnecatMoeSkinnyW2Desc) == 144);
   static_assert(sizeof(OnecatMoeSkinnyNvfp4W2Desc) == 160);
   static_assert(sizeof(OnecatMoeExl3GemvDesc) == 96);
-  static_assert(sizeof(OnecatMoeExl3Desc) == 192);
+  static_assert(sizeof(OnecatMoeExl3Desc) == 200);
   static_assert(sizeof(OnecatDequantExl3Desc) == 72);
   if (onecat_abi_version() != ONECAT_ABI_VERSION) {
     std::fprintf(stderr,

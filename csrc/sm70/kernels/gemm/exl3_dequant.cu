@@ -11,7 +11,9 @@
 //                           ExLlamaV3 get_weight_tensor), fp32 throughout,
 //                           one fp16 rounding at the end.
 // Columns [n_start, n_start + n_count) of the [k, n_total] matrix are written
-// to out_fp16[k, ldo] (slice the head in column blocks to bound `scratch`).
+// to out_fp16[k, ldo], or with out_transposed to out_fp16[n_count, ldo] (the
+// [out, in] layout of a 1CatRT linear); slice the head in column blocks to
+// bound `scratch`.
 // STRICT HYGIENE: zero Torch / Python / getenv, lmem == 0B.
 
 #include "../common/sm70_common.cuh"
@@ -69,15 +71,16 @@ __global__ void __launch_bounds__(256)
     exl3_dequant_inner_kernel(const uint32_t* __restrict__ tr,
                               half* __restrict__ out, int ntn_total,
                               int tn_start, int tn_count, int ldo, int k2,
-                              int cb) {
+                              int cb, bool tr_out) {
   const int tn_rel = blockIdx.x * 8 + (threadIdx.x >> 5);
   if (tn_rel >= tn_count) return;
   const int tk = blockIdx.y;
   const uint32_t* tile =
       tr + (static_cast<int64_t>(tk) * ntn_total + tn_start + tn_rel) * (4 * k2);
-  half* o = out + static_cast<int64_t>(tk) * 16 * ldo + tn_rel * 16;
+  const int r0 = tk * 16, c0 = tn_rel * 16;
   decode_lane(tile, k2, cb, [&](int e, half h) {
-    o[static_cast<int64_t>(e >> 4) * ldo + (e & 15)] = h;
+    const int r = r0 + (e >> 4), c = c0 + (e & 15);
+    out[tr_out ? static_cast<int64_t>(c) * ldo + r : static_cast<int64_t>(r) * ldo + c] = h;
   });
 }
 
@@ -128,7 +131,7 @@ __global__ void __launch_bounds__(kHadWarps * 32)
     exl3_dequant_had_n_kernel(const float* __restrict__ scratch,
                               const half* __restrict__ svh,
                               half* __restrict__ out, int n_start, int n_count,
-                              int ldo) {
+                              int ldo, bool tr_out) {
   const int r = blockIdx.y;
   const int o = (blockIdx.x * kHadWarps + (threadIdx.x >> 5)) * 128 +
                 (threadIdx.x & 31) * 4;
@@ -137,10 +140,10 @@ __global__ void __launch_bounds__(kHadWarps * 32)
       scratch + static_cast<int64_t>(r) * n_count + o);
   float v[4] = {a.x, a.y, a.z, a.w};
   fwht128(v);
-  half* dst = out + static_cast<int64_t>(r) * ldo + o;
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    dst[i] = __float2half_rn(v[i] * __half2float(svh[n_start + o + i]));
+    const half h = __float2half_rn(v[i] * __half2float(svh[n_start + o + i]));
+    out[tr_out ? static_cast<int64_t>(o + i) * ldo + r : static_cast<int64_t>(r) * ldo + o + i] = h;
   }
 }
 
@@ -161,7 +164,8 @@ extern "C" OnecatStatus onecat_dequant_exl3_to_fp16(
   }
   if (d.k <= 0 || d.n_total <= 0 || d.n_count < 0 || d.n_start < 0 ||
       (d.k & 15) || (d.n_total & 15) || (d.n_start & 15) || (d.n_count & 15) ||
-      d.n_start + d.n_count > d.n_total || d.ldo < d.n_count) {
+      d.n_start + d.n_count > d.n_total ||
+      d.ldo < (d.out_transposed ? d.k : d.n_count)) {
     return fail("onecat_dequant_exl3_to_fp16: invalid shape (multiples of 16)");
   }
   if (d.n_count == 0) return ONECAT_OK;
@@ -184,7 +188,7 @@ extern "C" OnecatStatus onecat_dequant_exl3_to_fp16(
     const int tn_count = d.n_count >> 4;
     exl3_dequant_inner_kernel<<<dim3((tn_count + 7) / 8, d.k >> 4), 256, 0, cs>>>(
         tr, static_cast<half*>(d.out_fp16), ntn_total, tn_start, tn_count, d.ldo,
-        d.k2, d.codebook);
+        d.k2, d.codebook, d.out_transposed);
     return onecat::sm70::check_kernel_launch("exl3_dequant_inner");
   }
   exl3_dequant_had_k_kernel<<<dim3(d.n_count / 32, d.k / 128), kHadWarps * 32, 0, cs>>>(
@@ -196,6 +200,6 @@ extern "C" OnecatStatus onecat_dequant_exl3_to_fp16(
   exl3_dequant_had_n_kernel<<<dim3((chunks + kHadWarps - 1) / kHadWarps, d.k),
                               kHadWarps * 32, 0, cs>>>(
       d.scratch, static_cast<const half*>(d.svh), static_cast<half*>(d.out_fp16),
-      d.n_start, d.n_count, d.ldo);
+      d.n_start, d.n_count, d.ldo, d.out_transposed);
   return onecat::sm70::check_kernel_launch("exl3_dequant_had_n");
 }

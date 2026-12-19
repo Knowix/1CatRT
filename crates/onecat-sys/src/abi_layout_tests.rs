@@ -4442,6 +4442,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeExl3GemvDesc, codebook),
     ),
     (
+        "OnecatMoeExl3GemvDesc",
+        Some("flags"),
+        offset_of!(ffi::OnecatMoeExl3GemvDesc, flags),
+    ),
+    (
         "OnecatMoeExl3Desc",
         None,
         size_of::<ffi::OnecatMoeExl3Desc>(),
@@ -4587,6 +4592,16 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMoeExl3Desc, swiglu_limit),
     ),
     (
+        "OnecatMoeExl3Desc",
+        Some("flags"),
+        offset_of!(ffi::OnecatMoeExl3Desc, flags),
+    ),
+    (
+        "OnecatMoeExl3Desc",
+        Some("expert_map"),
+        offset_of!(ffi::OnecatMoeExl3Desc, expert_map),
+    ),
+    (
         "OnecatDequantExl3Desc",
         None,
         size_of::<ffi::OnecatDequantExl3Desc>(),
@@ -4655,6 +4670,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatDequantExl3Desc",
         Some("apply_hadamard"),
         offset_of!(ffi::OnecatDequantExl3Desc, apply_hadamard),
+    ),
+    (
+        "OnecatDequantExl3Desc",
+        Some("out_transposed"),
+        offset_of!(ffi::OnecatDequantExl3Desc, out_transposed),
     ),
     (
         "OnecatMoeGgufDesc",
