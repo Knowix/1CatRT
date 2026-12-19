@@ -18,11 +18,12 @@ use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::engram_host::wait_engram_ticket_and_upload;
-use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS};
+use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, EngramRowCodec};
 use onecat_weights::{SafetensorsSource, WeightSource};
 
 pub(super) struct EngramGpuWeights {
     pub(super) channel: usize,
+    pub(super) codec: EngramRowCodec,
     pub(super) row_bias: i32,
     pub(super) q_weight_fp32: DeviceBuffer,   // [4, H] FP32
     pub(super) k_weight_fp32: DeviceBuffer,   // [4, H] FP32
@@ -38,6 +39,7 @@ pub(super) fn load_engram_gpu_weights(
     small_path: &Path,
     layer_id: usize,
     channel: usize,
+    codec: EngramRowCodec,
     row_bias: i32,
     rank: usize,
     tp_size: usize,
@@ -110,6 +112,7 @@ pub(super) fn load_engram_gpu_weights(
 
     Ok(EngramGpuWeights {
         channel,
+        codec,
         row_bias,
         q_weight_fp32,
         k_weight_fp32,
@@ -186,13 +189,21 @@ impl DeepseekV41Rank {
             wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
-        ops_mhc::ngram_embed_decode_rows_fp16(
-            DevicePtr::from_buf(&channel.raw),
-            DeviceMutPtr::from_buf(&self.d_engram_emb),
-            num_rows,
-            engram.row_bias,
-            stream,
-        )?;
+        match engram.codec {
+            EngramRowCodec::Fp8Rows264 => ops_mhc::ngram_embed_decode_rows_fp16(
+                DevicePtr::from_buf(&channel.raw),
+                DeviceMutPtr::from_buf(&self.d_engram_emb),
+                num_rows,
+                engram.row_bias,
+                stream,
+            )?,
+            EngramRowCodec::Q5K176 => ops_mhc::ngram_embed_decode_rows_q5k_fp16(
+                DevicePtr::from_buf(&channel.raw),
+                DeviceMutPtr::from_buf(&self.d_engram_emb),
+                num_rows,
+                stream,
+            )?,
+        }
 
         let wkv_layout = if engram.wkv_qpn8 {
             OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8

@@ -198,6 +198,7 @@ pub(super) fn bind_stage_layers(
                 &host.small_path,
                 l,
                 ch,
+                host.codec,
                 host.row_bias,
                 rank,
                 tp_size,
