@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DevicePtr, Event, Session};
-use onecat_weights::dense_requant::quant_fp8_block32_f16;
+use onecat_weights::dense_requant::{
+    Fp8Block32, TpSplit, e8m0_to_f32, fp8_qpn8_prepack, quant_fp8_block32_f16, slice_fp8_block32,
+};
 use onecat_weights::gguf_dequant::f16_to_f32;
 
 use crate::LinearWeight;
@@ -74,6 +76,19 @@ fn prefix_of(tag: &str) -> String {
         "indexer_wk" => "layers.2.attn.indexer.wk".into(),
         other => format!("layers.2.ffn.{other}"),
     }
+}
+
+/// Batch sizes to run: `ONECAT_DENSE_MS` (comma list, default `1,8,64`).
+fn ms() -> Vec<usize> {
+    std::env::var("ONECAT_DENSE_MS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect::<Vec<usize>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![1, 8, 64])
 }
 
 struct Stats {
@@ -213,7 +228,8 @@ fn check_op(sess: &Session, dir: &Path, iters: usize) -> Result<()> {
     let stream = sess.compute_stream();
     let (n, k, groups) = (op.n, op.k, op.groups);
     let kx = k * groups;
-    let m_max = 64usize;
+    let m_list = ms();
+    let m_max = m_list.iter().copied().max().unwrap_or(64);
     // x for M up to 64: the reference rows, repeated.
     let mut x64 = vec![0u16; m_max * kx];
     for i in 0..m_max {
@@ -233,7 +249,8 @@ fn check_op(sess: &Session, dir: &Path, iters: usize) -> Result<()> {
         Dsv41DenseFormat::Fp8Block32,
         Dsv41DenseFormat::Int8Qpn8,
     ] {
-        let mut store = DenseStore::new(fmt, DSV41_WO_A_GROUP_ROWS);
+        // indexer wq_b is FP16 by default; quantise it here to measure it.
+        let mut store = DenseStore::new(fmt, DSV41_WO_A_GROUP_ROWS).with_quant_indexer(true);
         let d_w = sess.alloc_buffer(op.w.len() * 2)?;
         d_w.copy_from_host_slice(&op.w, stream)?;
         ops_mem::stream_sync(stream)?;
@@ -262,14 +279,33 @@ fn check_op(sess: &Session, dir: &Path, iters: usize) -> Result<()> {
                     format!("gpu_pack_vs_cpu: codes_diff={cd} scales_diff={sd}"),
                 )
             }
-            LinearWeight::Fp8 { .. } => {
+            LinearWeight::Fp8 { codes, scales, .. } => {
+                // On-device bytes after the in-place QPN8 prepack vs the CPU twin (quantiser + prepack).
                 let q = quant_fp8_block32_f16(&op.w, n, k)?;
+                let want = fp8_qpn8_prepack(&q.codes, n, k)?;
+                let mut c = vec![0u8; n * k];
+                let mut s = vec![0f32; q.scales.len()];
+                ops_mem::memcpy_d2h_slice_async(&mut c, codes, stream)?;
+                ops_mem::memcpy_d2h_slice_async(&mut s, scales, stream)?;
+                ops_mem::stream_sync(stream)?;
+                let cd = c.iter().zip(&want).filter(|(a, b)| a != b).count();
+                let sd = s
+                    .iter()
+                    .zip(&q.scales)
+                    .filter(|(a, b)| a.to_bits() != b.to_bits())
+                    .count();
                 let wf: Vec<f32> = (0..n * k).map(|i| q.dequant(i / k, i % k)).collect();
-                (host_ref(&wf, &op.x, op.m_ref, n, k, groups), String::new())
+                (
+                    host_ref(&wf, &op.x, op.m_ref, n, k, groups),
+                    format!(
+                        "gpu_bytes_vs_cpu: codes_diff={cd} scales_diff={sd} n_codes={}",
+                        n * k
+                    ),
+                )
             }
             _ => (op.y.clone(), String::new()),
         };
-        for m in [1usize, 8, 64] {
+        for &m in &m_list {
             run(sess, &w, &op, m, &d_x, &d_xg, &d_yg, &d_y, &ws)?;
             ops_mem::stream_sync(stream)?;
             let mut yh = vec![0u16; m * n];
@@ -346,6 +382,210 @@ fn dsv41_dense_ops_vs_cpu_reference() -> Result<()> {
     }
     for d in &dirs {
         check_op(&sess, d, iters).with_context(|| format!("op {}", d.display()))?;
+    }
+    Ok(())
+}
+
+/// Option X: official FP8_BLOCK32 bytes (`fp8_codes.u8.bin` `[n, k]`, `fp8_scale.e8m0.bin` `[n/32, k/32]`) ->
+/// `DenseStore::insert_fp8_block32` (full tensor and the TP2 slices) -> V2's FP8-QPN8 kernels, against the
+/// float64 reference `y.f32.bin` = x @ W_official^T. Opt-in: `ONECAT_DSV41_DENSE_OFFICIAL_DIR=<dir of op dirs>`.
+fn check_official_op(sess: &Session, d: &Path, iters: usize) -> Result<()> {
+    let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(d.join("meta.json"))?)?;
+    let get = |k: &str| meta[k].as_u64().map(|v| v as usize).context(k.to_string());
+    let (tag, n, k, m_ref) = (
+        meta["tag"].as_str().unwrap_or("?").to_string(),
+        get("n")?,
+        get("k")?,
+        get("m")?,
+    );
+    let split = match meta["tp2"].as_str().unwrap_or("rep") {
+        "col" => TpSplit::Col,
+        "row" => TpSplit::Row,
+        _ => TpSplit::Replicated,
+    };
+    let codes = std::fs::read(d.join("fp8_codes.u8.bin"))?;
+    let scales: Vec<f32> = std::fs::read(d.join("fp8_scale.e8m0.bin"))?
+        .into_iter()
+        .map(e8m0_to_f32)
+        .collect();
+    let x = read_u16(&d.join("x.f16.bin"))?;
+    let y = read_f32(&d.join("y.f32.bin"))?;
+    let stream = sess.compute_stream();
+    let m_list = ms();
+    let m_max = m_list.iter().copied().max().unwrap_or(64);
+    let mut x64 = vec![0u16; m_max * k];
+    for i in 0..m_max {
+        let src = i % m_ref;
+        x64[i * k..(i + 1) * k].copy_from_slice(&x[src * k..(src + 1) * k]);
+    }
+    let d_x = sess.alloc_buffer(x64.len() * 2)?;
+    d_x.copy_from_host_slice(&x64, stream)?;
+    let d_y = sess.alloc_buffer(m_max * n * 2)?;
+    let ws = sess.alloc_buffer(64 << 20)?;
+    // (label, slice, x column offset, y column offset)
+    let mut cases: Vec<(String, Fp8Block32, usize, usize)> = vec![(
+        "full".into(),
+        Fp8Block32 {
+            codes: codes.clone(),
+            scales: scales.clone(),
+            n,
+            k,
+        },
+        0,
+        0,
+    )];
+    if split != TpSplit::Replicated {
+        for r in 0..2 {
+            let q = slice_fp8_block32(&codes, &scales, n, k, split, r, 2)?;
+            let (xo, yo) = match split {
+                TpSplit::Col => (0, r * n / 2),
+                _ => (r * k / 2, 0),
+            };
+            cases.push((format!("tp2_r{r}_{split:?}"), q, xo, yo));
+        }
+    }
+    let mut row_partials: Vec<Vec<f32>> = Vec::new();
+    for (label, q, xo, yo) in &cases {
+        let mut store = DenseStore::new(Dsv41DenseFormat::Fp8Block32, DSV41_WO_A_GROUP_ROWS);
+        let prefix = format!("official.{tag}.{label}");
+        store.insert_fp8_block32(sess, &prefix, q, stream)?;
+        let w = *store.get(&prefix).context("inserted")?;
+        let LinearWeight::Fp8 {
+            codes: dc,
+            scales: dsc,
+            ..
+        } = w
+        else {
+            bail!("not FP8");
+        };
+        let want = fp8_qpn8_prepack(&q.codes, q.n, q.k)?;
+        let mut c = vec![0u8; q.n * q.k];
+        let mut sc = vec![0f32; q.scales.len()];
+        ops_mem::memcpy_d2h_slice_async(&mut c, dc, stream)?;
+        ops_mem::memcpy_d2h_slice_async(&mut sc, dsc, stream)?;
+        ops_mem::stream_sync(stream)?;
+        let cd = c.iter().zip(&want).filter(|(a, b)| a != b).count();
+        let sd = sc
+            .iter()
+            .zip(&q.scales)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        // x slice for Row-split ranks: [m, k/2] from columns xo..
+        let d_xs = sess.alloc_buffer(m_max * q.k * 2)?;
+        let mut xs = vec![0u16; m_max * q.k];
+        for i in 0..m_max {
+            xs[i * q.k..(i + 1) * q.k].copy_from_slice(&x64[i * k + xo..i * k + xo + q.k]);
+        }
+        d_xs.copy_from_host_slice(&xs, stream)?;
+        for &m in &m_list {
+            w.forward(
+                sess,
+                d_xs.as_ptr(),
+                d_y.as_mut_ptr(),
+                m as i32,
+                ws.as_mut_ptr(),
+                ws.len(),
+                stream,
+            )?;
+            ops_mem::stream_sync(stream)?;
+            let mut yh = vec![0u16; m * q.n];
+            ops_mem::memcpy_d2h_slice_async(&mut yh, DevicePtr::from_buf(&d_y), stream)?;
+            ops_mem::stream_sync(stream)?;
+            let yf: Vec<f32> = yh.iter().map(|&h| f16_to_f32(h)).collect();
+            let mr = m.min(m_ref);
+            // reference columns for this slice (Col: yo..yo+n/2; Row ranks are partial sums, checked as a pair)
+            let mut want_y = vec![0f32; mr * q.n];
+            for i in 0..mr {
+                want_y[i * q.n..(i + 1) * q.n].copy_from_slice(&y[i * n + yo..i * n + yo + q.n]);
+            }
+            let (st, note) = if split == TpSplit::Row && label != "full" {
+                if m == 8 {
+                    row_partials.push(yf[..mr * q.n].to_vec());
+                }
+                (None, "row partial: checked as r0 + r1 below".to_string())
+            } else {
+                (Some(compare(&yf[..mr * q.n], &want_y)), String::new())
+            };
+            for _ in 0..10 {
+                w.forward(
+                    sess,
+                    d_xs.as_ptr(),
+                    d_y.as_mut_ptr(),
+                    m as i32,
+                    ws.as_mut_ptr(),
+                    ws.len(),
+                    stream,
+                )?;
+            }
+            let (e0, e1) = (Event::new(sess, true)?, Event::new(sess, true)?);
+            e0.record(stream)?;
+            for _ in 0..iters {
+                w.forward(
+                    sess,
+                    d_xs.as_ptr(),
+                    d_y.as_mut_ptr(),
+                    m as i32,
+                    ws.as_mut_ptr(),
+                    ws.len(),
+                    stream,
+                )?;
+            }
+            e1.record(stream)?;
+            e1.sync()?;
+            let us = f64::from(Event::elapsed_us(&e0, &e1)?) / iters as f64;
+            let wbytes = q.n * q.k + q.scales.len() * 4;
+            println!(
+                "OFFICIAL\t{tag}\t{label}\tm={m}\tn={}\tk={}\tmax_abs_vs_f64={}\trel_vs_f64={}\tus={us:.2}\t\
+                 weight_GBps={:.1}\tgpu_bytes_vs_cpu: codes_diff={cd} scales_diff={sd} n_codes={}\t{note}",
+                q.n,
+                q.k,
+                st.as_ref()
+                    .map_or("-".into(), |s| format!("{:.3e}", s.max_abs)),
+                st.as_ref().map_or("-".into(), |s| format!("{:.3e}", s.rel)),
+                wbytes as f64 / (us * 1e3),
+                q.n * q.k,
+            );
+        }
+    }
+    if row_partials.len() == 2 {
+        let mr = 8.min(m_ref);
+        let sum: Vec<f32> = row_partials[0]
+            .iter()
+            .zip(&row_partials[1])
+            .map(|(a, b)| a + b)
+            .collect();
+        let st = compare(&sum, &y[..mr * n]);
+        println!(
+            "OFFICIAL\t{tag}\ttp2_row_sum\tm=8\tn={n}\tk={k}\tmax_abs_vs_f64={:.3e}\trel_vs_f64={:.3e}",
+            st.max_abs, st.rel
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn dsv41_dense_official_fp8_vs_cpu() -> Result<()> {
+    let Some(dir) = std::env::var_os("ONECAT_DSV41_DENSE_OFFICIAL_DIR") else {
+        eprintln!("skip: ONECAT_DSV41_DENSE_OFFICIAL_DIR not set");
+        return Ok(());
+    };
+    let dev: i32 = std::env::var("ONECAT_DENSE_GPU")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let iters: usize = std::env::var("ONECAT_DENSE_ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(200);
+    let sess = Session::new(dev)?;
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("fp8_codes.u8.bin").is_file())
+        .collect();
+    dirs.sort();
+    for d in &dirs {
+        check_official_op(&sess, d, iters).with_context(|| format!("op {}", d.display()))?;
     }
     Ok(())
 }
