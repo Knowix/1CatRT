@@ -12,7 +12,12 @@
 #         every switch-B event is logged with its time ("SWITCHB" lines); 08:00.0 total > 20 is flagged for the auditor
 #       - TOTAL_ERR_COR increase on 03:00.0 03:08.0 09:00.0 09:08.0 04:00.0 05:00.0 0a:00.0 0b:00.0 -> kill, rc 98
 #       - 00:03.2, 0c:00.0: log only
-#     (a window that starts before the step uses the step's baseline, i.e. it is never longer than the step);
+#     The rate windows use m4's SHARED counter history ~/ai-lab/bench/2026-12-18-optb/m4/snaps/gate3-history.txt
+#     ("epoch 02:00.0_COR 00:01.3_Timeout 08:00.0_COR 00:03.1_COR", kept across runs and jobs, same rules as
+#     m4/run.sh): 60 s windows from the newest sample >= 60 s old (or the oldest inside the window if that one is
+#     > 75 s old); the 30 min switch-B window always from the newest sample >= 30 min old (events of other jobs and
+#     between runs count). Switch-B events go to m4/snaps/switchB-events.txt too. A BLOCK writes m4/snaps/BLOCKED;
+#     every later run (m3 and m4) refuses while it exists. A pre-run gate applies the windows before the start;
 #   * "comm": the engine's startup plan must show "[A4] Comm : pcie_host_mapped_ll [ACTIVE]" -- any other [A*] Comm
 #     line, or none within 180 s, kills the step (rc 97);
 #   * code pin: refuses unless wt-integ is clean and HEAD == pushed.sha; logs commit + sha256 of the lib actually
@@ -39,6 +44,9 @@ say "env ONECAT_* set for the step (the launcher prints its own, final set too):
 say "onecat $(sha256sum $W/crates/target/release/onecat)"
 say "cmd $*"
 
+SN=$HOME/ai-lab/bench/2026-12-18-optb/m4/snaps; HIST=$SN/gate3-history.txt; EVT=$SN/switchB-events.txt; mkdir -p $SN
+RUNID=m3-$NAME-$(date -u +%Y%m%dT%H%M%SZ)
+[ -e $SN/BLOCKED ] && { say "REFUSED: $SN/BLOCKED exists (stop ALL GPU work until the coordinator clears it): $(tr '\n' ' ' < $SN/BLOCKED)"; exit 99; }
 DEVS="0000:00:01.3 0000:02:00.0 0000:03:00.0 0000:03:08.0 0000:04:00.0 0000:05:00.0 0000:00:03.1 0000:08:00.0 0000:09:00.0 0000:09:08.0 0000:0a:00.0 0000:0b:00.0 0000:00:03.2 0000:0c:00.0"
 FILES=$(for d in $DEVS; do for f in aer_dev_correctable aer_dev_nonfatal aer_dev_fatal; do echo /sys/bus/pci/devices/$d/$f; done; done)
 # "dev file counter value", one awk for all 42 files
@@ -49,8 +57,27 @@ rates(){ awk '$3=="TOTAL_ERR_COR"&&$1=="02:00.0"{a=$4} $1=="00:01.3"&&$3=="Timeo
   $3=="TOTAL_ERR_COR"&&$1=="08:00.0"{c=$4} $3=="TOTAL_ERR_COR"&&$1=="00:03.1"{d=$4} END{print a+0, b+0, c+0, d+0}' "$1"; }
 
 L0=$(links); snap $O/w0; cp $O/w0 $O/wp; CUR=$(journalctl -k -b -n 0 --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: //p')
-echo "0 $(rates $O/w0)" > $O/aer-rates.txt
-say "AER baseline: 08:00.0 TOTAL_ERR_COR $(awk '$1=="08:00.0"&&$3=="TOTAL_ERR_COR"{print $4}' $O/w0) since boot"
+# hist CURFILE: logs switch-B events since the newest history sample (any job), appends the sample, prints the
+# window deltas "d02 d13 sb60 sb30 sec60 sec30" (m4/run.sh rules)
+hist(){ local now a b c d lc ld; now=$(date +%s); read -r a b c d <<< "$(rates "$1")"
+  if [ -s $HIST ]; then read -r _ _ _ lc ld < <(tail -1 $HIST)
+    if [ $((c + d)) -gt $((lc + ld)) ]; then
+      echo "$(date -u +%FT%TZ) run $RUNID: 08:00.0 +$((c - lc)) 00:03.1 +$((d - ld)) (08:00.0 total $c)" >> $EVT
+      echo "[$(date -u +%FT%T.%2NZ)] SWITCHB event: 08:00.0 +$((c - lc)) 00:03.1 +$((d - ld)) (08:00.0 total $c)" >> $LOG; fi; fi
+  echo "$now $a $b $c $d" >> $HIST
+  awk -v now="$now" -v a="$a" -v b="$b" -v s=$((c + d)) '
+    { t[NR]=$1; A[NR]=$2; B[NR]=$3; S[NR]=$4+$5 }
+    function base(W, strict,   i, j) { j = 0
+      for (i = NR; i >= 1; i--) if (t[i] <= now - W) { j = i; break }
+      if (j == 0) return 1
+      if (!strict && t[j] < now - W - 15) { for (i = j + 1; i <= NR; i++) if (t[i] > now - W) return i; return NR }
+      return j }
+    END { i = base(60, 0); j = base(1800, 1); printf "%d %d %d %d %d %d", a - A[i], b - B[i], s - S[i], s - S[j], now - t[i], now - t[j] }' $HIST; }
+read -r d02 d13 sb60 sb30 s60 s30 <<< "$(hist $O/w0)"
+say "AER baseline: 08:00.0 TOTAL_ERR_COR $(awk '$1=="08:00.0"&&$3=="TOTAL_ERR_COR"{print $4}' $O/w0) since boot; shared-history windows before start: 02:00.0 +$d02/${s60}s, 00:01.3 Timeout +$d13, switch B +$sb60/${s60}s, +$sb30/${s30}s"
+pre=""; [ $d02 -gt 10500 ] && pre="$pre 02:00.0 $d02/60 s;"; [ $d13 -gt 180 ] && pre="$pre 00:01.3 Timeout $d13/60 s;"
+[ $sb60 -ge 3 ] && pre="$pre switch B $sb60/60 s;"; [ $sb30 -ge 6 ] && pre="$pre switch B $sb30/30 min;"
+[ -n "$pre" ] && { say "REFUSED by the pre-run gate (shared history):$pre"; exit 98; }
 nvidia-smi --query-gpu=timestamp,index,memory.used,memory.free --format=csv,noheader,nounits -lms 100 > $O/vram-100ms.csv 2>&1 &
 SMI=$!
 # own session for the step, so the whole engine tree can be killed; evalh's killpg reaches only this wrapper,
@@ -69,22 +96,16 @@ while kill -0 $PID 2>/dev/null; do
     $3=="TOTAL_ERR_COR" && $1~/^(03:00\.0|03:08\.0|09:00\.0|09:08\.0|04:00\.0|05:00\.0|0a:00\.0|0b:00\.0)$/ && $8>$4 { printf "corrected on %s +%d (limit: any); ",$1,$8-$4 }')
   [ -n "$w" ] && why="$why$w"
   [ "$(links)" != "$L0" ] && why="$why link speed/width changed: $(diff <(echo "$L0") <(links) | grep '^>' | tr '\n' ' ');"
-  echo "$t $(rates $O/wn)" >> $O/aer-rates.txt
-  # windows: now minus the last sample at or before now-60 / now-1800 (else the baseline at t=0)
-  r=$(awk -v now=$t '{t[NR]=$1; a[NR]=$2; b[NR]=$3; s[NR]=$4+$5} END{
-      i60=1; i30=1; for(i=1;i<=NR;i++){ if(t[i]<=now-60) i60=i; if(t[i]<=now-1800) i30=i }
-      printf "%d %d %d %d", a[NR]-a[i60], b[NR]-b[i60], s[NR]-s[i60], s[NR]-s[i30] }' $O/aer-rates.txt)
-  read -r d02 d13 sb60 sb30 <<< "$r"
+  read -r d02 d13 sb60 sb30 s60 s30 <<< "$(hist $O/wn)"
   [ $d02 -gt 10500 ] && why="$why 02:00.0 corrected $d02 in 60 s (> 10,500);"
   [ $d13 -gt 180 ] && why="$why 00:01.3 Timeout $d13 in 60 s (> 180);"
-  [ $sb60 -ge 3 ] && why="$why switch B (08:00.0+00:03.1) corrected $sb60 in 60 s (>= 3);"
-  [ $sb30 -ge 6 ] && why="$why switch B (08:00.0+00:03.1) corrected $sb30 in 30 min (>= 6);"
+  [ $sb60 -ge 3 ] && why="$why switch B (08:00.0+00:03.1) corrected $sb60 in ${s60} s (>= 3 per 60 s);"
+  [ $sb30 -ge 6 ] && why="$why switch B (08:00.0+00:03.1) corrected $sb30 in ${s30} s (>= 6 per 30 min);"
   # switch-B events with their time (and which counters moved), log-only devices
-  ev=$(paste -d' ' $O/wp $O/wn | awk '$2=="aer_dev_correctable" && $1~/^(08:00\.0|00:03\.1|00:03\.2|0c:00\.0)$/ && $8>$4 { printf "%s %s +%d; ",$1,$3,$8-$4 }')
-  if [ -n "$ev" ]; then
-    case "$ev" in *08:00.0*|*00:03.1*) nb=$((nb+1)); say "SWITCHB event at t=${t}s: $ev(switch B 60 s: $sb60, 30 min: $sb30)";;
-      *) say "LOGONLY event at t=${t}s: $ev";; esac
-  fi
+  ev=$(paste -d' ' $O/wp $O/wn | awk '$2=="aer_dev_correctable" && $1~/^(08:00\.0|00:03\.1)$/ && $8>$4 { printf "%s %s +%d; ",$1,$3,$8-$4 }')
+  [ -n "$ev" ] && { nb=$((nb+1)); say "SWITCHB detail at t=${t}s: $ev(switch B 60 s: $sb60, 30 min: $sb30)"; }
+  ev=$(paste -d' ' $O/wp $O/wn | awk '$2=="aer_dev_correctable" && $1~/^(00:03\.2|0c:00\.0)$/ && $3=="TOTAL_ERR_COR" && $8>$4 { printf "%s +%d; ",$1,$8-$4 }')
+  [ -n "$ev" ] && echo "t=${t}s $ev" >> $O/logonly-events.txt
   tot08=$(awk '$1=="08:00.0"&&$3=="TOTAL_ERR_COR"{print $4}' $O/wn)
   [ $flag20 = 0 ] && [ "${tot08:-0}" -gt 20 ] && { flag20=1; say "NOTE for the auditor: 08:00.0 TOTAL_ERR_COR passed 20 since boot ($tot08)"; }
   cp $O/wn $O/wp
@@ -101,7 +122,7 @@ while kill -0 $PID 2>/dev/null; do
     h=$(awk '/^VmHWM/{print $2}' /proc/$p/status 2>/dev/null); [ -n "$h" ] && { [ "$h" -gt $rss_peak ] && rss_peak=$h; rss_last="pid $p VmHWM $h kB VmRSS $(awk '/^VmRSS/{print $2}' /proc/$p/status 2>/dev/null) kB at t=${t}s"; }; done
   if [ -n "$why" ]; then
     say "WATCHER KILL at ${t}s: $why"; kill -TERM -- -$PID 2>/dev/null; sleep 5; kill -KILL -- -$PID 2>/dev/null
-    touch $O/killed; [ $blocked = 1 ] && touch $O/blocked; break
+    touch $O/killed; [ $blocked = 1 ] && { touch $O/blocked; { echo "m3 step $NAME at $(date -u +%FT%TZ), run $RUNID:"; echo "$why"; } >> $SN/BLOCKED; }; break
   fi
 done
 wait $PID; rc=$?
@@ -121,7 +142,8 @@ say "SUMMARY $NAME rc=$rc killed=$([ -e $O/killed ] && echo yes || echo no) bloc
 say "SUMMARY vram_peak_mib (nvidia-smi 100 ms, $NS samples, value@time):$VP"
 say "SUMMARY samples above 30,720 MiB:${OVER:- none}"
 say "SUMMARY rss_peak_kib (max VmHWM): $rss_peak; last seen: ${rss_last:-none}"
-say "SUMMARY aer increases over the step: ${AERD:-none}; switch-B events: $nb"
+say "SUMMARY aer increases over the step: ${AERD:-none}; switch-B events: $nb; 00:03.2/0c:00.0 (log only) samples with events: $(cat $O/logonly-events.txt 2>/dev/null | wc -l)"
+grep " run $RUNID:" $EVT 2>/dev/null | while IFS= read -r l; do say "SUMMARY switch-B event $l"; done
 say "SUMMARY kv: ${KV:-none}"
 grep -aE 'DSV41 VRAM runtime' $LOG | grep -aE 'end of run' | while IFS= read -r l; do say "SUMMARY ${l:0:400}"; done
 grep -aE '^(Prompt|Output|Tokens) +:' $LOG | while IFS= read -r l; do say "SUMMARY $l"; done
