@@ -20,19 +20,21 @@
 // `ONECAT_DSV41_SPEC=dspark`: the DSpark-5 drafter from the Mia EXL3 `mtp-*` files
 // (`dspark_exl3.rs`; exact greedy acceptance, same verify step). Its CPU tests pass but it has not
 // run on a GPU: it is refused unless `ONECAT_DSV41_SPEC_DSPARK_ALLOW=1` (set only by a GPU test
-// window), and only up to `DSPARK_MAX_DRAFT_BATCH` sequences.
+// window), and only up to `DSPARK_MAX_DRAFT_BATCH` sequences. With CUDA graphs on it also needs
+// `ONECAT_DSV41_SPEC_GRAPHS=1` (`spec_graph.rs`: graph draft/verify/sync, eager fallback).
 
 use std::time::Instant;
 
 use anyhow::{Result, anyhow, bail, ensure};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, OnecatStream, Session};
+use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 use tracing::{info, warn};
 
 use crate::blocks::{GdnSlotMapper, NgramLookupDrafter, SpecRoundHelpers};
 use crate::{ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::DeepseekV41Rank;
+use super::spec_graph::{ENV_SPEC_GRAPHS, SpecGraphState, parse_spec_graphs};
 use super::types::{DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K};
 
 pub const ENV_SPEC: &str = "ONECAT_DSV41_SPEC";
@@ -457,6 +459,8 @@ pub struct Dsv41Spec {
     rank: usize,
     /// dspark: `(slots, positions)` captured by the current normal step, committed after its forward.
     pub pending_prefill_ctx: Option<(Vec<i32>, Vec<i32>)>,
+    /// dspark with `ONECAT_DSV41_SPEC_GRAPHS=1` and CUDA graphs on (`spec_graph.rs`).
+    pub graphs: Option<SpecGraphState>,
 }
 
 impl Dsv41Spec {
@@ -509,10 +513,16 @@ impl Dsv41Spec {
             single_stage,
             "{ENV_SPEC}: single-node only (one pipeline stage); PP4 has pp_worker/dspark"
         );
+        let graphs_on = parse_spec_graphs(get(ENV_SPEC_GRAPHS).as_deref())?;
         ensure!(
-            !cudagraph,
-            "{ENV_SPEC}: the verify step runs eagerly; start with --no-cudagraph (GRAPHS=0)"
+            !cudagraph || (graphs_on && cfg.mode == SpecMode::Dspark),
+            "{ENV_SPEC}: the verify step runs eagerly; start with --no-cudagraph (GRAPHS=0), \
+             or use dspark with {ENV_SPEC_GRAPHS}=1"
         );
+        if graphs_on && !cudagraph && rank == 0 {
+            warn!("{ENV_SPEC_GRAPHS}=1 ignored: CUDA graphs are off (eager rounds)");
+        }
+        let graphs = (graphs_on && cudagraph).then(SpecGraphState::default);
         let slots = SpecSlots::new(max_batch, cfg.k, num_prefix_slots);
         let ngram = NgramLookupDrafter::new(cfg.k, max_batch, max_batch + 2);
         if rank == 0 {
@@ -524,7 +534,8 @@ impl Dsv41Spec {
                 num_prefix_slots,
                 log_every = cfg.log_every,
                 drafter = ?cfg.mode,
-                "DSV41 speculative decoding ON (eager greedy verify)"
+                graphs = graphs.is_some(),
+                "DSV41 speculative decoding ON (greedy verify)"
             );
         }
         Ok(Some(Self {
@@ -535,6 +546,7 @@ impl Dsv41Spec {
             stats: SpecStats::default(),
             rank,
             pending_prefill_ctx: None,
+            graphs,
         }))
     }
 
@@ -575,13 +587,16 @@ impl Drop for Dsv41Spec {
     fn drop(&mut self) {
         if self.rank == 0 && self.stats.rounds > 0 {
             info!(stats = %self.stats.summary(), "DSV41 spec acceptance (final)");
+            if let Some(g) = &self.graphs {
+                info!(graphs = %g.summary(), "DSV41 spec graph rounds (final)");
+            }
         }
     }
 }
 
 impl DeepseekV41Rank {
     #[inline]
-    fn spec_mut(&mut self) -> Result<&mut Dsv41Spec> {
+    pub(super) fn spec_mut(&mut self) -> Result<&mut Dsv41Spec> {
         self.spec
             .as_mut()
             .ok_or_else(|| anyhow!("DSV41 speculative decoding is off ({ENV_SPEC})"))
@@ -661,7 +676,24 @@ impl DeepseekV41Rank {
         let k1 = k + 1;
         self.snapshot_verify_c2_by_slot(&phys, k1, stream)?;
 
-        let rows = (b * k1) as i32;
+        let verify = self.spec_finish_verify(sess, comm, round, b * k1, stream)?;
+        let spec = self.spec_mut()?;
+        spec.stats.rounds += 1;
+        spec.stats.round_ms_sum += t0.elapsed().as_secs_f64() * 1e3;
+        Ok((drafts, verify))
+    }
+
+    /// Outside any graph: greedy top-1 of the `n` verify rows on every rank, D2H, and the
+    /// exact FP16 logits when the engine samples (non-greedy); ends with a stream sync.
+    pub(super) fn spec_finish_verify(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        round: &MtpRoundInput,
+        n: usize,
+        stream: OnecatStream,
+    ) -> Result<Vec<i32>> {
+        let rows = n as i32;
         self.lm_head.finish_greedy_argmax(
             comm,
             rows,
@@ -671,7 +703,7 @@ impl DeepseekV41Rank {
             false,
             stream,
         )?;
-        let mut verify = vec![0i32; b * k1];
+        let mut verify = vec![0i32; n];
         self.lm_head
             .d_verify_tokens
             .copy_to_host_slice(&mut verify, stream)?;
@@ -689,10 +721,7 @@ impl DeepseekV41Rank {
             )?;
         }
         ops_mem::stream_sync(stream)?;
-        let spec = self.spec_mut()?;
-        spec.stats.rounds += 1;
-        spec.stats.round_ms_sum += t0.elapsed().as_secs_f64() * 1e3;
-        Ok((drafts, verify))
+        Ok(verify)
     }
 
     /// Accept commit: slot hand-over, c2 partial state + Engram history rolled to the prefix.
@@ -700,6 +729,7 @@ impl DeepseekV41Rank {
         &mut self,
         sess: &Session,
         comm: Option<&Comm>,
+        graph_cache: &GraphCache,
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -707,6 +737,9 @@ impl DeepseekV41Rank {
             return Ok(());
         };
         self.commit_verify_accept(&commit.phys, &commit.accept_idx, commit.k1 as i32, stream)?;
+        if self.spec_graph_sync(graph_cache, &commit, stream)? {
+            return Ok(());
+        }
         self.spec_dspark_commit(sess, comm, &commit, stream)
     }
 
@@ -716,6 +749,7 @@ impl DeepseekV41Rank {
         mapped: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.spec_graph_clear_flags();
         self.prepare_step_phys(mapped, stream)?;
         self.spec_dspark_prepare_aux(mapped, stream)
     }

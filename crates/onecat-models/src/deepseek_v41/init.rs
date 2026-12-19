@@ -18,6 +18,7 @@ use crate::blocks::{
 };
 
 use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
+use super::dspark_reserve::dspark_kv_reserve;
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::exl3_dense::for_each_exl3_dense_fp16;
 use super::types::{
@@ -704,6 +705,11 @@ impl DeepseekV41Rank {
             } else {
                 2_147_483_648
             });
+        // Spec dspark: the drafter loads after this sizing, so its planned bytes stay out of the
+        // ring/KV budget here and the headroom keeps its meaning (`dspark_reserve.rs`).
+        let drafter_reserve =
+            dspark_kv_reserve(rank, tp_size, hidden_size as usize, active_state_slots)?;
+        let headroom_bytes = headroom_bytes + drafter_reserve.total();
         // `ONECAT_DSV41_DETERMINISTIC_TOPK=1`: the indexer's local top-k never takes the multi-CTA path (rows <= 32,
         // score stride > 4096), whose above-pivot output order depends on CTA scheduling. Default: off.
         let idx_topk_flags: i32 = if std::env::var("ONECAT_DSV41_DETERMINISTIC_TOPK")
@@ -1001,7 +1007,7 @@ impl DeepseekV41Rank {
             step_image_runs: Vec::new(),
             dsv41_vision,
         };
-        rank_state.spec_load_drafter(sess)?;
+        rank_state.spec_load_drafter_reserved(sess, drafter_reserve)?;
         Ok(rank_state)
     }
 }

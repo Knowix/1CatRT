@@ -422,6 +422,9 @@ impl DeepseekV41Rank {
         outcome: &ForwardOutcome,
         stream: OnecatStream,
     ) -> Result<()> {
+        if self.spec_graph_after_forward(sess, comm, stream)? {
+            return Ok(());
+        }
         let Some(ctx) = self
             .spec
             .as_mut()
