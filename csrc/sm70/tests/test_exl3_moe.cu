@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// SPDX-FileCopyrightText: Copyright (c) 2025 Turboderp (ExLlamaV3, MIT; see NOTICE)
 // 1CatRT V2 — EXL3 trellis (ExLlamaV3) SM70 test & roofline suite:
 //   1. codebook: device decode2<cb> == host reference for all 65536 states
 //      (3INST, MCG, MUL1).
