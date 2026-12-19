@@ -243,10 +243,7 @@ pub(super) fn rank_worker_main(
                     Some(st) => execute_rank_step(&ctx, st, &step, vocab_size, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                let res =
-                    res.and_then(|r| ops_comm::hier_gather_check(ctx.comm.as_ref()).map(|()| r));
-                let res =
-                    res.and_then(|r| ops_comm::prefill_comm_check(ctx.comm.as_ref()).map(|()| r));
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -268,10 +265,7 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                let res =
-                    res.and_then(|r| ops_comm::hier_gather_check(ctx.comm.as_ref()).map(|()| r));
-                let res =
-                    res.and_then(|r| ops_comm::prefill_comm_check(ctx.comm.as_ref()).map(|()| r));
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -293,10 +287,7 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                let res =
-                    res.and_then(|r| ops_comm::hier_gather_check(ctx.comm.as_ref()).map(|()| r));
-                let res =
-                    res.and_then(|r| ops_comm::prefill_comm_check(ctx.comm.as_ref()).map(|()| r));
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 // Drop `Arc<MtpRoundDispatch>` before waking coordinator so the final rank
                 // recycles the 32-512 KiB `block_table` buffer strictly before next `schedule_next()`.
                 drop(dispatch);
@@ -326,10 +317,7 @@ pub(super) fn rank_worker_main(
                         .map(|()| WorkerResult::Synced),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                let res =
-                    res.and_then(|r| ops_comm::hier_gather_check(ctx.comm.as_ref()).map(|()| r));
-                let res =
-                    res.and_then(|r| ops_comm::prefill_comm_check(ctx.comm.as_ref()).map(|()| r));
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -345,10 +333,7 @@ pub(super) fn rank_worker_main(
                     }
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
-                let res =
-                    res.and_then(|r| ops_comm::hier_gather_check(ctx.comm.as_ref()).map(|()| r));
-                let res =
-                    res.and_then(|r| ops_comm::prefill_comm_check(ctx.comm.as_ref()).map(|()| r));
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -357,6 +342,13 @@ pub(super) fn rank_worker_main(
     }
     ops_comm::hier_gather_log(ctx.comm.as_ref(), rank, "end");
     ops_comm::prefill_comm_log(ctx.comm.as_ref(), rank, "end");
+}
+
+/// Abort words of the opt-in comm paths after a step: pair-first gather (optb/m4-gather), then
+/// prefill bulk comm (optb/prefill-comm). `Ok` when a path is off or there is no communicator.
+fn comm_paths_check(ctx: &RankCtx) -> Result<()> {
+    ops_comm::hier_gather_check(ctx.comm.as_ref())?;
+    ops_comm::prefill_comm_check(ctx.comm.as_ref())
 }
 
 fn execute_rank_embed_chunk(
