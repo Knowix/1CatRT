@@ -27,6 +27,7 @@ use super::types::{
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
+use onecat_weights::official_dense::{Dsv41DenseSource, OfficialDenseSource};
 
 impl DeepseekV41Rank {
     pub fn new(
@@ -100,9 +101,42 @@ impl DeepseekV41Rank {
         // Dense projection store: empty for the official FP8 `.1cw` (everything resolves from the arena).
         // EXL3 checkpoints (`ONECAT_EXL3_DIR`): the EXL3 loader dequantises every dense linear of this rank to
         // FP16 and hands it to `DenseStore::insert_fp16` here, BEFORE the routed experts are loaded (VRAM peak);
-        // the store converts it to `ONECAT_DSV41_DENSE_FORMAT` (fp16 | fp8 | int8).
+        // the store converts it to `ONECAT_DSV41_DENSE_FORMAT` (fp16 | fp8 (default) | int8).
+        // Option X (`ONECAT_DSV41_DENSE_SOURCE=official`, `ONECAT_DSV41_OFFICIAL_DENSE_DIR`): the official FP8
+        // dense tensors of this rank are inserted first, unchanged; the EXL3 loader then skips every prefix
+        // already in the store (`DenseStore::contains`).
         let dense_format = Dsv41DenseFormat::from_env()?;
         let mut dense_store = DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS);
+        if let Dsv41DenseSource::Official(dir) = Dsv41DenseSource::from_env()? {
+            if arena.has(&format!("layers.{start_layer}.attn.wq_a.weight")) {
+                bail!(
+                    "ONECAT_DSV41_DENSE_SOURCE=official: the arena already holds the official dense \
+                     tensors (official `.1cw`); option X is for EXL3 checkpoints"
+                );
+            }
+            let src = OfficialDenseSource::open(&dir)?;
+            let load_stream = sess.compute_stream();
+            let tp_rank = rank % tp_size;
+            let mut n = 0;
+            for l in start_layer..end_layer {
+                n += dense_store.load_official_layer(
+                    sess,
+                    &src,
+                    l,
+                    tp_size,
+                    tp_rank,
+                    load_stream,
+                )?;
+            }
+            info!(
+                rank,
+                tp_rank,
+                tp_size,
+                tensors = n,
+                dir = %dir.display(),
+                "DeepSeek-V4.1 option X: official dense tensors loaded"
+            );
+        }
         dense_store.finish(rank);
         let dense = &dense_store;
 

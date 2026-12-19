@@ -19,6 +19,7 @@ pub mod int8_qpn8;
 pub mod loader;
 mod loader_io;
 pub mod lora;
+pub mod official_dense;
 pub mod onecw_writer;
 pub mod pack_dflash2;
 pub mod pack_dsv41;
