@@ -58,12 +58,28 @@ pub(super) fn for_each_exl3_dense_fp16(
     rank: usize,
     stream: OnecatStream,
     skip: impl Fn(&str) -> bool,
-    mut sink: impl FnMut(&str, usize, usize, DeviceBuffer) -> Result<()>,
+    sink: impl FnMut(&str, usize, usize, DeviceBuffer) -> Result<()>,
 ) -> Result<Exl3DenseStats> {
     let jobs = dense_jobs_for_layers(lins, layers, has_head, tp, rank)?;
+    for_each_exl3_dense_job_fp16(sess, st, lins, &jobs, rank, stream, skip, sink)
+}
+
+/// [`for_each_exl3_dense_fp16`] over an explicit job list (the DSpark drafter's
+/// `onecat_exl3::mtp::mtp_dense_jobs`: `base` = checkpoint name, `canonical` = drafter store name).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn for_each_exl3_dense_job_fp16(
+    sess: &Session,
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    jobs: &[DenseJob],
+    rank: usize,
+    stream: OnecatStream,
+    skip: impl Fn(&str) -> bool,
+    mut sink: impl FnMut(&str, usize, usize, DeviceBuffer) -> Result<()>,
+) -> Result<Exl3DenseStats> {
     // Group by canonical tensor (wo_a groups and shared w1/w3 share one destination).
     let mut by_canon: BTreeMap<String, Vec<&DenseJob>> = BTreeMap::new();
-    for j in &jobs {
+    for j in jobs {
         if !skip(&j.canonical) {
             by_canon.entry(j.canonical.clone()).or_default().push(j);
         }

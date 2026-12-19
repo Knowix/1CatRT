@@ -864,7 +864,7 @@ impl DeepseekV41Rank {
             accel.spec_draft_steps = 0;
         }
 
-        Ok(Self {
+        let mut rank_state = Self {
             _arena: arena,
             _dense_store: dense_store,
             rank,
@@ -1000,6 +1000,8 @@ impl DeepseekV41Rank {
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
             dsv41_vision,
-        })
+        };
+        rank_state.spec_load_drafter(sess)?;
+        Ok(rank_state)
     }
 }

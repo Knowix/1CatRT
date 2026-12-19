@@ -17,9 +17,10 @@
 // between slots: `SpecSlots` maps scheduler (logical) slots onto the `max_batch` physical slots
 // and hands the physical slot to the winning candidate on sync.
 //
-// `ONECAT_DSV41_SPEC=dspark` is reserved for the DSpark-5 drafter from the Mia EXL3 `mtp-*`
-// files. Its load plan is `onecat_exl3::mtp`; the drafter forward with EXL3 routed experts is not
-// built yet, so the load fails with that message instead of silently running without a drafter.
+// `ONECAT_DSV41_SPEC=dspark`: the DSpark-5 drafter from the Mia EXL3 `mtp-*` files
+// (`dspark_exl3.rs`; exact greedy acceptance, same verify step). Its CPU tests pass but it has not
+// run on a GPU: it is refused unless `ONECAT_DSV41_SPEC_DSPARK_ALLOW=1` (set only by a GPU test
+// window), and only up to `DSPARK_MAX_DRAFT_BATCH` sequences.
 
 use std::time::Instant;
 
@@ -32,12 +33,14 @@ use crate::blocks::{GdnSlotMapper, NgramLookupDrafter, SpecRoundHelpers};
 use crate::{ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::DeepseekV41Rank;
-use super::types::DSPARK_VERIFY_K;
+use super::types::{DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K};
 
 pub const ENV_SPEC: &str = "ONECAT_DSV41_SPEC";
 pub const ENV_SPEC_K: &str = "ONECAT_DSV41_SPEC_K";
 /// Log the acceptance summary every N verify rounds on rank 0 (`0` = never). Default 64.
 pub const ENV_SPEC_LOG: &str = "ONECAT_DSV41_SPEC_LOG";
+/// `1` lets `dspark` load (GPU test windows only, until its GPU tests pass).
+pub const ENV_SPEC_DSPARK_ALLOW: &str = "ONECAT_DSV41_SPEC_DSPARK_ALLOW";
 pub const DEFAULT_SPEC_K: usize = 3;
 /// c2 rollback keeps `DSPARK_VERIFY_K` = 6 states per slot, so K + 1 <= 6.
 pub const MAX_SPEC_K: usize = DSPARK_VERIFY_K - 1;
@@ -104,6 +107,8 @@ struct PendingRound {
     out_log: Vec<i32>,
     /// Physical slot per sequence the verify step ran on.
     phys: Vec<i32>,
+    /// Position of each sequence's last accepted token (verify row 0).
+    base_pos: Vec<i32>,
     k1: usize,
 }
 
@@ -124,6 +129,7 @@ pub struct SpecSlots {
 pub struct SpecCommit {
     pub phys: Vec<i32>,
     pub accept_idx: Vec<i32>,
+    pub base_pos: Vec<i32>,
     pub k1: usize,
 }
 
@@ -257,6 +263,7 @@ impl SpecSlots {
             state_log: round.state_slots.clone(),
             out_log: round.out_state_slots.clone(),
             phys: phys.clone(),
+            base_pos: round.base_kv_lens.clone(),
             k1,
         });
         Ok(phys)
@@ -295,6 +302,7 @@ impl SpecSlots {
         Ok(Some(SpecCommit {
             phys,
             accept_idx,
+            base_pos: p.base_pos,
             k1: p.k1,
         }))
     }
@@ -447,6 +455,8 @@ pub struct Dsv41Spec {
     ngram: NgramLookupDrafter,
     pub stats: SpecStats,
     rank: usize,
+    /// dspark: `(slots, positions)` captured by the current normal step, committed after its forward.
+    pub pending_prefill_ctx: Option<(Vec<i32>, Vec<i32>)>,
 }
 
 impl Dsv41Spec {
@@ -459,12 +469,40 @@ impl Dsv41Spec {
         single_stage: bool,
         cudagraph: bool,
     ) -> Result<Option<Self>> {
+        Self::build_with(
+            cfg,
+            rank,
+            max_batch,
+            num_prefix_slots,
+            single_stage,
+            cudagraph,
+            |k| std::env::var(k).ok(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with(
+        cfg: SpecConfig,
+        rank: usize,
+        max_batch: usize,
+        num_prefix_slots: usize,
+        single_stage: bool,
+        cudagraph: bool,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>> {
         match cfg.mode {
             SpecMode::Off => return Ok(None),
-            SpecMode::Dspark => bail!(
-                "{ENV_SPEC}=dspark: the DSpark-5 drafter forward with EXL3 experts is not built yet \
-                 (load plan: onecat_exl3::mtp); use {ENV_SPEC}=ngram or off"
-            ),
+            SpecMode::Dspark => {
+                ensure!(
+                    get(ENV_SPEC_DSPARK_ALLOW).as_deref().map(str::trim) == Some("1"),
+                    "{ENV_SPEC}=dspark: the EXL3 DSpark-5 drafter passed its CPU tests only; \
+                     set {ENV_SPEC_DSPARK_ALLOW}=1 in a GPU test window, else use ngram or off"
+                );
+                ensure!(
+                    max_batch <= DSPARK_MAX_DRAFT_BATCH,
+                    "{ENV_SPEC}=dspark: max_batch {max_batch} > {DSPARK_MAX_DRAFT_BATCH} draft rows"
+                );
+            }
             SpecMode::Ngram => {}
         }
         ensure!(
@@ -485,7 +523,8 @@ impl Dsv41Spec {
                 phys_slots = max_batch,
                 num_prefix_slots,
                 log_every = cfg.log_every,
-                "DSV41 speculative decoding ON (ngram drafter, eager greedy verify)"
+                drafter = ?cfg.mode,
+                "DSV41 speculative decoding ON (eager greedy verify)"
             );
         }
         Ok(Some(Self {
@@ -495,6 +534,7 @@ impl Dsv41Spec {
             ngram,
             stats: SpecStats::default(),
             rank,
+            pending_prefill_ctx: None,
         }))
     }
 
@@ -508,7 +548,9 @@ impl Dsv41Spec {
 
     /// Host side of a sync: drafter history, slot hand-over, counters. Returns the rollback commit.
     pub fn sync(&mut self, sync: &MtpSyncInput) -> Result<Option<SpecCommit>> {
-        self.ngram.observe_sync(sync);
+        if self.cfg.mode == SpecMode::Ngram {
+            self.ngram.observe_sync(sync);
+        }
         let commit = self.slots.commit_sync(sync)?;
         let k = sync.mtp_steps.max(0) as usize;
         for (i, &slot) in sync.mtp_seq_slots.iter().enumerate() {
@@ -591,15 +633,30 @@ impl DeepseekV41Rank {
             spec.max_batch,
             spec.cfg.k
         );
-        let drafts = spec.draft(round);
-        let phys = spec.slots.begin_round(round)?;
+        let dspark = spec.cfg.mode == SpecMode::Dspark;
+        let (drafts, phys) = if dspark {
+            let phys = spec.slots.begin_round(round)?;
+            (
+                self.spec_dspark_draft(sess, comm, round, &phys, stream)?,
+                phys,
+            )
+        } else {
+            let drafts = spec.draft(round);
+            (drafts, spec.slots.begin_round(round)?)
+        };
         let step = build_verify_step(round, &drafts, &phys)?;
 
         self.prepare_step_phys(&step, stream)?;
         self.verify_save_c2 = true;
+        if dspark {
+            self.spec_dspark_verify_capture(step.num_tokens);
+        }
         let fwd =
             self.forward_prepared_cancelable(sess, comm, step.forward_dims(), None, None, stream);
         self.verify_save_c2 = false;
+        if dspark {
+            self.dspark_clear_aux_capture();
+        }
         fwd?;
         let k1 = k + 1;
         self.snapshot_verify_c2_by_slot(&phys, k1, stream)?;
@@ -641,17 +698,32 @@ impl DeepseekV41Rank {
     /// Accept commit: slot hand-over, c2 partial state + Engram history rolled to the prefix.
     pub(super) fn spec_execute_sync(
         &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
         let Some(commit) = self.spec_mut()?.sync(sync)? else {
             return Ok(());
         };
-        self.commit_verify_accept(&commit.phys, &commit.accept_idx, commit.k1 as i32, stream)
+        self.commit_verify_accept(&commit.phys, &commit.accept_idx, commit.k1 as i32, stream)?;
+        self.spec_dspark_commit(sess, comm, &commit, stream)
+    }
+
+    /// `prepare_step` in spec mode: physical slots, plus the dspark aux capture of a normal step.
+    pub(super) fn spec_prepare_step(
+        &mut self,
+        mapped: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.prepare_step_phys(mapped, stream)?;
+        self.spec_dspark_prepare_aux(mapped, stream)
     }
 
     pub(super) fn spec_prefill_sync(&mut self, input: &StepInput, sampled: &[i32]) {
-        if let Some(s) = self.spec.as_mut() {
+        if let Some(s) = self.spec.as_mut()
+            && s.cfg.mode == SpecMode::Ngram
+        {
             s.observe_prefill(input, sampled);
         }
     }

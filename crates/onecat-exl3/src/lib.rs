@@ -15,5 +15,6 @@ pub mod engram_gguf;
 pub mod exl3;
 pub mod expert_pack;
 pub mod mtp;
+pub mod mtp_raw;
 pub mod plan;
 pub mod st;

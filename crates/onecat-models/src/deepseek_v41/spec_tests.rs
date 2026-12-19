@@ -68,11 +68,32 @@ fn build_refuses_what_the_eager_single_stage_path_does_not_cover() {
             .unwrap()
             .is_none()
     );
-    let e = Dsv41Spec::build(cfg("dspark"), 0, 1, 76, true, false)
+    // dspark: refused unless the GPU-window switch is set; at most DSPARK_MAX_DRAFT_BATCH seqs.
+    let e = Dsv41Spec::build_with(cfg("dspark"), 0, 1, 76, true, false, env(&[]))
         .err()
         .unwrap()
         .to_string();
-    assert!(e.contains("not built yet"), "{e}");
+    assert!(e.contains(ENV_SPEC_DSPARK_ALLOW), "{e}");
+    let allow = [(ENV_SPEC_DSPARK_ALLOW, "1")];
+    assert!(
+        Dsv41Spec::build_with(
+            cfg("dspark"),
+            0,
+            1,
+            76,
+            true,
+            false,
+            env(&[(ENV_SPEC_DSPARK_ALLOW, "0")])
+        )
+        .is_err()
+    );
+    assert!(Dsv41Spec::build_with(cfg("dspark"), 0, 17, 76, true, false, env(&allow)).is_err());
+    assert!(Dsv41Spec::build_with(cfg("dspark"), 0, 16, 76, true, true, env(&allow)).is_err());
+    let d = Dsv41Spec::build_with(cfg("dspark"), 0, 16, 76, true, false, env(&allow))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d.cfg.mode, SpecMode::Dspark);
+    assert!(d.pending_prefill_ctx.is_none());
     assert!(Dsv41Spec::build(cfg("ngram"), 0, 1, 76, false, false).is_err());
     assert!(Dsv41Spec::build(cfg("ngram"), 0, 1, 76, true, true).is_err());
     let s = Dsv41Spec::build(cfg("ngram"), 0, 1, 76, true, false)

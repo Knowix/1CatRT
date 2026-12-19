@@ -16,6 +16,7 @@
 
 pub mod dense_fmt;
 mod dspark;
+mod dspark_exl3;
 mod dspark_load;
 mod embed_vp;
 mod engram;

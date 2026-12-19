@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 use onecat_exl3::exl3::Exl3Linear;
 use onecat_exl3::expert_pack::{
-    ExpertLayerTables, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer, plan_layer,
+    ExpertLayerTables, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer, plan_layer_prefixed,
 };
 use onecat_exl3::plan::ExpertSplit;
 use onecat_exl3::st::ShardedSafetensors;
@@ -203,8 +203,25 @@ pub(super) fn load_exl3_layer_experts(
     slice: RankSlice,
     stream: OnecatStream,
 ) -> Result<Exl3MoeExperts> {
-    let (tables, local) = plan_layer(st, lins, layer, num_experts, slice)
-        .with_context(|| format!("EXL3 experts of layer {layer}"))?;
+    let prefix = format!("layers.{layer}");
+    load_exl3_experts_prefixed(sess, st, lins, &prefix, layer, num_experts, slice, stream)
+}
+
+/// [`load_exl3_layer_experts`] for experts named `{prefix}.ffn.experts.{e}.*` (the DSpark drafter
+/// layers `mtp.{l}`); `layer` only labels the tables and messages.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_exl3_experts_prefixed(
+    sess: &Session,
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    prefix: &str,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+    stream: OnecatStream,
+) -> Result<Exl3MoeExperts> {
+    let (tables, local) = plan_layer_prefixed(st, lins, prefix, layer, num_experts, slice)
+        .with_context(|| format!("EXL3 experts of {prefix}"))?;
     let mut parts = BTreeMap::new();
     for p in PACK_PARTS {
         parts.insert(p, sess.alloc_buffer(tables.part_bytes[&p] as usize)?);
