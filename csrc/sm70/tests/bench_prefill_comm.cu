@@ -24,7 +24,9 @@
 //   CHECK 1 = fresh inputs every call; all_gather / all_to_all: every output byte
 //             checked against the generator; every op: the same call run again on the
 //             flat path (bypass) from the same inputs into a second buffer and compared
-//             byte for byte (A/B). CPU check of the last call of every chunk.
+//             byte for byte (A/B). CPU check of the last all_gather / all_to_all call
+//             of every chunk (from a copy taken right after that call in the graph:
+//             later calls of the graph reuse the output buffer).
 //         0 = timing only (static inputs, globaltimer stamp after every call)
 //   NEG   1 = negative control: on rank 1, every 16th call, one input byte is flipped
 //             between the bulk call and the flat call (A/B must report mismatches)
@@ -435,10 +437,16 @@ int main(int argc, char** argv) {
   }
 
   const bool ab_flat = check && bulk;
+  // CPU check: the last gather / all_to_all call of the graph, all ranks. Later calls of the
+  // graph (engine: the layer's all_reduces; cap / mix: all_reduces) write over the shared
+  // output buffer, so the graph copies this call's output to `snap` right after the call.
+  int lk = -1;
+  for (int k = K - 1; k >= 0; --k)
+    if (plan[k].op == kPcAllGather || plan[k].op == kPcAllToAll) { lk = k; break; }
   struct Rank {
     cudaStream_t st;
     OnecatStream ost;
-    uint8_t *in, *out, *in2, *out2;
+    uint8_t *in, *out, *in2, *out2, *snap;
     unsigned* ctr;
     u64 *bad, *bad_ab, *ts;
     cudaGraphExec_t g;
@@ -451,7 +459,8 @@ int main(int argc, char** argv) {
     x.st = reinterpret_cast<OnecatStreamImpl*>(x.ost)->stream;
     CK(cudaMalloc(&x.out, (size_t)(max_out + max_in)));
     x.in = x.out + max_out;
-    x.out2 = x.in2 = nullptr;
+    x.out2 = x.in2 = x.snap = nullptr;
+    if (check && lk >= 0) CK(cudaMalloc(&x.snap, (size_t)call_out_bytes(plan[lk])));
     if (ab_flat) {
       CK(cudaMalloc(&x.out2, (size_t)(max_out + max_in)));
       x.in2 = x.out2 + max_out;
@@ -495,8 +504,12 @@ int main(int argc, char** argv) {
         OK(run_call(comm[r], c, in2, out2, x.ost));
         onecat::comm::prefill_bulk_bypass(comm[r], false);
       }
-      if (check) check_k<<<gb, 256, 0, x.st>>>(out, out2, c, r, x.ctr, k, x.bad, x.bad_ab);
-      else ts_k<<<1, 1, 0, x.st>>>(x.ts, x.ctr, k);
+      if (check) {
+        check_k<<<gb, 256, 0, x.st>>>(out, out2, c, r, x.ctr, k, x.bad, x.bad_ab);
+        if (k == lk) CK(cudaMemcpyAsync(x.snap, out, (size_t)ob, cudaMemcpyDeviceToDevice, x.st));
+      } else {
+        ts_k<<<1, 1, 0, x.st>>>(x.ts, x.ctr, k);
+      }
     }
     inc_k<<<1, 1, 0, x.st>>>(x.ctr, K);
     cudaGraph_t gr;
@@ -518,10 +531,6 @@ int main(int argc, char** argv) {
     arrived++;
     while (arrived.load() < g * W) std::this_thread::yield();
   };
-  // CPU check: the last gather / all_to_all call of the graph, all ranks.
-  int lk = -1;
-  for (int k = K - 1; k >= 0; --k)
-    if (plan[k].op == kPcAllGather || plan[k].op == kPcAllToAll) { lk = k; break; }
   std::vector<std::thread> th;
   for (int r = 0; r < W; ++r) {
     th.emplace_back([&, r] {
@@ -539,7 +548,7 @@ int main(int argc, char** argv) {
         if (check && lk >= 0) {
           const Call& lc = plan[lk];
           last[r].resize((size_t)call_out_bytes(lc));
-          CK(cudaMemcpy(last[r].data(), x.out + lc.off, last[r].size(), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(last[r].data(), x.snap, last[r].size(), cudaMemcpyDeviceToHost));
         }
         barrier(gen);
         if (r == 0) {
