@@ -68,6 +68,28 @@ fn exl3_decode2() -> i32 {
         .unwrap_or(0)
 }
 
+/// W15 #3 / #4: `ONECAT_EXL3_FUSE_MID=1` (mid glue into the w13 launch) and
+/// `ONECAT_EXL3_FUSE_POST=1` (post glue into the w2 launch), decode2 path only (needs
+/// `ONECAT_EXL3_DECODE2` bit 1). Same output bits. 0 = off (default).
+pub(super) fn exl3_fuse_bits() -> i32 {
+    if exl3_decode2() & 1 == 0 {
+        return 0;
+    }
+    let on = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
+    let mut bits = 0;
+    if on("ONECAT_EXL3_FUSE_MID") {
+        bits |= ops_moe::ONECAT_MOE_EXL3_FUSE_MID;
+    }
+    if on("ONECAT_EXL3_FUSE_POST") {
+        bits |= ops_moe::ONECAT_MOE_EXL3_FUSE_POST;
+    }
+    bits
+}
+
+/// W15 #3 / #4 counter words per rank (64 KiB): mid S * I / 128 + post T * H / 128 = 1,088 words
+/// at T = 8; larger steps that do not fit run the unfused decode2 launches.
+pub(super) const EXL3_FUSE_COUNTER_WORDS: usize = 16 * 1024;
+
 /// `ONECAT_EXL3_MOE_TOKEN_CHUNK` (default 256): max tokens per routed MoE launch.
 fn exl3_token_chunk() -> i32 {
     std::env::var("ONECAT_EXL3_MOE_TOKEN_CHUNK")
@@ -349,6 +371,14 @@ impl DeepseekV41Rank {
         ws_bytes: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        let fuse = self
+            .exl3_fuse
+            .as_ref()
+            .map(|(bits, ctr)| ops_moe::Exl3FuseCtl {
+                bits: *bits,
+                counters: DeviceMutPtr::from_buf(ctr),
+                words: ctr.len() / 4,
+            });
         exl3_routed_forward(
             sess,
             ex,
@@ -360,6 +390,7 @@ impl DeepseekV41Rank {
             num_tokens,
             ws,
             ws_bytes,
+            fuse.as_ref(),
             stream,
         )
     }
@@ -380,6 +411,7 @@ pub(super) fn exl3_routed_forward(
     num_tokens: i32,
     ws: DeviceMutPtr,
     ws_bytes: usize,
+    fuse: Option<&ops_moe::Exl3FuseCtl>,
     stream: OnecatStream,
 ) -> Result<()> {
     let mut ids = ids;
@@ -443,7 +475,16 @@ pub(super) fn exl3_routed_forward(
             top_k,
         );
         if decode2 {
-            ops_moe::moe_exl3_forward2(sess, &d, map, flags, stream)?;
+            // W15 #3 / #4 (opt-in): same bits; falls back when the counters do not cover the step.
+            let fused = match fuse {
+                Some(f) if f.bits != 0 => {
+                    ops_moe::moe_exl3_forward2_fused(sess, &d, map, flags, f, stream)?
+                }
+                _ => false,
+            };
+            if !fused {
+                ops_moe::moe_exl3_forward2(sess, &d, map, flags, stream)?;
+            }
         } else {
             ops_moe::moe_exl3_forward(sess, &d, stream)?;
         }

@@ -5533,6 +5533,9 @@ pub const ONECAT_MLA_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 
 /// `onecat_moe_exl3_forward2` / `_gemv2` flags: decode each expert once for up to 8 of its slots.
 pub const ONECAT_MOE_EXL3_F2_GROUP: i32 = 1;
+/// `onecat_moe_exl3_forward2_fused` fuse bits: mid glue into the w13 launch / post glue into the w2 launch.
+pub const ONECAT_MOE_EXL3_FUSE_MID: i32 = 1;
+pub const ONECAT_MOE_EXL3_FUSE_POST: i32 = 2;
 
 impl Default for OnecatMlaTopkLocalDesc {
     fn default() -> Self {
@@ -7727,6 +7730,16 @@ unsafe extern "C" {
         desc: *const OnecatMoeExl3Desc,
         expert_map: *const i32,
         flags: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward2_fused(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        expert_map: *const i32,
+        flags: i32,
+        fuse: i32,
+        counters: *mut u32,
+        counter_words: i64,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_moe_exl3_gemv2(

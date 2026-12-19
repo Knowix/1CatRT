@@ -427,6 +427,202 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
       make_float4(acc[0], acc[1], acc[2], acc[3]);
 }
 
+// ---- W15 #3 / #4 (opt-in, onecat_moe_exl3_forward2_fused): mid2 into the w13
+// gemv2 launch and post2 into the w2 gemv2 launch. exl3_moe_gemv2_kernel's
+// statements (copied, not shared, so its default build is untouched) plus a
+// tail: the last block to finish a 128-column chunk (fence + counter; counters
+// are reset by that block, so they are zero after every launch and graph
+// replays are safe) runs mid2 / post2's statements for that chunk, reading the
+// other blocks' fp32 partials through L2 (__ldcg). Chunk c of n is written by
+// blocks x = 4c .. 4c+3 (n / 32 blocks of 32 columns, either class layout).
+constexpr int kFuseMid = 1;
+constexpr int kFusePost = 2;
+
+struct FuseArgs {
+  unsigned* ctr;  // zeroed; mid: [S][n/128], post: [T][n/128]
+  int top_k;
+  // mid (w13 launch): w1 / w3 svh, w2 suh, h out, SwiGLU limit
+  const half* svh_g;
+  const half* svh_u;
+  const half* suh_d;
+  half* hb;
+  float limit;
+  // post (w2 launch): router weights, w2 svh, fp32 out [T, H]
+  const float* w;
+  const half* svh_d;
+  float* out;
+};
+
+// mid2 for slot s, elements o .. o+3 (one warp = one 128-element chunk).
+__device__ __forceinline__ void mid2_chunk(const Gemv2Args& g, const FuseArgs& f, int s,
+                                           int o) {
+  const int n = g.n;
+  const int ee = slot_expert(g.ids, g.map, s);
+  const int64_t e = static_cast<int64_t>(ee) * n + o;
+  float gg[4] = {0.f, 0.f, 0.f, 0.f}, u[4] = {0.f, 0.f, 0.f, 0.f};
+  float sg[4], su[4], sd[4];
+  for (int z = 0; z < g.ksplit; ++z) {  // split-K partials, fixed order
+    const int64_t r = z * g.split_stride + static_cast<int64_t>(s) * n + o;
+    const float4 a = __ldcg(reinterpret_cast<const float4*>(g.a.y + r));
+    const float4 b = __ldcg(reinterpret_cast<const float4*>(g.b.y + r));
+    gg[0] += a.x; gg[1] += a.y; gg[2] += a.z; gg[3] += a.w;
+    u[0] += b.x; u[1] += b.y; u[2] += b.z; u[3] += b.w;
+  }
+  fwht128(gg);
+  fwht128(u);
+  load4h(f.svh_g + e, sg);
+  load4h(f.svh_u + e, su);
+  load4h(f.suh_d + e, sd);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float g2 = gg[i] * sg[i], uu = u[i] * su[i];
+    if (f.limit > 0.f) {
+      g2 = fminf(g2, f.limit);
+      uu = fminf(fmaxf(uu, -f.limit), f.limit);
+    }
+    gg[i] = g2 / (1.f + __expf(-g2)) * uu * sd[i];
+  }
+  fwht128(gg);
+  store4h_perm(f.hb + static_cast<int64_t>(s) * n, o, gg);
+}
+
+// post2 for token t, elements o .. o+3.
+__device__ __forceinline__ void post2_chunk(const Gemv2Args& g, const FuseArgs& f, int t,
+                                            int o) {
+  const int n = g.n;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int j = 0; j < f.top_k; ++j) {
+    const int s = t * f.top_k + j;
+    const int e = slot_expert(g.ids, g.map, s);
+    if (e < 0) continue;
+    float v[4] = {0.f, 0.f, 0.f, 0.f}, sv[4];
+    for (int z = 0; z < g.ksplit; ++z) {
+      const float4 a = __ldcg(reinterpret_cast<const float4*>(
+          g.a.y + z * g.split_stride + static_cast<int64_t>(s) * n + o));
+      v[0] += a.x; v[1] += a.y; v[2] += a.z; v[3] += a.w;
+    }
+    fwht128(v);
+    load4h(f.svh_d + static_cast<int64_t>(e) * n + o, sv);
+    const float ww = f.w[s];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[i] += ww * v[i] * sv[i];
+  }
+  *reinterpret_cast<float4*>(f.out + static_cast<int64_t>(t) * n + o) =
+      make_float4(acc[0], acc[1], acc[2], acc[3]);
+}
+
+__device__ __forceinline__ int local_slots(const Gemv2Args& g, int top_k, int t) {
+  int c = 0;
+  for (int j = 0; j < top_k; ++j) c += slot_expert(g.ids, g.map, t * top_k + j) >= 0 ? 1 : 0;
+  return c;
+}
+
+#define EXL3_CLS2(KK, FN) \
+  if (cls == 0) FN(KK, 0); else FN(KK, 1);
+#define EXL3_CLS4(KK, FN)                \
+  switch (cls) {                         \
+    case 0: FN(KK, 0); break;            \
+    case 1: FN(KK, 1); break;            \
+    case 2: FN(KK, 2); break;            \
+    default: FN(KK, 3); break;           \
+  }
+
+template <int FUSE>
+__global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
+    exl3_moe_gemv2_fused_kernel(const Gemv2Args g, const FuseArgs f) {
+  int s = blockIdx.y;
+  Proj2 p = g.a;
+  if (s >= g.ny) {
+    s -= g.ny;
+    p = g.b;
+  }
+  const int e = slot_expert(g.ids, g.map, s);
+  if (e < 0) {
+    // post2 writes zeros for a token none of whose slots is on this rank: block
+    // (4c, first slot of t, z 0) does it for chunk c (no block arrives there).
+    if constexpr (FUSE == kFusePost) {
+      if (blockIdx.z == 0 && (blockIdx.x & 3) == 0 && (s % f.top_k) == 0 &&
+          threadIdx.x < 32 && local_slots(g, f.top_k, s / f.top_k) == 0) {
+        const int o = static_cast<int>(blockIdx.x >> 2) * 128 + (threadIdx.x & 31) * 4;
+        *reinterpret_cast<float4*>(f.out + static_cast<int64_t>(s / f.top_k) * g.n + o) =
+            make_float4(0.f, 0.f, 0.f, 0.f);
+      }
+    }
+    return;
+  }
+  __shared__ int rows[kRows];
+  __shared__ int nrows_sh;
+  __shared__ float red[kWarps][kRows][32];
+  if (g.group) {
+    if (threadIdx.x < 32) group_rows(g, s, e, rows, &nrows_sh);
+  } else if (threadIdx.x == 0) {
+    rows[0] = s;
+    nrows_sh = 1;
+  }
+  __syncthreads();
+  const int nrows = nrows_sh;
+  if (nrows == 0) return;
+  int lo, hi;
+  ksplit_range(g, lo, hi);
+  const int k2 = g.uniform_k2 != 0 ? g.uniform_k2 : p.k2[e];
+  const uint32_t* tr = p.trellis + p.offs[e];
+  float* yz = p.y + blockIdx.z * g.split_stride;
+  const int ncls = (k2 & 1) ? 4 : 2;
+  const int grp = static_cast<int>(blockIdx.x) / ncls, cls = static_cast<int>(blockIdx.x) % ncls;
+#define EXL3_BODY(KK, CC) \
+  gemv2_body<KK, CC>(tr, p.x, yz, g.k, g.n, grp, lo, hi, rows, nrows, red)
+  switch (k2) {
+    case 2: EXL3_CLS2(2, EXL3_BODY) break;
+    case 3: EXL3_CLS4(3, EXL3_BODY) break;
+    case 4: EXL3_CLS2(4, EXL3_BODY) break;
+    case 5: EXL3_CLS4(5, EXL3_BODY) break;
+    default: break;
+  }
+#undef EXL3_BODY
+#undef EXL3_CLS2
+#undef EXL3_CLS4
+  // ---- tail ----
+  __shared__ int s_tok[kRows];
+  __shared__ int s_cnt;
+  const int c = static_cast<int>(blockIdx.x) >> 2, nch = g.n >> 7;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int cnt = 0;
+    if constexpr (FUSE == kFuseMid) {
+      // Arrivals per (group leader s, chunk): 4 x-blocks x 2 projections x ksplit.
+      unsigned* ctr = f.ctr + static_cast<int64_t>(s) * nch + c;
+      if (atomicAdd(ctr, 1u) + 1u == 8u * static_cast<unsigned>(g.ksplit)) {
+        *ctr = 0u;
+        cnt = 1;
+      }
+    } else {
+      // Arrivals per (token, chunk): its local slots x 4 x-blocks x ksplit (a
+      // group never holds two slots of one token: top-k experts are distinct).
+      for (int m = 0; m < nrows; ++m) {
+        const int t = rows[m] / f.top_k;
+        const unsigned want = static_cast<unsigned>(local_slots(g, f.top_k, t)) * 4u *
+                              static_cast<unsigned>(g.ksplit);
+        unsigned* ctr = f.ctr + static_cast<int64_t>(t) * nch + c;
+        if (atomicAdd(ctr, 1u) + 1u == want) {
+          *ctr = 0u;
+          s_tok[cnt++] = t;
+        }
+      }
+    }
+    s_cnt = cnt;
+  }
+  __syncthreads();
+  if (s_cnt == 0) return;
+  __threadfence();
+  const int warp = threadIdx.x >> 5, o = c * 128 + (threadIdx.x & 31) * 4;
+  if constexpr (FUSE == kFuseMid) {
+    for (int m = warp; m < nrows; m += kWarps) mid2_chunk(g, f, rows[m], o);
+  } else {
+    for (int i = warp; i < s_cnt; i += kWarps) post2_chunk(g, f, s_tok[i], o);
+  }
+}
+
 // ---- host ----
 
 OnecatStatus fail(const char* msg) {
@@ -580,6 +776,131 @@ extern "C" OnecatStatus onecat_moe_exl3_forward2(OnecatSession sess,
   g.split_stride = static_cast<int64_t>(S) * H;
   if ((st = launch_gemv2(g, false, cs)) != ONECAT_OK) return st;
 
+  exl3_moe_post2_kernel<<<dim3(glue_blocks(H), d.num_tokens), kGlueWarps * 32, 0, cs>>>(
+      yd, d.expert_ids, expert_map, d.expert_weights, static_cast<const half*>(d.w2_svh),
+      d.output, H, d.top_k, d.ksplit, g.split_stride);
+  return onecat::sm70::check_kernel_launch("exl3_moe_post2");
+}
+
+// W15 #3 / #4: onecat_moe_exl3_forward2 with mid2 fused into the w13 gemv2 launch
+// (fuse & ONECAT_MOE_EXL3_FUSE_MID) and / or post2 into the w2 launch
+// (fuse & ONECAT_MOE_EXL3_FUSE_POST); same output bits. counters: zeroed uint32,
+// left zeroed; needs S * I / 128 (mid) + T * H / 128 (post) words, else
+// ONECAT_ERR_UNSUPPORTED before any launch (the caller runs forward2).
+extern "C" OnecatStatus onecat_moe_exl3_forward2_fused(OnecatSession sess,
+                                                       const OnecatMoeExl3Desc* desc,
+                                                       const int32_t* expert_map, int32_t flags,
+                                                       int32_t fuse, uint32_t* counters,
+                                                       int64_t counter_words,
+                                                       OnecatStream stream) {
+  if (desc == nullptr) return fail("onecat_moe_exl3_forward2_fused: null desc");
+  const OnecatMoeExl3Desc& d = *desc;
+  size_t need = 0;
+  OnecatStatus st = onecat_moe_exl3_workspace_size(desc, &need);  // same checks + layout
+  if (st != ONECAT_OK) return st;
+  if (d.num_tokens == 0) return ONECAT_OK;
+  if ((d.hidden_size & 127) || (d.intermediate_size & 127)) {
+    return fail("onecat_moe_exl3_forward2_fused: hidden / intermediate must be multiples of 128");
+  }
+  if (d.output == nullptr || d.hidden_states == nullptr || d.expert_ids == nullptr ||
+      d.expert_weights == nullptr || d.w1_trellis == nullptr || d.w3_trellis == nullptr ||
+      d.w2_trellis == nullptr || d.w13_offsets == nullptr || d.w2_offsets == nullptr ||
+      (d.uniform_k2 == 0 && (d.w13_k2 == nullptr || d.w2_k2 == nullptr)) ||
+      d.w1_suh == nullptr || d.w1_svh == nullptr || d.w3_suh == nullptr ||
+      d.w3_svh == nullptr || d.w2_suh == nullptr || d.w2_svh == nullptr) {
+    return fail("onecat_moe_exl3_forward2_fused: null pointer");
+  }
+  if (d.workspace == nullptr || d.workspace_bytes < need) {
+    return fail("onecat_moe_exl3_forward2_fused: workspace too small");
+  }
+  const int S = d.num_tokens * d.top_k;
+  const int H = d.hidden_size, I = d.intermediate_size;
+  const size_t Sz = static_cast<size_t>(S), Z = static_cast<size_t>(d.ksplit);
+  const bool fmid = (fuse & 1) != 0, fpost = (fuse & 2) != 0;
+  const int64_t mid_words = fmid ? static_cast<int64_t>(S) * (I >> 7) : 0;
+  const int64_t post_words = fpost ? static_cast<int64_t>(d.num_tokens) * (H >> 7) : 0;
+  if ((fuse & ~3) != 0 || counters == nullptr || mid_words + post_words > counter_words) {
+    onecat::detail::set_last_error(
+        "onecat_moe_exl3_forward2_fused: bad fuse bits or counters too small");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_moe_exl3_forward2_fused");
+  }
+  const cudaStream_t cs = onecat::detail::unwrap_stream(stream);
+  // Same workspace layout as onecat_moe_exl3_forward (xg, xu, yg, yu, h, yd).
+  char* ws = static_cast<char*>(d.workspace);
+  size_t off = 0;
+  half* xg = reinterpret_cast<half*>(ws + off); off += align256(Sz * H * sizeof(half));
+  half* xu = reinterpret_cast<half*>(ws + off); off += align256(Sz * H * sizeof(half));
+  float* yg = reinterpret_cast<float*>(ws + off); off += align256(Z * Sz * I * sizeof(float));
+  float* yu = reinterpret_cast<float*>(ws + off); off += align256(Z * Sz * I * sizeof(float));
+  half* hb = reinterpret_cast<half*>(ws + off); off += align256(Sz * I * sizeof(half));
+  float* yd = reinterpret_cast<float*>(ws + off);
+  if (S == 0) {
+    ONECAT_CUDA_CHECK(cudaMemsetAsync(d.output, 0,
+                                      static_cast<size_t>(d.num_tokens) * H * sizeof(float), cs));
+    return ONECAT_OK;
+  }
+  if ((st = check_shape2(H, I, d.ksplit, S, true)) != ONECAT_OK) return st;
+  if ((st = check_shape2(I, H, d.ksplit, S, false)) != ONECAT_OK) return st;
+
+  exl3_moe_pre2_kernel<<<dim3(glue_blocks(H), S), kGlueWarps * 32, 0, cs>>>(
+      static_cast<const half*>(d.hidden_states), d.expert_ids, expert_map,
+      static_cast<const half*>(d.w1_suh), static_cast<const half*>(d.w3_suh), xg, xu, H,
+      d.top_k);
+  if ((st = onecat::sm70::check_kernel_launch("exl3_moe_pre2")) != ONECAT_OK) return st;
+
+  Gemv2Args g{};
+  g.a = Proj2{static_cast<const uint32_t*>(d.w1_trellis), d.w13_offsets, d.w13_k2, xg, yg};
+  g.b = Proj2{static_cast<const uint32_t*>(d.w3_trellis), d.w13_offsets, d.w13_k2, xu, yu};
+  g.ids = d.expert_ids;
+  g.map = expert_map;
+  g.ny = S;
+  g.k = H;
+  g.n = I;
+  g.ksplit = d.ksplit;
+  g.uniform_k2 = d.uniform_k2;
+  g.group = (flags & kFlagGroup) && S > 1 && S <= kMaxGroupSlots ? 1 : 0;
+  g.split_stride = static_cast<int64_t>(S) * I;
+  FuseArgs fa{};
+  fa.top_k = d.top_k;
+  fa.svh_g = static_cast<const half*>(d.w1_svh);
+  fa.svh_u = static_cast<const half*>(d.w3_svh);
+  fa.suh_d = static_cast<const half*>(d.w2_suh);
+  fa.hb = hb;
+  fa.limit = d.swiglu_limit;
+  fa.w = d.expert_weights;
+  fa.svh_d = static_cast<const half*>(d.w2_svh);
+  fa.out = d.output;
+  if (fmid) {
+    fa.ctr = reinterpret_cast<unsigned*>(counters);
+    exl3_moe_gemv2_fused_kernel<kFuseMid>
+        <<<dim3(g.n / 32, 2 * g.ny, g.ksplit), kWarps * 32, 0, cs>>>(g, fa);
+    if ((st = onecat::sm70::check_kernel_launch("exl3_moe_gemv2_fused(mid)")) != ONECAT_OK)
+      return st;
+  } else {
+    if ((st = launch_gemv2(g, true, cs)) != ONECAT_OK) return st;
+    exl3_moe_mid2_kernel<<<dim3(glue_blocks(I), S), kGlueWarps * 32, 0, cs>>>(
+        yg, yu, d.expert_ids, expert_map, static_cast<const half*>(d.w1_svh),
+        static_cast<const half*>(d.w3_svh), static_cast<const half*>(d.w2_suh), hb, I,
+        d.swiglu_limit, d.ksplit, g.split_stride);
+    if ((st = onecat::sm70::check_kernel_launch("exl3_moe_mid2")) != ONECAT_OK) return st;
+  }
+
+  g.a = Proj2{static_cast<const uint32_t*>(d.w2_trellis), d.w2_offsets, d.w2_k2, hb, yd};
+  g.b = g.a;
+  g.k = I;
+  g.n = H;
+  g.split_stride = static_cast<int64_t>(S) * H;
+  if (fpost) {
+    fa.ctr = reinterpret_cast<unsigned*>(counters) + mid_words;
+    exl3_moe_gemv2_fused_kernel<kFusePost>
+        <<<dim3(g.n / 32, g.ny, g.ksplit), kWarps * 32, 0, cs>>>(g, fa);
+    return onecat::sm70::check_kernel_launch("exl3_moe_gemv2_fused(post)");
+  }
+  if ((st = launch_gemv2(g, false, cs)) != ONECAT_OK) return st;
   exl3_moe_post2_kernel<<<dim3(glue_blocks(H), d.num_tokens), kGlueWarps * 32, 0, cs>>>(
       yd, d.expert_ids, expert_map, d.expert_weights, static_cast<const half*>(d.w2_svh),
       d.output, H, d.top_k, d.ksplit, g.split_stride);

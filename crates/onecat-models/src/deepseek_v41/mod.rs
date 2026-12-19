@@ -60,6 +60,8 @@ mod engram_v9c_check;
 #[cfg(test)]
 mod engram_wkv_tests;
 #[cfg(test)]
+mod exl3_fuse_gpu_check;
+#[cfg(test)]
 mod exl3_gpu_check;
 #[cfg(test)]
 mod mhc_async_gpu_check;
@@ -257,6 +259,8 @@ pub struct DeepseekV41Rank {
     /// `ONECAT_DSV41_MHC_SINK_ASYNC=1` (W15 #1): Sinkhorn of the decode mHC transition on a side
     /// stream; `None` = fused transition kernels, unchanged.
     mhc_sink: Option<mhc_async::MhcSinkAsync>,
+    /// W15 #3 / #4 (`ONECAT_EXL3_FUSE_MID` / `_POST`): fuse bits + zeroed counters; `None` = off.
+    exl3_fuse: Option<(i32, DeviceBuffer)>,
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,

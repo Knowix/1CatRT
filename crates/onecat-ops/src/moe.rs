@@ -12,6 +12,7 @@ use onecat_sys::{Session, check, ffi};
 
 use crate::mem::{DeviceMutPtr, DevicePtr};
 
+pub use onecat_sys::ffi::{ONECAT_MOE_EXL3_FUSE_MID, ONECAT_MOE_EXL3_FUSE_POST};
 pub use onecat_sys::ffi::{
     OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeMxfp4LatentDesc,
     OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc, OnecatMoeNvfp4SoftcapDesc,
@@ -112,6 +113,47 @@ pub fn moe_exl3_forward2(
     let map = expert_map.map_or(std::ptr::null(), |p| p.as_typed_ptr::<i32>());
     check(unsafe { ffi::onecat_moe_exl3_forward2(sess.raw(), desc, map, flags, stream) })?;
     Ok(())
+}
+
+/// W15 #3 / #4 fuse control: `bits` = `ONECAT_MOE_EXL3_FUSE_MID` / `_POST`, `counters` =
+/// `words` zeroed `u32` on the device (left zeroed by every launch).
+#[derive(Clone, Copy, Debug)]
+pub struct Exl3FuseCtl {
+    pub bits: i32,
+    pub counters: DeviceMutPtr,
+    pub words: usize,
+}
+
+/// W15 #3 / #4: [`moe_exl3_forward2`] with the mid glue fused into the w13 launch and / or the
+/// post glue into the w2 launch (`fuse.bits`); same output bits. `Ok(false)` = not supported for
+/// this shape / counter size, nothing launched (run [`moe_exl3_forward2`]).
+#[inline]
+pub fn moe_exl3_forward2_fused(
+    sess: &Session,
+    desc: &OnecatMoeExl3Desc,
+    expert_map: Option<DevicePtr>,
+    flags: i32,
+    fuse: &Exl3FuseCtl,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let map = expert_map.map_or(std::ptr::null(), |p| p.as_typed_ptr::<i32>());
+    let st = unsafe {
+        ffi::onecat_moe_exl3_forward2_fused(
+            sess.raw(),
+            desc,
+            map,
+            flags,
+            fuse.bits,
+            fuse.counters.as_typed_mut_ptr::<u32>(),
+            fuse.words as i64,
+            stream,
+        )
+    };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
 }
 
 /// EXL3 decode2 gemv (`onecat_moe_exl3_gemv2`): x in decode2's pair-permuted k order.

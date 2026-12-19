@@ -699,6 +699,17 @@ impl DeepseekV41Rank {
         vt.mark("dense GEMV m8x partials + counters");
         // `ONECAT_DSV41_MHC_SINK_ASYNC=1` (W15 #1): one stream + 2 events, no memory. Default: off.
         let mhc_sink = super::mhc_async::MhcSinkAsync::from_env(sess)?;
+        // W15 #3 / #4: EXL3 glue fusion counters (64 KiB, zeroed), only when a fuse flag is set.
+        let exl3_fuse = match super::moe_exl3::exl3_fuse_bits() {
+            0 => None,
+            bits => {
+                let words = super::moe_exl3::EXL3_FUSE_COUNTER_WORDS;
+                let b = sess.alloc_buffer(words * 4)?;
+                ops_mem::memset_async(DeviceMutPtr::from_buf(&b), 0, words * 4, stream)?;
+                ops_mem::stream_sync(stream)?;
+                Some((bits, b))
+            }
+        };
 
         let qpn8_prepacked_count = prepack_stage_weights(
             sess,
@@ -1022,6 +1033,7 @@ impl DeepseekV41Rank {
             ev_shared_done,
             dense_gemv_x,
             mhc_sink,
+            exl3_fuse,
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
             dsv41_vision,

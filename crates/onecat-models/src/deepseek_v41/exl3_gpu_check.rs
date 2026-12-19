@@ -162,6 +162,7 @@ fn exl3_integ_layer_dump() -> Result<()> {
             t as i32,
             DeviceMutPtr::from_buf(&ws),
             ws_bytes,
+            None,
             stream,
         )?;
         let mut y = vec![0f32; t * 5120];
@@ -364,6 +365,7 @@ fn exl3_v9b_routed_layers() -> Result<()> {
                 t as i32,
                 DeviceMutPtr::from_buf(&ws),
                 ws_bytes,
+                None,
                 stream,
             )?;
             let mut y = vec![0f32; t * h];

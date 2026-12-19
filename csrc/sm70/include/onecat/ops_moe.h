@@ -383,6 +383,19 @@ OnecatStatus onecat_moe_exl3_forward2(OnecatSession sess,
                                       const OnecatMoeExl3Desc* desc,
                                       const int32_t* expert_map, int32_t flags,
                                       OnecatStream stream);
+// W15 #3 / #4: onecat_moe_exl3_forward2 with the mid glue fused into the w13
+// gemv launch (ONECAT_MOE_EXL3_FUSE_MID) and / or the post glue into the w2
+// launch (ONECAT_MOE_EXL3_FUSE_POST); same output bits (the last block of each
+// 128-column chunk runs the glue statements). counters: zeroed uint32, left
+// zeroed, >= S * I / 128 (mid) + T * H / 128 (post) words, else
+// ONECAT_ERR_UNSUPPORTED before any launch.
+#define ONECAT_MOE_EXL3_FUSE_MID 1
+#define ONECAT_MOE_EXL3_FUSE_POST 2
+OnecatStatus onecat_moe_exl3_forward2_fused(OnecatSession sess,
+                                            const OnecatMoeExl3Desc* desc,
+                                            const int32_t* expert_map, int32_t flags,
+                                            int32_t fuse, uint32_t* counters,
+                                            int64_t counter_words, OnecatStream stream);
 // Gemv of the decode2 path (tests / benchmarks): x in decode2 pair-permuted
 // order per 16-element k-tile (half2 pairs 0,4,1,5,2,6,3,7); n multiple of
 // 128; per-slot mode only (group_expert must be NULL); flags as above.
