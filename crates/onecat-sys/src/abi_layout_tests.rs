@@ -9401,6 +9401,116 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatDenseLinearExDesc, zeros_are_fp16),
     ),
     (
+        "OnecatGemmFp8M8xDesc",
+        None,
+        size_of::<ffi::OnecatGemmFp8M8xDesc>(),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("input"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, input),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("w_codes"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, w_codes),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("w_scales"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, w_scales),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("outputs"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, outputs),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("w_n_list"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, w_n_list),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("out_n_list"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, out_n_list),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("workspace"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, workspace),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("workspace_bytes"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, workspace_bytes),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("counters"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, counters),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("counters_len"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, counters_len),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("num_weights"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, num_weights),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("num_outs"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, num_outs),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("m"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, m),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("k"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, k),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("block_n"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, block_n),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("block_k"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, block_k),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("grouped2"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, grouped2),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("silu_inter"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, silu_inter),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("silu_limit"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, silu_limit),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("ctas"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, ctas),
+    ),
+    (
+        "OnecatGemmFp8M8xDesc",
+        Some("depth"),
+        offset_of!(ffi::OnecatGemmFp8M8xDesc, depth),
+    ),
+    (
         "OnecatDcpSlotMapDesc",
         None,
         size_of::<ffi::OnecatDcpSlotMapDesc>(),

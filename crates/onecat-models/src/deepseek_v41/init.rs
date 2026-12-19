@@ -678,6 +678,9 @@ impl DeepseekV41Rank {
         let ev_shared_start = Event::new(sess, false)?;
         let ev_shared_done = Event::new(sess, false)?;
         vt.mark("MoE workspace + shared workspace");
+        // `ONECAT_DSV41_DENSE_GEMV=x`: opt-in M <= 8 FP8-QPN8 GEMV (dense_gemv.rs). Default: off, nothing allocated.
+        let dense_gemv_x = super::dense_gemv::DenseGemvX::from_env(sess, stream)?;
+        vt.mark("dense GEMV m8x partials + counters");
 
         let qpn8_prepacked_count = prepack_stage_weights(
             sess,
@@ -713,7 +716,10 @@ impl DeepseekV41Rank {
         } else {
             0
         };
-        info!(rank, idx_topk_flags, "DeepSeek-V4.1 indexer top-k flags (ONECAT_DSV41_DETERMINISTIC_TOPK)");
+        info!(
+            rank,
+            idx_topk_flags, "DeepSeek-V4.1 indexer top-k flags (ONECAT_DSV41_DETERMINISTIC_TOPK)"
+        );
         let pre_ring_info = device_query(sess.device_id())?;
         // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
         // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
@@ -987,6 +993,7 @@ impl DeepseekV41Rank {
             shared_stream,
             ev_shared_start,
             ev_shared_done,
+            dense_gemv_x,
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
             dsv41_vision,

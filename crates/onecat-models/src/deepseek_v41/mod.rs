@@ -15,6 +15,7 @@
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
 pub mod dense_fmt;
+mod dense_gemv;
 mod dspark;
 mod dspark_load;
 mod embed_vp;
@@ -37,6 +38,8 @@ mod verify;
 mod vram_trace;
 mod weights;
 
+#[cfg(test)]
+mod dense_gemv_gpu_check;
 #[cfg(test)]
 mod dense_gpu_check;
 #[cfg(test)]
@@ -231,6 +234,8 @@ pub struct DeepseekV41Rank {
     shared_stream: Stream,
     ev_shared_start: Event,
     ev_shared_done: Event,
+    /// `ONECAT_DSV41_DENSE_GEMV=x` state (partials + tile counters per lane); `None` = default kernels.
+    dense_gemv_x: Option<dense_gemv::DenseGemvX>,
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,

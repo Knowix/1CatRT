@@ -17,10 +17,10 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::dense_gemv::GemvLane;
 use super::types::{
     DSV41_CAND_SOURCE_LAYER, DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_SLIDING_WINDOW,
     DSV41_WIN_RING_LEN, DeepseekV41Layer, MlaIndexerWeights, dsv41_uses_cand_pruning,
-    linear_forward_fast,
 };
 
 impl DeepseekV41Rank {
@@ -43,7 +43,7 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
 
         if !idx_q_precomputed {
-            linear_forward_fast(
+            self.dense_fwd(
                 &idx.wq_b,
                 sess,
                 DevicePtr::from_buf(&self.d_q_latent),
@@ -51,6 +51,7 @@ impl DeepseekV41Rank {
                 num_tokens,
                 ws_ptr,
                 ws_bytes,
+                GemvLane::Main,
                 stream,
             )?;
         }

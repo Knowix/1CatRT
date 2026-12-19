@@ -18,6 +18,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::dense_gemv::GemvLane;
 use super::types::{
     CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
     linear_forward_fast,
@@ -395,7 +396,7 @@ impl DeepseekV41Rank {
 
         // Grouped low-rank output projection: wo_a -> wo_b + TP4 FP16 AllReduce.
         self.run_grouped_wo_a(sess, &layer.wo_a, num_tokens, stream)?;
-        linear_forward_fast(
+        self.dense_fwd(
             &layer.wo_b,
             sess,
             DevicePtr::from_buf(&self.d_o_mid),
@@ -403,6 +404,7 @@ impl DeepseekV41Rank {
             num_tokens,
             ws_ptr,
             ws_bytes,
+            GemvLane::Main,
             stream,
         )?;
         if self.tp_size > 1 && !skip_output_ar {
