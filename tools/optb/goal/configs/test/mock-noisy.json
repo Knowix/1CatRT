@@ -1,0 +1,7 @@
+{
+ "name": "mock-noisy",
+ "notes": "TEST ONLY: CPU mock server (mock_engines.py openai), toy model, prefix cache, same speed as mock-a, perturbed logits (a lossy change)",
+ "repo": null,
+ "mock_launch": "{py} -I {here}/mock_engines.py openai --port {port} --max-context 300000 --prefill-tps 4000 --decode-tps 300 --decode-ctx-half 65536 --noise 0.15",
+ "lossless": false
+}

@@ -1,0 +1,7 @@
+{
+ "name": "mock-fast",
+ "notes": "TEST ONLY: CPU mock server (mock_engines.py openai), toy model, prefix cache, decode 15 % faster than mock-a, same numbers (lossless)",
+ "repo": null,
+ "mock_launch": "{py} -I {here}/mock_engines.py openai --port {port} --max-context 300000 --prefill-tps 4000 --decode-tps 345 --decode-ctx-half 65536",
+ "lossless": true
+}

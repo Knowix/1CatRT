@@ -1,0 +1,10 @@
+{
+ "name": "m3-eager",
+ "notes": "W11 baseline: the M3 pre-registered configuration with amendments 1-2 (eager, CUDA graphs off), as speed-new / v4r-a / v1b-r3",
+ "repo": "~/ai-lab/optb/wt-integ",
+ "pin": "463039e71e35dbb70b508d6c86c5f37b63b6d012",
+ "launcher": "tools/optb/dsv41_mia_tp4.sh",
+ "env_file": "tools/optb/m3val/m3-config.env",
+ "env": {},
+ "lossless": true
+}
