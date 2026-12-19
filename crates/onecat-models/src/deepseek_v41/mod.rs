@@ -36,6 +36,7 @@ mod moe_dump;
 mod moe_exl3;
 mod pd_kv;
 mod pp_io;
+mod route_log;
 mod types;
 mod verify;
 mod vram_trace;

@@ -16,6 +16,9 @@ use onecat_weights::{
 
 use onecat_exl3::exl3::{Exl3Linear, collect_linears};
 use onecat_exl3::expert_pack::RankSlice;
+use onecat_exl3::placement::{
+    PlacementMap, SourcePack, Sources, fnv64, open_sources, placement_bytes,
+};
 use onecat_exl3::plan::ExpertSplit;
 use onecat_exl3::st::ShardedSafetensors;
 
@@ -31,11 +34,74 @@ use super::types::{
 
 /// `ONECAT_EXL3_DIR`: an EXL3 checkpoint (index + shards) to read routed experts from.
 /// `ONECAT_EXL3_EXPERT_SPLIT=ep` selects whole-expert placement (required for TP4).
+/// `ONECAT_EXL3_PLACEMENT=<map>` (EP only): expert -> rank per layer instead of the LPT default
+/// (W9) and, optionally, other EXL3 checkpoints for some experts (W10, e.g. higher-K copies of
+/// hot experts; `onecat_exl3::placement`). Refused when a rank would hold more routed bytes than
+/// the fullest LPT rank plus `ONECAT_EXL3_PLACEMENT_SLACK_MIB` (default 0).
 pub(super) type Exl3Source = (
     ShardedSafetensors,
     BTreeMap<String, Exl3Linear>,
     ExpertSplit,
+    Option<(PlacementMap, Vec<SourcePack>)>,
 );
+
+fn open_placement(
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    split: ExpertSplit,
+    tp_size: usize,
+) -> Result<Option<(PlacementMap, Vec<SourcePack>)>> {
+    let Some(path) = std::env::var_os("ONECAT_EXL3_PLACEMENT").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        split == ExpertSplit::ExpertParallel,
+        "ONECAT_EXL3_PLACEMENT needs ONECAT_EXL3_EXPERT_SPLIT=ep"
+    );
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        anyhow::anyhow!("ONECAT_EXL3_PLACEMENT {}: {e}", Path::new(&path).display())
+    })?;
+    let map = PlacementMap::parse(&text)?;
+    anyhow::ensure!(
+        map.tp == tp_size,
+        "placement map is for tp {}, the engine runs tp {tp_size}",
+        map.tp
+    );
+    let base = Path::new(&path).parent().unwrap_or(Path::new("."));
+    let packs = open_sources(&map, base)?;
+    let src = Sources {
+        main_st: st,
+        main_lins: lins,
+        packs: &packs,
+    };
+    let pb = placement_bytes(&src, &map, 0..map.num_layers())?;
+    let slack_mib: u64 = match std::env::var("ONECAT_EXL3_PLACEMENT_SLACK_MIB") {
+        Ok(v) => v
+            .parse()
+            .map_err(|e| anyhow::anyhow!("ONECAT_EXL3_PLACEMENT_SLACK_MIB={v}: {e}"))?,
+        Err(_) => 0,
+    };
+    let mib = |b: &[u64]| -> Vec<f64> { b.iter().map(|&x| x as f64 / 1048576.0).collect() };
+    anyhow::ensure!(
+        pb.excess_over_lpt() <= slack_mib << 20,
+        "placement map puts {:.1} MiB more routed experts on a rank than the fullest LPT rank \
+         (map {:?} MiB, LPT {:?} MiB, slack {slack_mib} MiB)",
+        pb.excess_over_lpt() as f64 / 1048576.0,
+        mib(&pb.map),
+        mib(&pb.lpt)
+    );
+    tracing::info!(
+        path = %Path::new(&path).display(),
+        fnv64 = format!("{:016x}", fnv64(text.as_bytes())),
+        layers = map.num_layers(),
+        sources = ?packs.iter().map(|p| p.dir.display().to_string()).collect::<Vec<_>>(),
+        upgraded_experts = map.upgrades.len(),
+        map_mib = ?mib(&pb.map),
+        lpt_mib = ?mib(&pb.lpt),
+        "EXL3 routed experts: placement map loaded"
+    );
+    Ok(Some((map, packs)))
+}
 
 pub(super) fn open_exl3_source(tp_size: usize) -> Result<Option<Exl3Source>> {
     let Some(dir) = std::env::var_os("ONECAT_EXL3_DIR").filter(|v| !v.is_empty()) else {
@@ -52,7 +118,8 @@ pub(super) fn open_exl3_source(tp_size: usize) -> Result<Option<Exl3Source>> {
         Err(_) => ExpertSplit::ExpertParallel,
         Ok(other) => anyhow::bail!("ONECAT_EXL3_EXPERT_SPLIT={other}: expected 'inter' or 'ep'"),
     };
-    Ok(Some((st, lins, split)))
+    let placement = open_placement(&st, &lins, split, tp_size)?;
+    Ok(Some((st, lins, split, placement)))
 }
 
 pub(super) struct StageKvTopology {
@@ -316,19 +383,28 @@ pub(super) fn bind_stage_layers(
         };
         // EXL3 checkpoint: routed experts come straight from the safetensors shards.
         let exl3 = match exl3_src {
-            Some((st, lins, split)) => Some(load_exl3_layer_experts(
-                sess,
-                st,
-                lins,
-                l,
-                num_experts as usize,
-                RankSlice {
+            Some((st, lins, split, placement)) => {
+                let slice = RankSlice {
                     tp: tp_size,
                     rank,
                     split: *split,
-                },
-                stream,
-            )?),
+                };
+                let ne = num_experts as usize;
+                Some(match placement {
+                    // W9/W10: an explicit map (`ONECAT_EXL3_PLACEMENT`): owners and sources.
+                    Some((m, packs)) => super::moe_exl3::load_exl3_layer_experts_placed(
+                        sess,
+                        st,
+                        lins,
+                        l,
+                        ne,
+                        slice,
+                        Some((m, packs.as_slice())),
+                        stream,
+                    )?,
+                    None => load_exl3_layer_experts(sess, st, lins, l, ne, slice, stream)?,
+                })
+            }
             None => None,
         };
         let (w13_layout, w13_codes, w13_scales, w2_codes, w2_scales) = if exl3.is_some() {

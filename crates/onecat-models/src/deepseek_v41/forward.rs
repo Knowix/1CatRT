@@ -395,6 +395,8 @@ impl DeepseekV41Rank {
             // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
             self.maybe_dump_moe(layer, num_tokens, stream)?;
 
+            // W9 router-id log (diagnostic, off unless ONECAT_DSV41_ROUTE_LOG_DIR; route_log.rs).
+            self.maybe_log_routes(layer.global_id, num_tokens, stream)?;
             // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
             if can_fuse_next_attn {
                 let next_layer = &self.layers[li + 1];
@@ -487,6 +489,7 @@ impl ModelRunner for DeepseekV41Rank {
         // V9c-s dump (diagnostic): no-op unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set.
         super::engram_dump::note_step(self.rank, input);
         self.step_image_runs.clear();
+        super::route_log::note_step(self.rank, &input.token_ids, &input.positions)?;
         if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
             let mut run_start = 0i32;
             let mut run_img = input.token_ids[0] == DSV41_IMAGE_TOKEN_ID;

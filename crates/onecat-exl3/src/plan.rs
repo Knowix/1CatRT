@@ -186,25 +186,32 @@ pub fn layer_experts(
     layer: usize,
     num_experts: usize,
 ) -> Result<Vec<[Exl3Linear; 3]>> {
-    let mut out = Vec::with_capacity(num_experts);
-    for e in 0..num_experts {
-        let g = |p: &str| -> Result<Exl3Linear> {
-            lins.get(&format!("layers.{layer}.ffn.experts.{e}.{p}"))
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("layer {layer} expert {e} {p} missing"))
-        };
-        let (w1, w2, w3) = (g("w1")?, g("w2")?, g("w3")?);
-        ensure!(
-            w1.k_x2 == w3.k_x2 && w1.k == w3.k && w1.n == w3.n,
-            "layer {layer} expert {e}: w1/w3 differ in K or shape (gate/up share offsets)"
-        );
-        ensure!(
-            w2.k == w1.n && w2.n == w1.k,
-            "layer {layer} expert {e}: w2 is not [inter -> hidden]"
-        );
-        out.push([w1, w2, w3]);
-    }
-    Ok(out)
+    (0..num_experts)
+        .map(|e| expert_linears(lins, layer, e))
+        .collect()
+}
+
+/// One routed expert's `(w1, w2, w3)`, checked: w1/w3 share K and shape, w2 is [inter -> hidden].
+pub fn expert_linears(
+    lins: &BTreeMap<String, Exl3Linear>,
+    layer: usize,
+    e: usize,
+) -> Result<[Exl3Linear; 3]> {
+    let g = |p: &str| -> Result<Exl3Linear> {
+        lins.get(&format!("layers.{layer}.ffn.experts.{e}.{p}"))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("layer {layer} expert {e} {p} missing"))
+    };
+    let (w1, w2, w3) = (g("w1")?, g("w2")?, g("w3")?);
+    ensure!(
+        w1.k_x2 == w3.k_x2 && w1.k == w3.k && w1.n == w3.n,
+        "layer {layer} expert {e}: w1/w3 differ in K or shape (gate/up share offsets)"
+    );
+    ensure!(
+        w2.k == w1.n && w2.n == w1.k,
+        "layer {layer} expert {e}: w2 is not [inter -> hidden]"
+    );
+    Ok([w1, w2, w3])
 }
 
 /// Checks that an Inter split keeps strips (32) and had128 blocks whole on every rank.

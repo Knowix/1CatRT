@@ -25,8 +25,10 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 use onecat_exl3::exl3::Exl3Linear;
 use onecat_exl3::expert_pack::{
-    ExpertLayerTables, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer, plan_layer,
+    ExpertLayerTables, LayerSources, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer_sourced,
+    plan_layer_sourced,
 };
+use onecat_exl3::placement::{PlacementMap, SourcePack, Sources};
 use onecat_exl3::plan::ExpertSplit;
 use onecat_exl3::st::ShardedSafetensors;
 use onecat_ops::lm_head as ops_lm_head;
@@ -229,7 +231,8 @@ fn upload<T: Copy>(sess: &Session, v: &[T], stream: OnecatStream) -> Result<Devi
     Ok(buf)
 }
 
-/// Loads layer `layer`'s experts for `slice` from the EXL3 checkpoint onto the device.
+/// Loads layer `layer`'s experts for `slice` from the EXL3 checkpoint onto the device
+/// (EP: the default LPT placement by bytes).
 pub(super) fn load_exl3_layer_experts(
     sess: &Session,
     st: &ShardedSafetensors,
@@ -239,7 +242,36 @@ pub(super) fn load_exl3_layer_experts(
     slice: RankSlice,
     stream: OnecatStream,
 ) -> Result<Exl3MoeExperts> {
-    let (tables, local) = plan_layer(st, lins, layer, num_experts, slice)
+    load_exl3_layer_experts_placed(sess, st, lins, layer, num_experts, slice, None, stream)
+}
+
+/// [`load_exl3_layer_experts`] with a placement map (`ONECAT_EXL3_PLACEMENT`): this layer's
+/// expert -> rank (W9, EP) and each expert's source checkpoint (W10; `packs` = the map's
+/// sources 1..). `None` = LPT, every expert from `st`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_exl3_layer_experts_placed(
+    sess: &Session,
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+    placement: Option<(&PlacementMap, &[SourcePack])>,
+    stream: OnecatStream,
+) -> Result<Exl3MoeExperts> {
+    let (src, owner) = match placement {
+        Some((map, packs)) => (
+            Sources {
+                main_st: st,
+                main_lins: lins,
+                packs,
+            }
+            .layer(Some(map), layer, num_experts),
+            Some(map.layer(layer)?),
+        ),
+        None => (LayerSources::single(st, lins, num_experts), None),
+    };
+    let (tables, local) = plan_layer_sourced(&src, layer, num_experts, slice, owner)
         .with_context(|| format!("EXL3 experts of layer {layer}"))?;
     let mut parts = BTreeMap::new();
     for p in PACK_PARTS {
@@ -253,7 +285,7 @@ pub(super) fn load_exl3_layer_experts(
         limit: EXL3_STAGING_BYTES,
         stream,
     };
-    pack_layer(st, &tables, &local, &mut sink)?;
+    pack_layer_sourced(&src.sts, &tables, &local, &mut sink)?;
     sink.flush()?;
     for p in PACK_PARTS {
         let got = sink.cursor.get(&p).copied().unwrap_or(0);
@@ -295,6 +327,7 @@ pub(super) fn load_exl3_layer_experts(
         rank = slice.rank,
         tp = slice.tp,
         local_experts = ex.tables.local_experts.len(),
+        from_other_sources = ex.tables.local_source.iter().filter(|&&s| s > 0).count(),
         device_mib = ex.device_bytes() as f64 / (1024.0 * 1024.0),
         "loaded EXL3 routed experts"
     );
