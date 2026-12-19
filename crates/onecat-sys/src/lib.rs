@@ -974,6 +974,17 @@ impl Comm {
         Ok((mode, pos, aborted != 0))
     }
 
+    /// Pipelined pair-first TP4 prefill collectives status:
+    /// `(mode, piece_bytes, aborted)`; mode 0 = off (flat path), 1 = host (all
+    /// hops via pinned host RAM), 2 = pair (in-pair P2P push, cross via host RAM).
+    pub fn prefill_comm_status(&self) -> Result<(i32, i32, bool)> {
+        let (mut mode, mut piece, mut aborted) = (0i32, 0i32, 0u32);
+        check(unsafe {
+            ffi::onecat_comm_prefill_comm_status(self.raw, &mut mode, &mut piece, &mut aborted)
+        })?;
+        Ok((mode, piece, aborted != 0))
+    }
+
     /// # Safety
     /// `send_buf` and `recv_buf` must point to valid device buffers of `count` elements of `dtype`.
     pub unsafe fn all_reduce(

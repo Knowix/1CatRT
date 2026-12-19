@@ -1132,6 +1132,14 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_ERR_UNSUPPORTED;
   }
 
+  // Prefill-sized calls (count > kOneShotMaxElems): pipelined pair-first path,
+  // same rank-order arithmetic as RS+AG below; UNSUPPORTED -> unchanged path.
+  if (comm->p2p_group && comm->p2p_group->pcomm.mode != PcMode::OFF) {
+    const OnecatStatus ps =
+        prefill_bulk_all_reduce(comm, send_buf, recv_buf, count, dtype, stream);
+    if (ps != ONECAT_ERR_UNSUPPORTED) return ps;
+  }
+
   auto& g = *comm->p2p_group;
   if (!g.has_device_comm()) {
     return p2p_all_reduce_non_p2p_fallback(comm, send_buf, recv_buf, count,
@@ -1277,6 +1285,13 @@ OnecatStatus p2p_all_gather_flat(OnecatComm comm, const void* send_buf,
     detail::set_last_error("onecat_comm_all_gather: unsupported dtype %d",
                            static_cast<int>(dtype));
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  // Prefill-sized slices: pipelined pair-first path (bytes only, identical
+  // output); UNSUPPORTED -> unchanged path below.
+  if (comm->p2p_group && comm->p2p_group->pcomm.mode != PcMode::OFF) {
+    const OnecatStatus ps =
+        prefill_bulk_all_gather(comm, send_buf, recv_buf, send_count * elem_bytes, stream);
+    if (ps != ONECAT_ERR_UNSUPPORTED) return ps;
   }
 
   auto& g = *comm->p2p_group;

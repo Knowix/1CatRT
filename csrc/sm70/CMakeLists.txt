@@ -157,6 +157,19 @@ onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_hier_gather_plan "tests/test_hier_gather_plan")
 onecat_add_test_if_exists(test_exl3_moe "tests/test_exl3_moe")
 onecat_add_test_if_exists(test_exl3_decode2 "tests/test_exl3_decode2")
+onecat_add_test_if_exists(test_prefill_comm_plan "tests/test_prefill_comm_plan")
+
+# Manual 4-GPU prefill bulk comm harness (not a CTest: needs four PCIe-switch V100s,
+# the lab GPU lock and the GATE 3 watcher; see lab-notes optb/prefill-comm).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_prefill_comm.cu")
+  add_executable(bench_prefill_comm "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_prefill_comm.cu")
+  target_include_directories(bench_prefill_comm PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_prefill_comm PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(bench_prefill_comm PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_prefill_comm PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
