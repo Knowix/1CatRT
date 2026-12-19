@@ -14,9 +14,8 @@ use onecat_weights::{
     SafetensorsSource, SourceDtype, WeightArena, WeightSource, bf16_to_f32, f16_to_f32,
 };
 
-use crate::LinearWeight;
-
 use super::EngramChannel;
+use super::dense_fmt::DenseStore;
 use super::engram::load_engram_gpu_weights;
 use super::types::{
     CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
@@ -143,6 +142,7 @@ fn load_bias_vl_from_safetensors(
 pub(super) fn bind_stage_layers(
     sess: &Session,
     arena: &WeightArena,
+    dense: &DenseStore,
     model_dir: &Path,
     start_layer: usize,
     end_layer: usize,
@@ -209,13 +209,10 @@ pub(super) fn bind_stage_layers(
         };
 
         let compressor = if dsv41_is_kv_source(l) {
-            let wkv_w =
-                DevicePtr::from_raw(arena.get(&format!("{lp}.attn.compressor.wkv.weight"))?.1);
+            let wkv_w = dense.raw_fp16(arena, &format!("{lp}.attn.compressor.wkv"))?;
             let norm_w =
                 DevicePtr::from_raw(arena.get(&format!("{lp}.attn.compressor.norm.weight"))?.1);
-            let wgate_w = arena
-                .get_opt(&format!("{lp}.attn.compressor.wgate.weight"))
-                .map(|(_, p)| DevicePtr::from_raw(p));
+            let wgate_w = dense.raw_fp16_opt(arena, &format!("{lp}.attn.compressor.wgate"))?;
             let c2_slot = if ratio == 2 {
                 let s = num_c2_states;
                 num_c2_states += 1;
@@ -245,14 +242,12 @@ pub(super) fn bind_stage_layers(
         });
 
         let indexer = if dsv41_is_index_source(l) {
-            if let Some(idx_wqb) =
-                LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b"))
-            {
+            if let Some(idx_wqb) = dense.resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b")) {
                 let (wp_meta, wp_ptr) =
                     arena.get(&format!("{lp}.attn.indexer.weights_proj.weight"))?;
                 local_idx_heads = wp_meta.shape.first().copied().unwrap_or(8) as i32;
                 idx_dim = (idx_wqb.out_features() / local_idx_heads.max(1)).max(1);
-                let wk = LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wk"));
+                let wk = dense.resolve_opt(arena, &format!("{lp}.attn.indexer.wk"));
                 let k_norm = arena
                     .get_opt(&format!("{lp}.attn.indexer.k_norm.weight"))
                     .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
@@ -316,14 +311,9 @@ pub(super) fn bind_stage_layers(
             w2_gscales,
             qpn_prepacked: can_qpn,
             moe_layout: w13_meta.layout,
-            shared_gate_up: LinearWeight::resolve(
-                arena,
-                &format!("{lp}.ffn.shared_experts.gate_up_proj"),
-            )?,
-            shared_down: LinearWeight::resolve(
-                arena,
-                &format!("{lp}.ffn.shared_experts.down_proj"),
-            )?,
+            shared_gate_up: dense
+                .resolve(arena, &format!("{lp}.ffn.shared_experts.gate_up_proj"))?,
+            shared_down: dense.resolve(arena, &format!("{lp}.ffn.shared_experts.down_proj"))?,
         };
 
         layers.push(DeepseekV41Layer {
@@ -334,13 +324,13 @@ pub(super) fn bind_stage_layers(
             hc_attn,
             hc_ffn,
             engram,
-            wq_a: LinearWeight::resolve(arena, &format!("{lp}.attn.wq_a"))?,
+            wq_a: dense.resolve(arena, &format!("{lp}.attn.wq_a"))?,
             q_norm,
-            wq_b: LinearWeight::resolve(arena, &format!("{lp}.attn.wq_b"))?,
-            wkv: LinearWeight::resolve(arena, &format!("{lp}.attn.wkv"))?,
+            wq_b: dense.resolve(arena, &format!("{lp}.attn.wq_b"))?,
+            wkv: dense.resolve(arena, &format!("{lp}.attn.wkv"))?,
             kv_norm,
-            wo_a: LinearWeight::resolve(arena, &format!("{lp}.attn.wo_a"))?,
-            wo_b: LinearWeight::resolve(arena, &format!("{lp}.attn.wo_b"))?,
+            wo_a: dense.resolve(arena, &format!("{lp}.attn.wo_a"))?,
+            wo_b: dense.resolve(arena, &format!("{lp}.attn.wo_b"))?,
             attn_sink,
             compressor,
             indexer,

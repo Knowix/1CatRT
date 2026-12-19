@@ -279,7 +279,7 @@ pub(super) fn prepack_fp8_qpn8_in_place(
 #[inline]
 pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
     m <= V41_QPN8_DIRECT_MAX_M
-        && matches!(
+        && (matches!(
             w,
             LinearWeight::Fp8 {
                 layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
@@ -289,7 +289,11 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
                 block_k,
                 ..
             } if (*n % 32) == 0 && (*k % 64) == 0 && (*block_n % 32) == 0 && (*block_k % 16) == 0
-        )
+        ) || matches!(
+            // INT8-QPN8 (`onecat_gemm_int8_qpn8_sm70`) is custom HMMA for every M: no cuBLAS, no workspace.
+            w,
+            LinearWeight::Int8Qpn8 { n, k, .. } if (*n % 32) == 0 && (*k % 128) == 0
+        ))
 }
 
 /// Executes a `LinearWeight`, always forwarding the caller's scratch workspace so SOTA
