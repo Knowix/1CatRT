@@ -64,7 +64,7 @@ run(){
   [ "${OPTB_GPU_GATE:-}" = APPROVED ] || { say "REFUSED $n: GPU runs need OPTB_GPU_GATE=APPROVED (set by the caller after the coordinator's go)"; exit 2; }
   [ -e $AB/runs/$n/run.json ] && { say "REFUSED $n: $AB/runs/$n exists (runs are never overwritten)"; exit 2; }
   if [ "$arm" = flat ]; then unset OPTB_HIER_ARM; else export OPTB_HIER_ARM=$arm; fi
-  export FT_BENCH=$AB FT_PIN_FILE=$pin FT_WT=$tree LOGDIR=$AB/engine-logs/$n PORT
+  export FT_BENCH=$AB FT_PIN_FILE=$pin FT_WT=$tree LOGDIR=$AB/engine-logs/$n PORT LD_LIBRARY_PATH=$tree/build/cpp
   say "== $n arm=$arm tree=$tree@$(cat $pin | cut -c1-9) phases=$ph ${ff:+forced-from $ff} prompts=$(python3 -c "import json;print(' '.join(p['file'][:-4] for p in json.load(open('$AB/mirror/$mir/prompts/manifest.json'))['prompts']))")"
   (cd $AB/mirror/$mir && $PY -I evalh.py run --kind openai --name $n --out $AB/runs/$n --url http://127.0.0.1:$PORT \
      --phases $ph ${ff:+--forced-from $ff} --forced-all --forced-n 64 --comm-check \
