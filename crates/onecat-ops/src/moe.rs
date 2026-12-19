@@ -3,10 +3,10 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
-    OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc,
-    OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc,
-    OnecatStream,
+    OnecatMoeExl3Desc, OnecatMoeExl3GemvDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc,
+    OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc, OnecatMoeRouterDesc,
+    OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc, OnecatMoeSkinnyPrefillDesc,
+    OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -65,6 +65,36 @@ pub fn moe_wna16_forward(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_moe_wna16_forward(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// EXL3 trellis routed-expert gemv (fused decode, per-expert rate).
+#[inline]
+pub fn moe_exl3_gemv(
+    sess: &Session,
+    desc: &OnecatMoeExl3GemvDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_gemv(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Workspace bytes needed by [`moe_exl3_forward`] for `desc`'s shapes.
+#[inline]
+pub fn moe_exl3_workspace_size(desc: &OnecatMoeExl3Desc) -> Result<usize> {
+    let mut bytes = 0usize;
+    check(unsafe { ffi::onecat_moe_exl3_workspace_size(desc, &mut bytes) })?;
+    Ok(bytes)
+}
+
+/// Full EXL3 routed MoE (pre, gate+up, SwiGLU, down, weighted top-k sum).
+#[inline]
+pub fn moe_exl3_forward(
+    sess: &Session,
+    desc: &OnecatMoeExl3Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_forward(sess.raw(), desc, stream) })?;
     Ok(())
 }
 
