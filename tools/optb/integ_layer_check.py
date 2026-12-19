@@ -100,19 +100,11 @@ def main():
     y = np.fromfile(os.path.join(a.dump, 'moe_y.f32'), np.float32).reshape(T, H).astype(np.float64)
     local = set(m['local_experts'])
     lp = f"layers.{m['layer']}.ffn.experts"
-    cache = {}
-
-    def expert(e):
-        if e not in cache:
-            cache[e] = tuple(decode(R, st, f"{lp}.{e}.{p}") for p in ('w1', 'w3', 'w2'))
-        return cache[e]
-
     y_local = np.zeros((T, H))
     y_all = np.zeros((T, H))
-    for t in range(T):
-        for j in range(K):
-            e = int(ids[t, j])
-            w1, w3, w2 = expert(e)
+    for e in sorted({int(v) for v in ids.flat}):  # one expert decoded at a time (~0.3 GB float64)
+        w1, w3, w2 = (decode(R, st, f"{lp}.{e}.{p}") for p in ('w1', 'w3', 'w2'))
+        for t, j in zip(*np.nonzero(ids == e)):
             g = np.minimum(w1 @ x[t], L)
             u = np.clip(w3 @ x[t], -L, L)
             h = g / (1.0 + np.exp(-g)) * u
@@ -120,6 +112,7 @@ def main():
             y_all[t] += c
             if e in local:
                 y_local[t] += c
+        del w1, w3, w2
     rel_local = float(np.linalg.norm(y - y_local) / np.linalg.norm(y_local))
     rel_all = float(np.linalg.norm(y - y_all) / np.linalg.norm(y_all))
     n_local = int(sum(int(e) in local for e in ids.flat))

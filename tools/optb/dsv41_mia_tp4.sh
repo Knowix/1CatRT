@@ -7,13 +7,15 @@
 #   dsv41_mia_tp4.sh plan          CPU only: metadata + per-GPU allocation plan (dsv41_exl3_plan), no GPU touched
 #   dsv41_mia_tp4.sh check         CPU only: download / sidecar / binaries / gate status
 #   dsv41_mia_tp4.sh pack          CPU only: build the TP4 aux pack (raw tensors only; EXL3 stays in place)
-#   dsv41_mia_tp4.sh first-token   GPU: `onecat bench`, short prompt, 16 greedy tokens, then exit
+#   dsv41_mia_tp4.sh first-token [bench args]   GPU: `onecat bench`, $PROMPT, 48-token greedy check + 16 decode steps, exit
+#                                  (e.g. --greedy-repeats 1 --greedy-logprobs 20 for the top-20 logprob traces)
 #   dsv41_mia_tp4.sh serve         GPU: OpenAI server on $HOST:$PORT (foreground)
 #
 # DENSE_SOURCE=mia (default: Mia EXL3 dense -> FP16 -> FP8_BLOCK32) | official (option X: the official FP8 dense
 # tensors from $OFFICIAL_DENSE_DIR, the EXL3 hook only fills what option X does not cover, e.g. lm_head).
 # A/B at first token: run first-token once per source.
 #
+# GATE 2 first-token sequence (layer checks, 3 prompts, unpatched comm lib, official dense): tools/optb/first-token/ft-all.sh
 # GPU modes refuse to start unless OPTB_GPU_GATE=APPROVED and some process already holds ~/ai-lab/optb/gpu.lock.
 # They take no lock themselves: run them under the eval harness, which holds the lock, waits for idle GPUs and does
 # the AER / kernel-log guard (lab-notes/optb/RULES.md GATE section):
@@ -51,6 +53,7 @@ export ONECAT_ENGRAM_DIR=$ENGRAM_DIR
 export ONECAT_ENGRAM_CACHE_BITS=${ONECAT_ENGRAM_CACHE_BITS:-24}
 export ONECAT_DSV41_KV_HEADROOM_MIB=${ONECAT_DSV41_KV_HEADROOM_MIB:-2304}   # GATE 2: 1024 would fill cards to ~31.8 GiB
 unset ONECAT_HIER_TP4   # GATE 5: stays off until m4's defects are fixed
+export NCCL_P2P_DISABLE=1   # TP4 uses no NCCL; set anyway (GATE condition 3)
 export LD_LIBRARY_PATH=$REPO/build/cpp${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-4}
 
@@ -127,7 +130,7 @@ pack)
 first-token)
     gpu_preflight
     run_tp4 bench --prompt "${PROMPT:-The capital of France is}" --prefill-lens "${PLENS:-32}" \
-        --decode-steps "${DSTEPS:-16}" --concurrency 1 --max-concurrency 1 --temperature 0
+        --decode-steps "${DSTEPS:-16}" --concurrency 1 --max-concurrency 1 --temperature 0 "${@:2}"
     ;;
 serve)
     gpu_preflight
