@@ -53,6 +53,7 @@ HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8095}
 MAX_CONTEXT=${MAX_CONTEXT:-16384}   # first runs: 16K (coordinator); raise after the VRAM peak is measured
 MAX_CONC=${MAX_CONC:-1}
+GRAPHS=${GRAPHS:-0}          # 1 = CUDA graphs on (M3 V2 decides); 0 = --no-cudagraph (eager, GATE 2/3 runs)
 PREFILL_CHUNK=${PREFILL_CHUNK:-512}     # GATE 2: first runs use 512
 DENSE_SOURCE=${DENSE_SOURCE:-mia}
 OFFICIAL_DENSE_DIR=${OFFICIAL_DENSE_DIR:-/srv/models/DeepSeek-V4.1-Flash-1214/official-dense}
@@ -121,13 +122,14 @@ gpu_preflight() {
 
 run_tp4() {
     local sub=$1; shift
+    local graph_flag=--no-cudagraph; [ "$GRAPHS" = 1 ] && graph_flag=""
     local tag; tag=$(date -u +%Y%m%dT%H%M%SZ)
     say "$sub (dense $ONECAT_DSV41_DENSE_FORMAT, source $DENSE_SOURCE) -> $LOGDIR/$sub-tp4-$DENSE_SOURCE-$tag.log"
     say "ONECAT_* for the engine: $(env | grep '^ONECAT_' | sort | tr '\n' ' ')"
-    say "context MAX_CONTEXT=$MAX_CONTEXT PREFILL_CHUNK=$PREFILL_CHUNK headroom=$ONECAT_DSV41_KV_HEADROOM_MIB MiB LMHEAD_COPIES=$LMHEAD_COPIES PREFIX_SNAPSHOTS=$PREFIX_SNAPSHOTS VP_EMBED=$VP_EMBED pack=$PACK"
+    say "context MAX_CONTEXT=$MAX_CONTEXT PREFILL_CHUNK=$PREFILL_CHUNK headroom=$ONECAT_DSV41_KV_HEADROOM_MIB MiB LMHEAD_COPIES=$LMHEAD_COPIES PREFIX_SNAPSHOTS=$PREFIX_SNAPSHOTS VP_EMBED=$VP_EMBED GRAPHS=$GRAPHS MAX_CONC=$MAX_CONC pack=$PACK"
     set +e
     "$ONECAT" "$sub" --model "$MIA" --pack-dir "$PACK" --tp 4 --devices 0,1,2,3 --max-context "$MAX_CONTEXT" \
-        --prefill-chunk "$PREFILL_CHUNK" --gpu-memory-util "$GMU" --mtp-steps 0 --no-cudagraph "$@" \
+        --prefill-chunk "$PREFILL_CHUNK" --gpu-memory-util "$GMU" --mtp-steps 0 $graph_flag "$@" \
         2>&1 | tee "$LOGDIR/$sub-tp4-$DENSE_SOURCE-$tag.log"
     local rc=${PIPESTATUS[0]}
     set -e
