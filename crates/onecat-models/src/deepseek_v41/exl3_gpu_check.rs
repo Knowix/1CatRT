@@ -265,7 +265,7 @@ const V9B_BAR_MIB: f64 = 30_720.0;
 const MIB: f64 = 1024.0 * 1024.0;
 
 fn v9b_layers() -> Result<Vec<usize>> {
-    super::moe_dump::parse_layers(
+    super::diag_capture::parse_layers(
         &std::env::var("ONECAT_V9B_LAYERS").unwrap_or_else(|_| "1,14,20,39".to_string()),
     )
 }
@@ -453,7 +453,7 @@ fn exl3_v9b_plan() -> Result<()> {
         eprintln!("skip: ONECAT_EXL3_DIR not set");
         return Ok(());
     };
-    let layers = super::moe_dump::parse_layers(
+    let layers = super::diag_capture::parse_layers(
         &std::env::var("ONECAT_V9B_LAYERS").unwrap_or_else(|_| "0,1,14,20,39".to_string()),
     )?;
     let t: usize = std::env::var("ONECAT_V9B_TOKENS")

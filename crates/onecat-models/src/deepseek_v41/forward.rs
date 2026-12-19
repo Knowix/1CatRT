@@ -481,6 +481,8 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.vram_rt.before_step(input.num_tokens);
+        // Diagnostic captures record the step's first token ids / positions (no-op unless armed).
+        super::diag_capture::note_step(self.rank, &input.token_ids, &input.positions);
         self.step_io.validate_step(input)?;
         self.step_image_runs.clear();
         if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {

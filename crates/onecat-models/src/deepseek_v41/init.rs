@@ -52,6 +52,9 @@ impl DeepseekV41Rank {
         pp_cfg: Option<PipelineStageConfig>,
     ) -> Result<Self> {
         let tp_size = plan.tp_size.max(1);
+        // Diagnostic captures (ONECAT_DSV41_*_DUMP_*) are eager only: refuse the load if one is armed
+        // with CUDA graphs on, or if a value does not parse (auditor CHECKPOINT-6 1.1).
+        super::diag_capture::check_at_load(plan.enable_cudagraph, rank)?;
         super::engram_peer::maybe_start_engram_peer_server();
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
