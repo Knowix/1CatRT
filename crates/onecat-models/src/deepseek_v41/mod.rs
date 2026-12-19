@@ -41,6 +41,8 @@ mod vram_trace;
 mod weights;
 
 #[cfg(test)]
+mod cand_merge_gpu_check;
+#[cfg(test)]
 mod cand_order_tests;
 #[cfg(test)]
 mod dense_gpu_check;
