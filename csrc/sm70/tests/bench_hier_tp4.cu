@@ -16,6 +16,14 @@
 //                       dtype, element counts random in [1, BYTES/esz] or whole
 //                       5120-element rows, payload <= BYTES; use an odd K so the
 //                       call-counter parity shifts every replay
+//           cap       : size-cap check (BYTES must be 40964): cycles FP16 20,480 elems
+//                       (40,960 B, hierarchical), FP16 20,481 (40,962 B, must go flat),
+//                       FP32 10,240 (40,960 B, hierarchical), FP32 10,241 (40,964 B,
+//                       flat). Before the run, calls the hierarchical entry point
+//                       directly with the oversized calls (must return UNSUPPORTED);
+//                       the check run then compares every call with the order of the
+//                       path it must take and counts the elements where the two
+//                       orders differ (so a wrong route cannot pass silently)
 //   ITERS   total all-reduces (rounded up to a multiple of K)
 //   CHECK   1 = fresh inputs every call, exact device check of every element of
 //               every call, per-call output hash compared across the 4 ranks,
@@ -37,6 +45,13 @@
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 #include "runtime/internal.hpp"
+
+namespace onecat::comm {  // internal lib1cat_sm70 symbols (comm/nvlink_hier_tp4.cuh)
+bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept;
+OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                 size_t count, OnecatDtype dtype, OnecatStream stream);
+}  // namespace onecat::comm
+static const long kCapBytes = 40960;  // hierarchical calls are capped at this payload
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -213,6 +228,11 @@ int main(int argc, char** argv) {
       } else if (dt == "layer") {
         pf32[k] = k & 1;
         pn[k] = (int)(bytes / 2);
+      } else if (dt == "cap") {
+        static const int cf[4] = {0, 0, 1, 1}, cn[4] = {20480, 20481, 10240, 10241};
+        pf32[k] = cf[k % 4];
+        pn[k] = cn[k % 4];
+        plan_ok = plan_ok && bytes == 40964;
       } else if (dt == "mix") {
         if (left == 0) { cur = (int)rnd(2u); left = 1 + (int)rnd(3u); }
         --left;
@@ -238,7 +258,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "bad args\n");
     return 2;
   }
-  const bool mixed = dt == "layer" || dt == "mix";
+  const bool mixed = dt == "layer" || dt == "mix" || dt == "cap";
   const int f32 = pf32[0];   // single-dtype runs
   const int n = pn[0];
   setenv("ONECAT_HIER_TP4", (base == "flat" || is_null) ? "off" : base.c_str(), 1);
@@ -278,6 +298,46 @@ int main(int argc, char** argv) {
     int at[4];
     for (int r = 0; r < W; ++r) at[hpos[r]] = r;
     q = Ref{at[0], at[1], at[2], at[3], fast ? 1 : 0, 0};
+  }
+  // Per-call reference order: hierarchical calls above the byte cap go flat.
+  const Ref qflat{0, 2, 1, 3, 0, 1};
+  std::vector<Ref> pq(K, q);
+  for (int k = 0; k < K; ++k)
+    if ((long)pn[k] * (pf32[k] ? 4 : 2) > kCapBytes) pq[k] = qflat;
+  if (dt == "cap") {
+    int st16 = -1, st32 = -1;
+    bool fit_ok = true;
+    for (int k = 0; k < 4 && k < K; ++k) {
+      const bool fits = onecat::comm::hier_tp4_call_fits(
+          (size_t)pn[k], pf32[k] ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16);
+      fit_ok = fit_ok && fits == ((long)pn[k] * (pf32[k] ? 4 : 2) <= kCapBytes);
+    }
+    // Oversized calls are refused before any GPU work, so a lone direct call is safe.
+    st16 = (int)onecat::comm::hier_tp4_all_reduce(comm[0], nullptr, nullptr, 20481,
+                                                  ONECAT_DTYPE_FP16, nullptr);
+    st32 = (int)onecat::comm::hier_tp4_all_reduce(comm[0], nullptr, nullptr, 10241,
+                                                  ONECAT_DTYPE_FP32, nullptr);
+    long d_in = 0, d_over = 0, e_in = 0, e_over = 0;
+    for (int k = 0; k < K; ++k) {
+      const bool over = (long)pn[k] * (pf32[k] ? 4 : 2) > kCapBytes;
+      for (int i = 0; i < pn[k]; ++i) {
+        const bool d = ref_bits(pf32[k], (uint32_t)i, (uint32_t)k, q, pn[k]) !=
+                       ref_bits(pf32[k], (uint32_t)i, (uint32_t)k, qflat, pn[k]);
+        (over ? d_over : d_in) += d;
+        (over ? e_over : e_in) += 1;
+      }
+    }
+    std::printf("cap: hier_tp4_call_fits FP16 20480/20481 FP32 10240/10241 %s | direct "
+                "hier_tp4_all_reduce FP16 20481 elems (40,962 B) -> status %d, FP32 10241 "
+                "(40,964 B) -> status %d (UNSUPPORTED = %d) %s | elements where hier and flat "
+                "order differ in the first replay: in-cap calls %ld of %ld, oversized calls "
+                "%ld of %ld\n",
+                fit_ok ? "OK" : "WRONG", st16, st32, (int)ONECAT_ERR_UNSUPPORTED,
+                (st16 == (int)ONECAT_ERR_UNSUPPORTED && st32 == (int)ONECAT_ERR_UNSUPPORTED)
+                    ? "OK" : "WRONG",
+                d_in, e_in, d_over, e_over);
+    if (!fit_ok || st16 != (int)ONECAT_ERR_UNSUPPORTED || st32 != (int)ONECAT_ERR_UNSUPPORTED)
+      return 5;
   }
   {
     long f16c = 0, f32c = 0, e16 = 0, e32 = 0;
@@ -383,7 +443,7 @@ int main(int argc, char** argv) {
       if (!is_null)
         OK(onecat_comm_all_reduce(comm[r], x.in, x.out, (size_t)kn,
                                   kf ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, x.ost));
-      if (check) check_k<<<gb, 256, 0, x.st>>>(x.out, kn, kf, x.ctr, k, q, x.bad, x.hash);
+      if (check) check_k<<<gb, 256, 0, x.st>>>(x.out, kn, kf, x.ctr, k, pq[k], x.bad, x.hash);
       else ts_k<<<1, 1, 0, x.st>>>(x.ts, x.ctr, k);
     }
     inc_k<<<1, 1, 0, x.st>>>(x.ctr, K);
@@ -455,7 +515,7 @@ int main(int argc, char** argv) {
               for (int p = 1; p < W; ++p) hash_bad += hcopy[p][s - s_lo] != hcopy[0][s - s_lo];
             const uint32_t s_last = (uint32_t)(s_hi - 1);
             for (int i = 0; i < ln; ++i) {
-              const uint32_t want = ref_bits(lf, (uint32_t)i, s_last, q, ln);
+              const uint32_t want = ref_bits(lf, (uint32_t)i, s_last, pq[lk], ln);
               for (int p = 0; p < W; ++p) cpu_bad += last[p][i] != want;
             }
             cpu_checked++;

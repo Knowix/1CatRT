@@ -186,6 +186,23 @@ pub fn hier_check(comm: Option<&Comm>) -> Result<()> {
     Ok(())
 }
 
+/// Logs one stderr line with the hierarchical TP4 all-reduce state of this
+/// rank (`when` = "start" / "end"); silent when the path is off or there is no
+/// comm. A/B runs read the "end" line for `aborted=0`.
+pub fn hier_log(comm: Option<&Comm>, rank: usize, when: &str) {
+    let Some(c) = comm else { return };
+    match c.hier_status() {
+        Ok((0, ..)) => {}
+        Ok((mode, exact, pos, aborted)) => eprintln!(
+            "[1cat-comm] hier_status {when} rank={rank} mode={} exact={} position={pos} aborted={}",
+            if mode == 1 { "host" } else { "p2p" },
+            u8::from(exact),
+            u8::from(aborted)
+        ),
+        Err(e) => eprintln!("[1cat-comm] hier_status {when} rank={rank} query failed: {e}"),
+    }
+}
+
 #[inline]
 pub fn all_reduce(
     comm: &Comm,

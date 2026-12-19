@@ -76,6 +76,7 @@ pub(super) fn rank_worker_main(
     if init_tx.send(Ok(report)).is_err() {
         return;
     }
+    ops_comm::hier_log(ctx.comm.as_ref(), rank, "start");
 
     let primary_stream = ctx.sess.compute_stream();
     let mut main_restricted: Option<SmPartition> = None;
@@ -332,6 +333,7 @@ pub(super) fn rank_worker_main(
             }
         }
     }
+    ops_comm::hier_log(ctx.comm.as_ref(), rank, "end");
 }
 
 fn execute_rank_embed_chunk(

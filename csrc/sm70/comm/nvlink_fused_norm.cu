@@ -874,7 +874,7 @@ OnecatStatus p2p_all_reduce_rms_norm_fp16(OnecatComm comm, void* hidden_inout,
 
   // Hierarchical TP4 (PCIe two-switch boxes): switch-aware AR, then the
   // standalone residual + RMSNorm kernel.
-  if (g.hier.mode != HierTp4Mode::OFF && total_elems <= kHierMaxElems) {
+  if (g.hier.mode != HierTp4Mode::OFF && hier_tp4_call_fits(total_elems, ONECAT_DTYPE_FP16)) {
     const OnecatStatus hs = hier_tp4_all_reduce(
         comm, hidden_inout, hidden_inout, total_elems, ONECAT_DTYPE_FP16, stream);
     if (hs == ONECAT_OK) {

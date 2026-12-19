@@ -26,6 +26,11 @@ inline constexpr int32_t kHierUnitElems = 3;
 inline constexpr int32_t kHierCapUnits = 2 * kHierMaxBlocks * kHierThreads;
 inline constexpr size_t kHierMaxElems =
     static_cast<size_t>(kHierCapUnits) * kHierUnitElems;  // 49,152
+// Engine cap: only calls of at most 40,960 payload bytes (20,480 FP16 or
+// 10,240 FP32 elements) take the hierarchical path; the sizes the kernel could
+// address beyond that (up to kHierMaxElems) were never soak-tested, so larger
+// calls return UNSUPPORTED and go flat.
+inline constexpr size_t kHierMaxBytes = 40960;
 // Words per parity slot (<= 3 words per unit).
 inline constexpr size_t kHierSlotWords = static_cast<size_t>(kHierCapUnits) * 3u;
 // FP16 and FP32 calls never share inbox words or call counters: each word
@@ -81,6 +86,11 @@ struct P2PGroup;
 // P2P paths, allocates inboxes. Never fails the group: on any problem the mode
 // stays OFF and the flat host-mapped path is used.
 void hier_tp4_setup(P2PGroup& g);
+
+// Pure size/dtype eligibility: FP16 or FP32, 1 <= count, count * elem_size <=
+// kHierMaxBytes. Callers outside hier_tp4_all_reduce (fused norm) use it to
+// skip the hierarchical attempt; hier_tp4_all_reduce applies it itself.
+bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept;
 
 // Returns ONECAT_ERR_UNSUPPORTED (without setting an error) when the call is
 // not eligible, so the caller falls through to the flat path. Returns

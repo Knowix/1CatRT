@@ -644,10 +644,23 @@ void hier_tp4_setup(P2PGroup& g) {
   h.mode = host_l2 ? HierTp4Mode::HOST_L2 : HierTp4Mode::P2P_L2;
   std::fprintf(stderr,
                "[1cat-comm] TP=4 hierarchical switch-aware AR on: pairs (GPU%d,GPU%d) + "
-               "(GPU%d,GPU%d), level 2 via %s, %s partials, <= %zu elems/call\n",
+               "(GPU%d,GPU%d), level 2 via %s, FP16 %s, FP32 pair-sum order, <= %zu bytes/call "
+               "(larger calls flat)\n",
                h.dev[rank_at[0]], h.dev[rank_at[1]], h.dev[rank_at[2]], h.dev[rank_at[3]],
                host_l2 ? "pinned host RAM" : "direct cross-switch P2P",
-               h.exact ? "FP32" : "FP16", kHierMaxElems);
+               h.exact ? "exact (one rounding)" : "FAST (FP16 partials)", kHierMaxBytes);
+}
+
+bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept {
+  size_t esz = 0;
+  if (dtype == ONECAT_DTYPE_FP16) {
+    esz = 2;
+  } else if (dtype == ONECAT_DTYPE_FP32) {
+    esz = 4;
+  } else {
+    return false;
+  }
+  return count != 0 && count <= kHierMaxElems && count <= kHierMaxBytes / esz;
 }
 
 OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
@@ -656,11 +669,7 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
   if (!comm || !comm->p2p_group) return ONECAT_ERR_UNSUPPORTED;
   P2PGroup& g = *comm->p2p_group;
   const HierTp4State& h = g.hier;
-  if (h.mode == HierTp4Mode::OFF || g.world_size != 4 || count == 0 ||
-      count > kHierMaxElems) {
-    return ONECAT_ERR_UNSUPPORTED;
-  }
-  if (dtype != ONECAT_DTYPE_FP16 && dtype != ONECAT_DTYPE_FP32) {
+  if (h.mode == HierTp4Mode::OFF || g.world_size != 4 || !hier_tp4_call_fits(count, dtype)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   const uintptr_t esz = (dtype == ONECAT_DTYPE_FP16) ? 2u : 4u;
