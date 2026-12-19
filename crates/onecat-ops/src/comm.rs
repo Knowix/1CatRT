@@ -169,6 +169,48 @@ pub fn get_nccl_unique_id() -> Result<[u8; ONECAT_NCCL_ID_BYTES]> {
     Ok(id)
 }
 
+/// Fails when the switch-aware pair-first TP4 all_gather / all_to_all has
+/// aborted on any rank (a bounded spin timed out). From then on its outputs are
+/// 0xFF bytes, so the caller must fail the step. Reads one pinned host word;
+/// `Ok` when the path is off or there is no communicator.
+pub fn hier_gather_check(comm: Option<&Comm>) -> Result<()> {
+    if let Some(c) = comm {
+        let (mode, _, aborted) = c.hier_gather_status()?;
+        if mode != 0 && aborted {
+            anyhow::bail!(
+                "hierarchical TP4 gather aborted (spin timeout on a peer GPU); \
+                 outputs since then are invalid, restart the engine"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Logs one stderr line with the pair-first gather state of this rank (`when` =
+/// "start" / "alive" / "end"); silent when the path is off or there is no comm.
+pub fn hier_gather_log(comm: Option<&Comm>, rank: usize, when: &str) {
+    let Some(c) = comm else { return };
+    match c.hier_gather_status() {
+        Ok((0, ..)) => {}
+        Ok((mode, pos, aborted)) => eprintln!(
+            "[1cat-comm] hier_gather_status {when} rank={rank} mode={} position={pos} aborted={}",
+            if mode == 1 { "host" } else { "p2p" },
+            u8::from(aborted)
+        ),
+        Err(e) => eprintln!("[1cat-comm] hier_gather_status {when} rank={rank} query failed: {e}"),
+    }
+}
+
+/// At most one "alive" hier_gather_status line per 30 s (checked when a worker
+/// command arrives), so a run killed before its "end" line still shows the
+/// abort word close to its end.
+pub fn hier_gather_heartbeat(comm: Option<&Comm>, rank: usize, last: &mut std::time::Instant) {
+    if last.elapsed() >= std::time::Duration::from_secs(30) {
+        *last = std::time::Instant::now();
+        hier_gather_log(comm, rank, "alive");
+    }
+}
+
 #[inline]
 pub fn all_reduce(
     comm: &Comm,

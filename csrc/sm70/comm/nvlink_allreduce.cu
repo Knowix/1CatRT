@@ -1253,6 +1253,22 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t send_count,
                             OnecatDtype dtype, OnecatStream stream) {
+  // Pair-first path first (bytes only, identical result); UNSUPPORTED -> flat.
+  if (send_count != 0 && comm->p2p_group &&
+      comm->p2p_group->hgather.mode != HierGatherMode::OFF) {
+    const size_t eb = dtype_element_bytes(dtype);
+    if (eb != 0) {
+      const OnecatStatus hs =
+          hier_tp4_all_gather(comm, send_buf, recv_buf, send_count * eb, stream);
+      if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
+    }
+  }
+  return p2p_all_gather_flat(comm, send_buf, recv_buf, send_count, dtype, stream);
+}
+
+OnecatStatus p2p_all_gather_flat(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t send_count,
+                                 OnecatDtype dtype, OnecatStream stream) {
   if (send_count == 0) {
     return ONECAT_OK;
   }
