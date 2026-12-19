@@ -3,6 +3,7 @@
 #include "runtime/internal.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -220,6 +221,26 @@ bool is_nvlink_disabled_by_env() noexcept {
     return v != nullptr && v[0] != '\0' && v[0] != '0';
   }();
   return disabled;
+}
+
+bool is_deterministic_moe_by_env() noexcept {
+  static const bool enabled = []() {
+    const char* v = std::getenv("ONECAT_DETERMINISTIC_MOE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return enabled;
+}
+
+void warn_moe_atomic_combine_once(const char* path) noexcept {
+  static std::atomic<bool> warned{false};
+  if (!is_deterministic_moe_by_env() || warned.exchange(true)) {
+    return;
+  }
+  std::fprintf(stderr,
+               "[onecat] ONECAT_DETERMINISTIC_MOE=1 does not cover %s yet: "
+               "it adds expert outputs with float atomicAdd, so results are "
+               "not bit-reproducible\n",
+               path);
 }
 
 }  // namespace onecat::detail

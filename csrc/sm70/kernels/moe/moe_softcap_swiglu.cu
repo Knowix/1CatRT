@@ -1054,6 +1054,8 @@ extern "C" {
 OnecatStatus onecat_moe_nvfp4_softcap_forward(
     OnecatSession sess, const OnecatMoeNvfp4SoftcapDesc* desc,
     OnecatStream stream) {
+  onecat::detail::warn_moe_atomic_combine_once(
+      "onecat_moe_nvfp4_softcap_forward");
   if (desc == nullptr) {
     onecat::detail::set_last_error(
         "onecat_moe_nvfp4_softcap_forward: null desc");
@@ -1131,6 +1133,8 @@ OnecatStatus onecat_moe_nvfp4_softcap_forward(
 OnecatStatus onecat_moe_dense_softcap_forward(
     OnecatSession sess, const OnecatMoeDenseSoftcapDesc* desc,
     OnecatStream stream) {
+  onecat::detail::warn_moe_atomic_combine_once(
+      "onecat_moe_dense_softcap_forward");
   if (desc == nullptr) {
     onecat::detail::set_last_error(
         "onecat_moe_dense_softcap_forward: null desc");

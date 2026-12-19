@@ -1341,10 +1341,12 @@ OnecatStatus launch_moe_scatter_slots(const int32_t* expert_ids,
 extern "C" OnecatStatus onecat_moe_fused_forward(OnecatSession sess,
                                                  const OnecatMoeFusedDesc* desc,
                                                  OnecatStream stream) {
+  onecat::detail::warn_moe_atomic_combine_once("onecat_moe_fused_forward");
   return moe_fused_forward_impl<false>(sess, desc, stream);
 }
 
 extern "C" OnecatStatus onecat_moe_fused_forward_fp32(
     OnecatSession sess, const OnecatMoeFusedDesc* desc, OnecatStream stream) {
+  onecat::detail::warn_moe_atomic_combine_once("onecat_moe_fused_forward_fp32");
   return moe_fused_forward_impl<true>(sess, desc, stream);
 }
