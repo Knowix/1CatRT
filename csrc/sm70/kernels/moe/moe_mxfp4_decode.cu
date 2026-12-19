@@ -510,7 +510,27 @@ __global__ __launch_bounds__(256) void moe_qpn_w13_swiglu_k5120_kernel(
 //     disjoint experts contiguously with 1-deep 2-group __ldcs prefetch ->
 //     100% DRAM row-buffer locality, 9x fewer SMEM atomics, ZERO K-split
 //     barriers, 63-70 regs, lmem == 0B!
-template <int K_DIM, int NW, int MAX_TOK, int MAX_GRP>
+//   - DET (ONECAT_DETERMINISTIC_MOE=1): see qpn_w2_acc_store below.
+template <bool DET>
+__device__ __forceinline__ void qpn_w2_acc_store(float* dst, float a, float b,
+                                                 float c, float d) {
+  if constexpr (DET) {
+    // One row per routed slot, written by exactly one warp: plain stores.
+    dst[0] = a;
+    dst[1] = b;
+    dst[4] = c;
+    dst[5] = d;
+  } else {
+    // One row per token, shared by the warps of its top-k experts: the fp32
+    // summation order follows warp timing, so the low bits vary run to run.
+    atomicAdd(dst + 0, a);
+    atomicAdd(dst + 1, b);
+    atomicAdd(dst + 4, c);
+    atomicAdd(dst + 5, d);
+  }
+}
+
+template <int K_DIM, int NW, int MAX_TOK, int MAX_GRP, bool DET>
 __global__ __launch_bounds__(NW * 32, 2) void
 moe_qpn_w2_route_zb_kernel(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
@@ -524,7 +544,10 @@ moe_qpn_w2_route_zb_kernel(
   constexpr int SG = G >> 1;
   static_assert((K & 31) == 0);
 
-  __shared__ float acc[MAX_TOK][33];
+  // DET keeps one row per routed slot (S <= MAX_GRP on every launch path)
+  // and sums each token's top-k slots in fixed slot order at the end.
+  static_assert(!DET || MAX_GRP <= 192, "DET slot rows must fit static SMEM");
+  __shared__ float acc[DET ? MAX_GRP : MAX_TOK][33];
   __shared__ int32_t sgoff[MAX_GRP + 1];
   __shared__ int32_t sgid[MAX_GRP];
   __shared__ int32_t s_ngroups;
@@ -541,7 +564,8 @@ moe_qpn_w2_route_zb_kernel(
   const int lane_r0 = (lane & ~3) | (lane & 1);
   const int lane_r2 = lane_r0 | 2;
 
-  for (int i = tid; i < tokens * 32; i += NW * 32) {
+  const int acc_rows = DET ? tokens * topk : tokens;
+  for (int i = tid; i < acc_rows * 32; i += NW * 32) {
     acc[i >> 5][i & 31] = 0.0f;
   }
   for (int i = tid; i <= ngroups_max; i += NW * 32) {
@@ -661,21 +685,16 @@ moe_qpn_w2_route_zb_kernel(
         }
       }
 
-      const int tok0 = __shfl_sync(0xFFFFFFFFu, my_tok, lane_r0);
-      const int tok2 = __shfl_sync(0xFFFFFFFFu, my_tok, lane_r2);
-      if (row0 < rows && tok0 >= 0) {
-        float* const dst0 = &acc[tok0][col0];
-        atomicAdd(dst0 + 0, c[0] * ep_sc);
-        atomicAdd(dst0 + 1, c[1] * ep_sc);
-        atomicAdd(dst0 + 4, c[4] * ep_sc);
-        atomicAdd(dst0 + 5, c[5] * ep_sc);
+      const int key = DET ? my_slot : my_tok;
+      const int row_a = __shfl_sync(0xFFFFFFFFu, key, lane_r0);
+      const int row_b = __shfl_sync(0xFFFFFFFFu, key, lane_r2);
+      if (row0 < rows && row_a >= 0) {
+        qpn_w2_acc_store<DET>(&acc[row_a][col0], c[0] * ep_sc, c[1] * ep_sc,
+                              c[4] * ep_sc, c[5] * ep_sc);
       }
-      if (row2 < rows && tok2 >= 0) {
-        float* const dst2 = &acc[tok2][col0];
-        atomicAdd(dst2 + 0, c[2] * ep_sc);
-        atomicAdd(dst2 + 1, c[3] * ep_sc);
-        atomicAdd(dst2 + 4, c[6] * ep_sc);
-        atomicAdd(dst2 + 5, c[7] * ep_sc);
+      if (row2 < rows && row_b >= 0) {
+        qpn_w2_acc_store<DET>(&acc[row_b][col0], c[2] * ep_sc, c[3] * ep_sc,
+                              c[6] * ep_sc, c[7] * ep_sc);
       }
     }
   }
@@ -684,7 +703,13 @@ moe_qpn_w2_route_zb_kernel(
   for (int t = tid; t < tokens * 32; t += NW * 32) {
     const int tok = t >> 5;
     const int col = t & 31;
-    float v = acc[tok][col];
+    float v = 0.0f;
+    if constexpr (DET) {
+      const int s0 = tok * topk;
+      for (int j = 0; j < topk; ++j) v += acc[s0 + j][col];
+    } else {
+      v = acc[tok][col];
+    }
     if (shared_fp16 != nullptr) {
       v += __half2float(
           shared_fp16[static_cast<size_t>(tok) * N + tile * 32 + col]);
@@ -808,6 +833,64 @@ __global__ __launch_bounds__(256, 3) void v41_router_hmma_scores_kernel(
   }
 }
 
+struct QpnW2RouteArgs {
+  const uint8_t* qcodes;
+  const uint8_t* qscales;
+  const float* gscales;
+  const half* act_slots;
+  const int32_t* perm;
+  const int32_t* gids;
+  const int32_t* goff;
+  const half* shared_fp16;
+  float* out_f32;
+  int N;
+  int topk;
+  int ngroups_max;
+  int tokens;
+};
+
+template <int K, int NW, int MAX_TOK, int MAX_GRP>
+OnecatStatus launch_qpn_w2_route_zb(const QpnW2RouteArgs& a, bool det,
+                                    cudaStream_t s) {
+  const unsigned blocks = static_cast<unsigned>(a.N >> 5);
+  if constexpr (MAX_GRP <= 192) {
+    if (det) {
+      moe_qpn_w2_route_zb_kernel<K, NW, MAX_TOK, MAX_GRP, true>
+          <<<blocks, NW * 32, 0, s>>>(a.qcodes, a.qscales, a.gscales,
+                                      a.act_slots, a.perm, a.gids, a.goff,
+                                      a.shared_fp16, a.out_f32, a.N, a.topk,
+                                      a.ngroups_max, a.tokens);
+      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<det>");
+    }
+  }
+  moe_qpn_w2_route_zb_kernel<K, NW, MAX_TOK, MAX_GRP, false>
+      <<<blocks, NW * 32, 0, s>>>(a.qcodes, a.qscales, a.gscales, a.act_slots,
+                                  a.perm, a.gids, a.goff, a.shared_fp16,
+                                  a.out_f32, a.N, a.topk, a.ngroups_max,
+                                  a.tokens);
+  return check_kernel_launch("moe_qpn_w2_route_zb_kernel");
+}
+
+// Variant table (T <= 64, S <= 384). DET callers chunk to M <= 32, S <= 192.
+template <int K>
+OnecatStatus launch_qpn_w2_route_zb_for_k(const QpnW2RouteArgs& a, int S,
+                                          bool det, cudaStream_t s) {
+  const int M = a.tokens;
+  const bool nw12 = (M <= 16 && S > 30);
+  if (M <= 8 && S <= 64) {
+    return nw12 ? launch_qpn_w2_route_zb<K, 12, 8, 64>(a, det, s)
+                : launch_qpn_w2_route_zb<K, 16, 8, 64>(a, det, s);
+  }
+  if (M <= 16 && S <= 96) {
+    return nw12 ? launch_qpn_w2_route_zb<K, 12, 16, 96>(a, det, s)
+                : launch_qpn_w2_route_zb<K, 16, 16, 96>(a, det, s);
+  }
+  if (M <= 32 && S <= 192) {
+    return launch_qpn_w2_route_zb<K, 16, 32, 192>(a, det, s);
+  }
+  return launch_qpn_w2_route_zb<K, 16, 64, 384>(a, det, s);
+}
+
 }  // namespace
 
 namespace onecat::sm70::moe_detail {
@@ -823,6 +906,27 @@ OnecatStatus launch_moe_qpn_decode_fused(
   const int S = M * top_k;
   const int ngroups_max = std::min(S, E);
   OnecatStatus st = ONECAT_OK;
+    // ONECAT_DETERMINISTIC_MOE=1: the fixed-order w2 combine holds one SMEM
+    // row per routed slot (instantiated for M <= 32, S <= 192), so larger
+    // batches run as token chunks on the same stream (the shared-expert event
+    // is waited on once).
+    const bool det = onecat::detail::is_deterministic_moe_by_env();
+    if (det && (S > 192 || M > 32)) {
+      const int chunk = std::max(1, std::min(32, 192 / top_k));
+      for (int t0 = 0; t0 < M; t0 += chunk) {
+        const int cm = std::min(chunk, M - t0);
+        const size_t row = static_cast<size_t>(t0) * H;
+        const size_t slot = static_cast<size_t>(t0) * top_k;
+        st = launch_moe_qpn_decode_fused(
+            hidden + row, w13_qcodes, w13_qscales, w13_gscales, w2_qcodes,
+            w2_qscales, w2_gscales, expert_ids + slot, expert_weights + slot,
+            shared_fp16 ? shared_fp16 + row : nullptr,
+            t0 == 0 ? shared_done_ev : nullptr, out_f32 + row, ws, ws_bytes,
+            cm, E, top_k, H, I, swiglu_limit, stream, cu_stream);
+        if (st != ONECAT_OK) return st;
+      }
+      return ONECAT_OK;
+    }
     const size_t act_bytes =
         align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
     const size_t perm_bytes =
@@ -883,79 +987,13 @@ OnecatStatus launch_moe_qpn_decode_fused(
       if (st != ONECAT_OK) return st;
     }
 
-    const unsigned w2_blocks = static_cast<unsigned>(H >> 5);
-    const bool use_nw12 = (M <= 16 && S > 30);
-    if (I == 640) {
-      if (M <= 8 && S <= 64) {
-        if (use_nw12) {
-          moe_qpn_w2_route_zb_kernel<640, 12, 8, 64><<<w2_blocks, 384, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-              shared_fp16, out_f32, H, top_k, ngroups_max, M);
-        } else {
-          moe_qpn_w2_route_zb_kernel<640, 16, 8, 64><<<w2_blocks, 512, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-              shared_fp16, out_f32, H, top_k, ngroups_max, M);
-        }
-        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<640,8,64>");
-      }
-      if (M <= 16 && S <= 96) {
-        if (use_nw12) {
-          moe_qpn_w2_route_zb_kernel<640, 12, 16, 96><<<w2_blocks, 384, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-              shared_fp16, out_f32, H, top_k, ngroups_max, M);
-        } else {
-          moe_qpn_w2_route_zb_kernel<640, 16, 16, 96><<<w2_blocks, 512, 0, cu_stream>>>(
-              w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-              shared_fp16, out_f32, H, top_k, ngroups_max, M);
-        }
-        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<640,16,96>");
-      }
-      if (M <= 32 && S <= 192) {
-        moe_qpn_w2_route_zb_kernel<640, 16, 32, 192><<<w2_blocks, 512, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-        return check_kernel_launch("moe_qpn_w2_route_zb_kernel<640,16,32,192>");
-      }
-      moe_qpn_w2_route_zb_kernel<640, 16, 64, 384><<<w2_blocks, 512, 0, cu_stream>>>(
-          w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-          shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<640,16,64,384>");
-    }
-
-    if (M <= 8 && S <= 64) {
-      if (use_nw12) {
-        moe_qpn_w2_route_zb_kernel<576, 12, 8, 64><<<w2_blocks, 384, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      } else {
-        moe_qpn_w2_route_zb_kernel<576, 16, 8, 64><<<w2_blocks, 512, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      }
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,8,64>");
-    }
-    if (M <= 16 && S <= 96) {
-      if (use_nw12) {
-        moe_qpn_w2_route_zb_kernel<576, 12, 16, 96><<<w2_blocks, 384, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      } else {
-        moe_qpn_w2_route_zb_kernel<576, 16, 16, 96><<<w2_blocks, 512, 0, cu_stream>>>(
-            w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-            shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      }
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,16,96>");
-    }
-    if (M <= 32 && S <= 192) {
-      moe_qpn_w2_route_zb_kernel<576, 16, 32, 192><<<w2_blocks, 512, 0, cu_stream>>>(
-          w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-          shared_fp16, out_f32, H, top_k, ngroups_max, M);
-      return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,16,32,192>");
-    }
-    moe_qpn_w2_route_zb_kernel<576, 16, 64, 384><<<w2_blocks, 512, 0, cu_stream>>>(
-        w2_qcodes, w2_qscales, w2_gscales, act_slots, perm, gids, goff,
-        shared_fp16, out_f32, H, top_k, ngroups_max, M);
-    return check_kernel_launch("moe_qpn_w2_route_zb_kernel<576,16,64,384>");
+    const QpnW2RouteArgs w2a{w2_qcodes, w2_qscales, w2_gscales, act_slots,
+                             perm,      gids,       goff,       shared_fp16,
+                             out_f32,   H,          top_k,      ngroups_max,
+                             M};
+    return (I == 640)
+               ? launch_qpn_w2_route_zb_for_k<640>(w2a, S, det, cu_stream)
+               : launch_qpn_w2_route_zb_for_k<576>(w2a, S, det, cu_stream);
   }
 
 OnecatStatus launch_v41_router_hmma_scores(
