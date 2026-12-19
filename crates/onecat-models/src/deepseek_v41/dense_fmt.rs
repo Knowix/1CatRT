@@ -13,6 +13,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatQuantLayout, OnecatStream, Session};
 use onecat_weights::WeightArena;
 use onecat_weights::dense_requant::{FP8_BLOCK, Fp8Block32, quant_fp8_block32_f16};
+use onecat_weights::official_dense::{OfficialDenseSource, OfficialDenseTensor};
 use tracing::info;
 
 use crate::LinearWeight;
@@ -46,10 +47,12 @@ impl Dsv41DenseFormat {
         })
     }
 
-    /// Format used for EXL3 checkpoints when `ONECAT_DSV41_DENSE_FORMAT` is unset. INT8-QPN8 fits the
-    /// PP2 x TP2 budget (FP16 does not) and adds ~0.65 % relative weight error on top of EXL3, against
-    /// ~2.1-2.6 % for FP8_BLOCK32 (CPU reference, `dense_ref.py`). `fp16` stays the reference path.
-    pub const EXL3_DEFAULT: Self = Self::Int8Qpn8;
+    /// Format used for EXL3 checkpoints when `ONECAT_DSV41_DENSE_FORMAT` is unset: FP8_BLOCK32 (decision
+    /// 2026-12-19, provisional). Against the official FP8 weights, FP8 re-quantisation adds only +0.06..+0.17 pp
+    /// to EXL3's 3.5-4.3 % error (INT8: +0.05..+0.11 pp), runs at the FP8-QPN8 speed (INT8-QPN8 is 4-10x slower
+    /// at M=2048) and splits for TP4 (INT8 needs k % 128, shared `down_proj` k = 2304 / 4 = 576 does not).
+    /// `fp16` stays the reference path; option X (`ONECAT_DSV41_DENSE_SOURCE=official`) is the A/B arm.
+    pub const EXL3_DEFAULT: Self = Self::Fp8Block32;
 
     /// `ONECAT_EXL3_DIR` unset -> official FP8 path. Otherwise `ONECAT_DSV41_DENSE_FORMAT`
     /// (default [`Self::EXL3_DEFAULT`]).
@@ -187,6 +190,49 @@ impl DenseStore {
 
     pub fn get(&self, prefix: &str) -> Option<&LinearWeight> {
         self.weights.get(prefix)
+    }
+
+    /// True once `prefix` was inserted (the EXL3 loader skips these when option X already filled them).
+    pub fn contains(&self, prefix: &str) -> bool {
+        self.weights.contains_key(prefix)
+    }
+
+    /// Option X: inserts every official dense tensor of `layers.{layer}` for TP rank `rank` of `tp`
+    /// (FP8 bytes as they are via [`Self::insert_fp8_block32`], whatever the store format; BF16 -> FP16 tensors
+    /// via [`Self::insert_fp16`], which keeps them FP16). The official `indexer.wq_b` is FP8 already, so it is
+    /// inserted as FP8 (lossless; the FP16 rule only avoids re-quantising the EXL3 copy). Returns the number of
+    /// tensors inserted.
+    pub fn load_official_layer(
+        &mut self,
+        sess: &Session,
+        src: &OfficialDenseSource,
+        layer: usize,
+        tp: usize,
+        rank: usize,
+        stream: OnecatStream,
+    ) -> Result<usize> {
+        let tensors = src
+            .layer_rank(layer, tp, rank)
+            .with_context(|| format!("option X layer {layer} rank {rank}/{tp}"))?;
+        for t in &tensors {
+            match t {
+                OfficialDenseTensor::Fp8 { prefix, w, .. } => {
+                    self.insert_fp8_block32(sess, prefix, w, stream)?;
+                }
+                OfficialDenseTensor::Fp16 {
+                    prefix,
+                    rows,
+                    cols,
+                    data,
+                } => {
+                    let buf = sess.alloc_buffer(rows * cols * 2)?;
+                    buf.copy_from_host_slice(data, stream)?;
+                    ops_mem::stream_sync(stream)?; // `data` is pageable host memory
+                    self.insert_fp16(sess, prefix, *rows, *cols, buf, stream)?;
+                }
+            }
+        }
+        Ok(tensors.len())
     }
 
     /// Takes one dequantised FP16 matrix `[rows = out, cols = in]` (row-major, already TP-sliced) and converts
@@ -457,10 +503,14 @@ mod dense_fmt_tests {
         );
         assert_eq!(
             Dsv41DenseFormat::select(true, None).unwrap(),
-            Dsv41DenseFormat::Int8Qpn8
+            Dsv41DenseFormat::Fp8Block32
         );
         assert_eq!(
             Dsv41DenseFormat::select(true, Some(" ")).unwrap(),
+            Dsv41DenseFormat::Fp8Block32
+        );
+        assert_eq!(
+            Dsv41DenseFormat::select(true, Some("int8")).unwrap(),
             Dsv41DenseFormat::Int8Qpn8
         );
         assert_eq!(
@@ -510,6 +560,27 @@ mod dense_fmt_tests {
         }
         assert_eq!(int8_block_rows("layers.3.attn.wo_a", 4096, 1024), 1024);
         assert_eq!(int8_block_rows("layers.3.attn.wo_b", 5120, 1024), 5120);
+    }
+
+    /// TP4 (no PP, hidden 5120): the sharded dense slices stay FP8_BLOCK32-aligned (all 40 layers checked
+    /// from the real headers in `official_dense_real_tp4_vs_f64`), `wo_a` keeps 2 whole 1024-row groups per
+    /// rank, and INT8-QPN8 cannot hold the shared `down_proj` slice (k = 2304 / 4 = 576, not a multiple of 128).
+    #[test]
+    fn tp4_shapes_fp8_ok_int8_down_proj_refused() {
+        for (p, n, k) in [
+            ("attn.wo_a", 8192usize / 4, 4096usize),
+            ("attn.wo_b", 5120, 8192 / 4),
+            ("ffn.shared_experts.gate_up_proj", 2 * 2304 / 4, 5120),
+            ("ffn.shared_experts.down_proj", 5120, 2304 / 4),
+        ] {
+            assert!(
+                n.is_multiple_of(FP8_BLOCK) && k.is_multiple_of(FP8_BLOCK),
+                "{p} [{n}, {k}]"
+            );
+        }
+        assert_eq!((8192 / 4) / DSV41_WO_A_GROUP_ROWS, 2);
+        assert!(LinearWeight::check_int8_qpn8(5120, 576, 5120).is_err());
+        assert!(LinearWeight::check_int8_qpn8(5120, 2048, 5120).is_ok());
     }
 
     #[test]

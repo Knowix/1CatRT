@@ -589,3 +589,253 @@ fn dsv41_dense_official_fp8_vs_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+/// Option X on one GPU, TP4 emulated rank by rank: `DenseStore::load_official_layer` for ranks 0..4 of
+/// `ONECAT_DSV41_OPTX_LAYER` (default 20) from `ONECAT_DSV41_OFFICIAL_DENSE_DIR`; per tensor the device bytes
+/// must equal the CPU FP8-QPN8 twin (FP16: the host bytes) and `y = x @ W^T` (M = 8) is compared with the float64
+/// product of the FULL official tensor: Col / replicated ranks against their output columns, gate_up against
+/// [w1 cols of r; w3 cols of r], Row ranks summed over the 4 ranks.
+#[test]
+fn dsv41_dense_option_x_tp4_vs_f64() -> Result<()> {
+    use onecat_weights::official_dense::{
+        OfficialDenseSource, OfficialDenseTensor, dequant_fp8_block32_f64,
+    };
+    let Some(dir) = std::env::var_os("ONECAT_DSV41_OFFICIAL_DENSE_DIR") else {
+        eprintln!("skip: ONECAT_DSV41_OFFICIAL_DENSE_DIR not set");
+        return Ok(());
+    };
+    let dev: i32 = std::env::var("ONECAT_DENSE_GPU")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let layer: usize = std::env::var("ONECAT_DSV41_OPTX_LAYER")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(20);
+    const TP: usize = 4;
+    const M: usize = 8;
+    let src = OfficialDenseSource::open(Path::new(&dir))?;
+    let sess = Session::new(dev)?;
+    let stream = sess.compute_stream();
+    let lp = format!("layers.{layer}");
+
+    // x per input width (deterministic, FP16), and the float64 reference of each FULL official tensor.
+    let x_for = |k: usize| -> Vec<u16> {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ k as u64;
+        (0..M * k)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let v = ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                onecat_weights::gguf_dequant::f32_to_f16(v)
+            })
+            .collect()
+    };
+    let ref_full = |w: &[f64], n: usize, k: usize| -> Vec<f64> {
+        let x = x_for(k);
+        let mut y = vec![0f64; M * n];
+        for i in 0..M {
+            let xr: Vec<f64> = x[i * k..(i + 1) * k]
+                .iter()
+                .map(|&h| f64::from(f16_to_f32(h)))
+                .collect();
+            for r in 0..n {
+                y[i * n + r] = xr
+                    .iter()
+                    .zip(&w[r * k..(r + 1) * k])
+                    .map(|(a, b)| a * b)
+                    .sum();
+            }
+        }
+        y
+    };
+    let mut refs: std::collections::BTreeMap<String, (usize, usize, Vec<f64>)> = Default::default();
+    let ranks0 = src.layer_rank(layer, TP, 0)?;
+    for t in &ranks0 {
+        let name = t
+            .prefix()
+            .strip_prefix(&format!("{lp}."))
+            .unwrap_or("")
+            .to_string();
+        let srcs: Vec<&str> = match name.as_str() {
+            "ffn.shared_experts.gate_up_proj" => {
+                vec!["ffn.shared_experts.w1", "ffn.shared_experts.w3"]
+            }
+            "ffn.shared_experts.down_proj" => vec!["ffn.shared_experts.w2"],
+            other => vec![other],
+        };
+        for s in srcs {
+            let full = format!("{lp}.{s}");
+            let (n, k, w) = match t {
+                OfficialDenseTensor::Fp8 { .. } => {
+                    let q = src.read_fp8(&full)?;
+                    (q.n, q.k, dequant_fp8_block32_f64(&q))
+                }
+                OfficialDenseTensor::Fp16 { .. } => {
+                    let (n, k, d) = src.read_fp16(&full)?;
+                    (n, k, d.iter().map(|&h| f64::from(f16_to_f32(h))).collect())
+                }
+            };
+            refs.insert(s.to_string(), (n, k, ref_full(&w, n, k)));
+        }
+    }
+
+    let d_y = sess.alloc_buffer(M * 32768 * 2)?;
+    let ws = sess.alloc_buffer(64 << 20)?;
+    let mut row_sums: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+    let (mut worst_rel, mut byte_diffs) = (0f64, 0usize);
+    for rank in 0..TP {
+        let mut store = DenseStore::new(Dsv41DenseFormat::Fp8Block32, DSV41_WO_A_GROUP_ROWS);
+        let n_ins = store.load_official_layer(&sess, &src, layer, TP, rank, stream)?;
+        let host = src.layer_rank(layer, TP, rank)?;
+        if n_ins != host.len() {
+            bail!("inserted {n_ins} != {}", host.len());
+        }
+        for t in &host {
+            let prefix = t.prefix();
+            let name = prefix.strip_prefix(&format!("{lp}.")).unwrap_or("");
+            let w = *store.get(prefix).context("inserted")?;
+            // device bytes vs host
+            let (n, k, split, diff) = match (t, w) {
+                (
+                    OfficialDenseTensor::Fp8 { w: q, split, .. },
+                    LinearWeight::Fp8 {
+                        codes: dc,
+                        scales: dsc,
+                        ..
+                    },
+                ) => {
+                    let want = fp8_qpn8_prepack(&q.codes, q.n, q.k)?;
+                    let mut c = vec![0u8; q.n * q.k];
+                    let mut sc = vec![0f32; q.scales.len()];
+                    ops_mem::memcpy_d2h_slice_async(&mut c, dc, stream)?;
+                    ops_mem::memcpy_d2h_slice_async(&mut sc, dsc, stream)?;
+                    ops_mem::stream_sync(stream)?;
+                    let d = c.iter().zip(&want).filter(|(a, b)| a != b).count()
+                        + sc.iter()
+                            .zip(&q.scales)
+                            .filter(|(a, b)| a.to_bits() != b.to_bits())
+                            .count();
+                    (q.n, q.k, *split, d)
+                }
+                (
+                    OfficialDenseTensor::Fp16 {
+                        rows, cols, data, ..
+                    },
+                    LinearWeight::Fp16 { weight, .. },
+                ) => {
+                    let mut h = vec![0u16; rows * cols];
+                    ops_mem::memcpy_d2h_slice_async(&mut h, weight, stream)?;
+                    ops_mem::stream_sync(stream)?;
+                    let d = h.iter().zip(data).filter(|(a, b)| a != b).count();
+                    (*rows, *cols, TpSplit::Replicated, d)
+                }
+                (_, other) => bail!("{prefix}: unexpected device weight {other:?}"),
+            };
+            byte_diffs += diff;
+            // input slice of this rank
+            let full_k = match split {
+                TpSplit::Row => k * TP,
+                _ => k,
+            };
+            let x = x_for(full_k);
+            let xo = if split == TpSplit::Row { rank * k } else { 0 };
+            let mut xs = vec![0u16; M * k];
+            for i in 0..M {
+                xs[i * k..(i + 1) * k].copy_from_slice(&x[i * full_k + xo..i * full_k + xo + k]);
+            }
+            let d_x = sess.alloc_buffer(xs.len() * 2)?;
+            d_x.copy_from_host_slice(&xs, stream)?;
+            w.forward(
+                &sess,
+                d_x.as_ptr(),
+                d_y.as_mut_ptr(),
+                M as i32,
+                ws.as_mut_ptr(),
+                ws.len(),
+                stream,
+            )?;
+            let mut yh = vec![0u16; M * n];
+            ops_mem::memcpy_d2h_slice_async(&mut yh, DevicePtr::from_buf(&d_y), stream)?;
+            ops_mem::stream_sync(stream)?;
+            let y: Vec<f64> = yh.iter().map(|&h| f64::from(f16_to_f32(h))).collect();
+            // reference columns of this rank
+            let pick = |key: &str, c0: usize, cn: usize| -> Vec<f64> {
+                let (fnn, _, yr) = &refs[key];
+                (0..M)
+                    .flat_map(|i| yr[i * fnn + c0..i * fnn + c0 + cn].iter().copied())
+                    .collect()
+            };
+            let want: Option<Vec<f64>> = match (name, split) {
+                ("ffn.shared_experts.gate_up_proj", _) => {
+                    let half = n / 2;
+                    let a = pick("ffn.shared_experts.w1", rank * half, half);
+                    let b = pick("ffn.shared_experts.w3", rank * half, half);
+                    Some(
+                        (0..M)
+                            .flat_map(|i| {
+                                a[i * half..(i + 1) * half]
+                                    .iter()
+                                    .chain(&b[i * half..(i + 1) * half])
+                                    .copied()
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect(),
+                    )
+                }
+                (_, TpSplit::Row) => {
+                    let key = if name == "ffn.shared_experts.down_proj" {
+                        "ffn.shared_experts.w2"
+                    } else {
+                        name
+                    };
+                    let acc = row_sums
+                        .entry(key.to_string())
+                        .or_insert_with(|| vec![0f64; M * n]);
+                    for (a, v) in acc.iter_mut().zip(&y) {
+                        *a += v;
+                    }
+                    None
+                }
+                (_, TpSplit::Col) => Some(pick(name, rank * n, n)),
+                (_, TpSplit::Replicated) => Some(pick(name, 0, n)),
+            };
+            let st = want.as_ref().map(|wv| {
+                let g: Vec<f32> = y.iter().map(|&v| v as f32).collect();
+                let w32: Vec<f32> = wv.iter().map(|&v| v as f32).collect();
+                compare(&g, &w32)
+            });
+            if let Some(s) = &st {
+                worst_rel = worst_rel.max(s.rel);
+            }
+            println!(
+                "OPTX\t{lp}\tr{rank}/{TP}\t{name}\t{split:?}\tn={n}\tk={k}\tdevice_byte_diffs={diff}\t\
+                 max_abs_vs_f64={}\trel_vs_f64={}",
+                st.as_ref()
+                    .map_or("-".into(), |s| format!("{:.3e}", s.max_abs)),
+                st.as_ref()
+                    .map_or("row partial".into(), |s| format!("{:.3e}", s.rel)),
+            );
+        }
+        drop(store);
+    }
+    for (key, sum) in &row_sums {
+        let (fnn, _, yr) = &refs[key.as_str()];
+        let g: Vec<f32> = sum.iter().map(|&v| v as f32).collect();
+        let w32: Vec<f32> = yr.iter().map(|&v| v as f32).collect();
+        let s = compare(&g, &w32);
+        worst_rel = worst_rel.max(s.rel);
+        println!(
+            "OPTX\t{lp}\tsum_r0..r3\t{key}\tRow\tn={fnn}\tmax_abs_vs_f64={:.3e}\trel_vs_f64={:.3e}",
+            s.max_abs, s.rel
+        );
+    }
+    println!(
+        "OPTX\t{lp}\tSUMMARY\tdevice_byte_diffs={byte_diffs}\tworst_rel_vs_f64={worst_rel:.3e}"
+    );
+    if byte_diffs != 0 || worst_rel > 5e-3 {
+        bail!("option X TP4 check failed: byte diffs {byte_diffs}, worst rel {worst_rel:.3e}");
+    }
+    Ok(())
+}
