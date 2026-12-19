@@ -844,6 +844,13 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
                            static_cast<int>(dtype));
     return ONECAT_ERR_UNSUPPORTED;
   }
+  // Prefill-sized slices: pipelined pair-first path (bytes only, identical
+  // output); UNSUPPORTED -> unchanged path below.
+  if (comm->p2p_group && comm->p2p_group->pcomm.mode != PcMode::OFF) {
+    const OnecatStatus ps =
+        prefill_bulk_all_to_all(comm, send_buf, recv_buf, slice_count * elem_bytes, stream);
+    if (ps != ONECAT_ERR_UNSUPPORTED) return ps;
+  }
 
   auto& g = *comm->p2p_group;
   const int32_t W = g.world_size;
@@ -1283,6 +1290,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     }
   }
 
+  // Optional pipelined pair-first TP4 bulk collectives for prefill-sized calls
+  // (init-time env + PCI topology probe); stays OFF and keeps the flat path otherwise.
+  onecat::comm::prefill_comm_setup(*group);
+
   // Publish full-mesh peer pointer table to each rank's device memory.
   // In host_mapped mode, resolve each pinned portable buffer's device pointer
   // on rank `r`'s context via cudaHostGetDevicePointer.
@@ -1348,6 +1359,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_allreduce_module(world_size);
       onecat::comm::preload_comm_fused_norm_module(world_size);
       onecat::comm::preload_comm_direct_push_module(world_size);
+      if (group->pcomm.mode != onecat::comm::PcMode::OFF) {
+        onecat::comm::preload_comm_prefill_bulk_module();
+      }
       (void)cudaGetLastError();
     }
   }

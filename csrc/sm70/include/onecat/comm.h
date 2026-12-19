@@ -39,6 +39,14 @@ int32_t onecat_comm_rank(OnecatComm comm);
 int32_t onecat_comm_world_size(OnecatComm comm);
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
+// Pipelined pair-first TP4 bulk collectives for prefill-sized calls (PCIe
+// two-switch boxes, ONECAT_PREFILL_COMM). mode: 0 = off (flat path), 1 = host
+// (all hops via pinned host RAM), 2 = pair (in-pair push-only P2P, cross via
+// pinned host RAM). piece_bytes: message size per link. aborted: a spin timed out.
+OnecatStatus onecat_comm_prefill_comm_status(OnecatComm comm, int32_t* out_mode,
+                                             int32_t* out_piece_bytes,
+                                             uint32_t* out_aborted);
+
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,

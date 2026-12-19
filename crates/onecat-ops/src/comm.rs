@@ -169,6 +169,48 @@ pub fn get_nccl_unique_id() -> Result<[u8; ONECAT_NCCL_ID_BYTES]> {
     Ok(id)
 }
 
+/// Fails when the pipelined pair-first TP4 prefill collectives have aborted on
+/// any rank (a bounded spin timed out). From then on their outputs are 0xFF
+/// bytes, so the caller must fail the step. Reads one pinned host word; `Ok`
+/// when the path is off or there is no communicator.
+pub fn prefill_comm_check(comm: Option<&Comm>) -> Result<()> {
+    if let Some(c) = comm {
+        let (mode, _, aborted) = c.prefill_comm_status()?;
+        if mode != 0 && aborted {
+            anyhow::bail!(
+                "prefill bulk comm aborted (spin timeout on a peer GPU); \
+                 outputs since then are invalid, restart the engine"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Logs one stderr line with the prefill bulk comm state of this rank (`when` =
+/// "start" / "alive" / "end"); silent when the path is off or there is no comm.
+pub fn prefill_comm_log(comm: Option<&Comm>, rank: usize, when: &str) {
+    let Some(c) = comm else { return };
+    match c.prefill_comm_status() {
+        Ok((0, ..)) => {}
+        Ok((mode, piece, aborted)) => eprintln!(
+            "[1cat-comm] prefill_comm_status {when} rank={rank} mode={} piece={piece} aborted={}",
+            if mode == 1 { "host" } else { "pair" },
+            u8::from(aborted)
+        ),
+        Err(e) => eprintln!("[1cat-comm] prefill_comm_status {when} rank={rank} query failed: {e}"),
+    }
+}
+
+/// At most one "alive" prefill_comm_status line per 30 s (checked when a worker
+/// command arrives), so a run killed before its "end" line still shows the abort
+/// word close to its end.
+pub fn prefill_comm_heartbeat(comm: Option<&Comm>, rank: usize, last: &mut std::time::Instant) {
+    if last.elapsed() >= std::time::Duration::from_secs(30) {
+        *last = std::time::Instant::now();
+        prefill_comm_log(comm, rank, "alive");
+    }
+}
+
 #[inline]
 pub fn all_reduce(
     comm: &Comm,
