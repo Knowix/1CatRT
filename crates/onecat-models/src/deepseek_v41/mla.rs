@@ -243,6 +243,14 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        self.localkv_shadow_write(
+            layer.global_id,
+            comp.comp_cache_slot,
+            layer.ratio,
+            num_tokens,
+            max_blocks_per_seq,
+            stream,
+        )?;
 
         // Save exported KV/index rows if the next PP stage mirrors this source.
         if let Some((exp_layer, _)) = self.export_kv_source
@@ -363,17 +371,30 @@ impl DeepseekV41Rank {
         }
 
         // ---- DCP-Sharded FP16 Window Ring + INT8 Group-64 Compressed Top-512 Attention ----
-        self.run_mla_dcp_attention(
-            sess,
-            comm,
-            layer,
-            num_tokens,
-            max_blocks_per_seq,
-            direct_ring_write,
-            rope_cache_ptr,
-            softmax_scale,
-            stream,
-        )?;
+        if self.localkv_attn_on(comm, layer, direct_ring_write) {
+            self.run_localkv_dcp_attention(
+                sess,
+                comm,
+                layer,
+                num_tokens,
+                max_blocks_per_seq,
+                rope_cache_ptr,
+                softmax_scale,
+                stream,
+            )?;
+        } else {
+            self.run_mla_dcp_attention(
+                sess,
+                comm,
+                layer,
+                num_tokens,
+                max_blocks_per_seq,
+                direct_ring_write,
+                rope_cache_ptr,
+                softmax_scale,
+                stream,
+            )?;
+        }
 
         // Commit last min(q_len, 128) prefill tokens into the 144-entry FP16 Window Ring.
         if !direct_ring_write {

@@ -114,6 +114,7 @@ impl DeepseekV41Rank {
             max_kv_len,
             max_blocks_per_seq,
         } = dims;
+        self.localkv.begin_forward(num_seqs, num_tokens, max_q_len);
         // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
         let single_stage = self.is_first_stage() && self.is_last_stage();
         let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
@@ -209,6 +210,7 @@ impl DeepseekV41Rank {
                         let _ = guard.take();
                     }
                 }
+                self.localkv.finish(false);
                 return Ok(ForwardOutcome::Aborted);
             }
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
@@ -347,6 +349,7 @@ impl DeepseekV41Rank {
             pacer.after_layer(li, stream)?;
         }
         if !run_egress {
+            self.localkv.finish(true);
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
         if pacer.check_before_head(num_layers) {
@@ -355,15 +358,18 @@ impl DeepseekV41Rank {
                     let _ = guard.take();
                 }
             }
+            self.localkv.finish(false);
             return Ok(ForwardOutcome::Aborted);
         }
 
         // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
         if !self.is_last_stage() {
             self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
+            self.localkv.finish(true);
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
 
+        self.localkv.finish(true);
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
         Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
             sess,
@@ -432,6 +438,7 @@ impl DeepseekV41Rank {
         // ONECAT_DSV41_HOSTGAP=1: every step (decode too) waits for its rows at the Engram layer instead.
         let async_engram = input.num_tokens > 32 || self.hostgap;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
+        self.localkv_prepare(input, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
 }
@@ -457,6 +464,7 @@ impl ModelRunner for DeepseekV41Rank {
     ) -> Result<GraphCaptureDims> {
         // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
         super::engram_dump::note_graph_capture();
+        self.localkv.reset_step();
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
@@ -506,6 +514,7 @@ impl ModelRunner for DeepseekV41Rank {
             return self.finish_engram_upload(stream);
         }
         self.prepare_engram_rows(input, bucket_size, false, stream)?;
+        self.localkv_prepare(input, stream)?;
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,

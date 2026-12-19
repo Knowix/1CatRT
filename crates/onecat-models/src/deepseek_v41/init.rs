@@ -753,6 +753,18 @@ impl DeepseekV41Rank {
             rank,
             hostgap, "DeepSeek-V4.1 host-gap overlap (ONECAT_DSV41_HOSTGAP)"
         );
+        // W13 lever 3 (ONECAT_PREFILL_LOCALKV, default off: allocates nothing): the shadow is allocated
+        // before the prefix-ring and KV sizing, so both (and the DSpark KV floor) see it as used VRAM.
+        let localkv = super::localkv::LocalKv::init(
+            sess,
+            rank,
+            &comp_cache_ratios,
+            block_size,
+            dcp_size,
+            pp_size,
+            max_blocks_per_seq_cap,
+            stream,
+        )?;
         let pre_ring_info = device_query(sess.device_id())?;
         // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
         // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
@@ -808,6 +820,12 @@ impl DeepseekV41Rank {
             usable_kv_blocks,
             "DeepSeek-V4.1 KV sizing (free after load - ONECAT_DSV41_KV_HEADROOM_MIB)"
         );
+        localkv.check_pool(
+            usable_kv_blocks,
+            block_size as usize,
+            plan.max_context,
+            usable_kv_blocks as i32,
+        )?;
         onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
         let dummy_kv_block = usable_kv_blocks as i32;
         let phys_usable_blocks = usable_kv_blocks / dcp_size;
@@ -1014,6 +1032,7 @@ impl DeepseekV41Rank {
             d_dcp_q_ag,
             d_dcp_o_lse_send,
             d_dcp_o_lse_recv,
+            localkv,
             d_router_logits,
             d_expert_ids,
             d_expert_weights,
