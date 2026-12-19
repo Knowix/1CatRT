@@ -291,6 +291,207 @@ __global__ __launch_bounds__(kM8xThreads, 2) void fp8_qpn8_m8x_sm70_kernel(M8xAr
   }
 }
 
+// ============================================================================
+// m8p: the reference CTA layout (TileCols 16, S slices of one tile per CTA, partials reduced in shared memory,
+// no global partials / fences / atomics) with a deep per-thread load ring that runs across tiles. The CTA
+// loops over tiles blockIdx.x, +G, ... so the grid can stay resident. Per element: same tile mapping
+// (mapped_lane), same slice bounds, same HMMA sequence, same block-scale FMA and the same in-order slice
+// sum as fp8_qpn8_proj_m8_sm70_kernel<., 16, S, ...> -> same bits. Needs G16 % S == 0 (all slices the same
+// length, so every thread reaches the per-tile barrier the same number of times).
+// ============================================================================
+
+struct M8pArgs {
+  const half* input;
+  MultiWeightPod mw;
+  MultiOutPod mo;
+  int32_t n_total;
+  int32_t k;
+  int32_t m;
+  int32_t grouped2;
+  int32_t n_tiles16;
+};
+
+// Addressing of one (16-col tile, slice) for this thread, identical to the reference kernel with TileCols 16.
+struct M8pTile {
+  const uint4* code_ptr;
+  const float* scale_row;
+  const half* a_ptr;
+};
+
+__device__ __forceinline__ M8pTile m8p_tile(const M8pArgs& p, int32_t t, int32_t g_begin, int lane) {
+  M8pTile r{};
+  const int32_t global_col0 = t * 16;
+  const int32_t global_tile_col = global_col0 & ~31;
+  const ResolvedWeightTile wt = resolve_weight_tile(p.mw, global_tile_col);
+  const int32_t k = p.k;
+  const int32_t groups_k16 = k >> 4;
+  const int qp = (lane >> 2) & 3;
+  const int mapped_lane = (lane & 19) | (((qp % 2) + (t % 2) * 2) << 2);
+  const int local_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int safe_row = (local_row < p.m) ? local_row : 0;
+  const int32_t local_tile = wt.local_row0 >> 5;
+  const int32_t bn = (p.mw.block_n > 0) ? p.mw.block_n : 128;
+  const int32_t bk = (p.mw.block_k > 0) ? p.mw.block_k : 128;
+  const int32_t num_kb = ceil_div(k, bk);
+  const int32_t nb = (bn == 128) ? (wt.local_row0 >> 7) : (wt.local_row0 / bn);
+  const half* a_base = p.input;
+  if (p.grouped2 && global_col0 >= (p.n_total >> 1)) {
+    a_base += static_cast<size_t>(p.m) * static_cast<size_t>(k);
+  }
+  r.code_ptr = reinterpret_cast<const uint4*>(wt.codes) +
+               (static_cast<size_t>(local_tile) * groups_k16 + g_begin) * 32u + mapped_lane;
+  r.scale_row = reinterpret_cast<const float*>(wt.scales) + static_cast<size_t>(nb) * num_kb;
+  r.a_ptr = a_base + static_cast<size_t>(safe_row) * k + static_cast<size_t>(g_begin) * 16;
+  return r;
+}
+
+// Walks this thread's (tile, group) stream: tiles blockIdx.x + G * j, groups g_begin .. g_begin + per.
+struct M8pCursor {
+  M8pTile cur;
+  int32_t tile;
+  int32_t g;
+  __device__ __forceinline__ void advance(const M8pArgs& p, int32_t G, int32_t g_begin, int32_t g_end,
+                                          int lane) {
+    ++g;
+    cur.code_ptr += 32;
+    cur.a_ptr += 16;
+    if (g >= g_end) {
+      g = g_begin;
+      tile += G;
+      if (tile < p.n_tiles16) {
+        cur = m8p_tile(p, tile, g_begin, lane);
+      }
+    }
+  }
+};
+
+__device__ __forceinline__ void m8p_load(M8xSlot& s, const M8pCursor& c, int32_t gpk_shift, int32_t gpk) {
+  s.q = __ldg(c.cur.code_ptr);
+  s.a01 = __ldg(reinterpret_cast<const uint4*>(c.cur.a_ptr));
+  s.a23 = __ldg(reinterpret_cast<const uint4*>(c.cur.a_ptr + 8));
+  const int32_t kb = (gpk_shift >= 0) ? (c.g >> gpk_shift) : (c.g / gpk);
+  s.sc = __ldg(c.cur.scale_row + kb);
+}
+
+template <int kDepth, int kSplit>
+__global__ __launch_bounds__(16 * kSplit, 2) void fp8_qpn8_m8p_sm70_kernel(M8pArgs p) {
+  constexpr int kThreads = 16 * kSplit;
+  __shared__ float partials[2][kSplit][8 * 16];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int qp = (lane >> 2) & 3;
+  const int w = (static_cast<int>(threadIdx.x) >> 5) * 2 + (qp >> 1);  // slice of this thread
+  const int32_t G = static_cast<int32_t>(gridDim.x);
+  const int32_t groups_k16 = p.k >> 4;
+  const int32_t per = groups_k16 / kSplit;  // host checks groups_k16 % kSplit == 0
+  const int32_t g_begin = w * per;
+  const int32_t g_end = g_begin + per;
+  const int32_t bk = (p.mw.block_k > 0) ? p.mw.block_k : 128;
+  const int32_t gpk = bk >> 4;
+  const int32_t gpk_shift = ((gpk & (gpk - 1)) == 0) ? (31 - __clz(gpk)) : -1;
+  if (static_cast<int32_t>(blockIdx.x) >= p.n_tiles16) return;
+
+  M8pCursor f;
+  f.tile = static_cast<int32_t>(blockIdx.x);
+  f.g = g_begin;
+  f.cur = m8p_tile(p, f.tile, g_begin, lane);
+  M8pCursor c = f;
+
+  M8xSlot ring[kDepth];
+#pragma unroll
+  for (int s = 0; s < kDepth; ++s) {
+    if (f.tile < p.n_tiles16) {
+      m8p_load(ring[s], f, gpk_shift, gpk);
+      f.advance(p, G, g_begin, g_end, lane);
+    }
+  }
+
+  MmaAcc8 total;
+  total.zero();
+  MmaAcc8 blk;
+  blk.zero();
+  int buf = 0;
+  bool live = true;
+  while (live) {
+#pragma unroll
+    for (int s = 0; s < kDepth; ++s) {
+      if (live) {
+        m8x_mma(blk, ring[s]);
+        const int32_t g = c.g;
+        const bool unit_end = (g + 1 == g_end);
+        const bool kb_end = (gpk_shift >= 0) ? (((g + 1) & (gpk - 1)) == 0) : (((g + 1) % gpk) == 0);
+        if (kb_end || unit_end) {
+          m8x_fma_scale(total, blk, ring[s].sc * 256.0f);
+          blk.zero();
+        }
+        const int32_t t = c.tile;
+        if (f.tile < p.n_tiles16) {
+          m8p_load(ring[s], f, gpk_shift, gpk);
+          f.advance(p, G, g_begin, g_end, lane);
+        }
+        if (unit_end) {
+          // Same partial layout and in-order sum as the reference epilogue (MultiOut path).
+          total.store_smem_tile<16>(partials[buf][w], 0, lane);
+          total.zero();
+          __syncthreads();
+          half* dst = nullptr;
+          int32_t dst_stride = 0;
+          int32_t dst_col0 = 0;
+          resolve_out_tile(p.mo, t * 16, dst, dst_stride, dst_col0);
+          if (dst != nullptr) {
+            for (int e = static_cast<int>(threadIdx.x); e < 8 * 16; e += kThreads) {
+              const int row = e / 16;
+              if (row < p.m) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int ww = 0; ww < kSplit; ++ww) sum += partials[buf][ww][e];
+                dst[static_cast<size_t>(row) * dst_stride + dst_col0 + (e % 16)] = __float2half_rn(sum);
+              }
+            }
+          }
+          buf ^= 1;
+        }
+        c.advance(p, G, g_begin, g_end, lane);
+        live = c.tile < p.n_tiles16;
+      }
+    }
+  }
+}
+
+template <int kSplit>
+OnecatStatus m8p_launch(const M8pArgs& p, int32_t ctas, int32_t depth, cudaStream_t st) {
+  constexpr int kThreads = 16 * kSplit;
+  // Resident grid, computed once per (kSplit, depth) instance (host calls only, safe under graph capture;
+  // every rank is the same V100 type).
+  static const int32_t resident[2] = {
+      [] {
+        int per_sm = 0;
+        int dev = 0;
+        int sms = 80;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fp8_qpn8_m8p_sm70_kernel<2, kSplit>, kThreads, 0);
+        return (per_sm > 0 ? per_sm : 1) * sms;
+      }(),
+      [] {
+        int per_sm = 0;
+        int dev = 0;
+        int sms = 80;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fp8_qpn8_m8p_sm70_kernel<4, kSplit>, kThreads, 0);
+        return (per_sm > 0 ? per_sm : 1) * sms;
+      }()};
+  int32_t g = (ctas > 0) ? ctas : resident[(depth == 2) ? 0 : 1];
+  g = (g < p.n_tiles16) ? g : p.n_tiles16;
+  const dim3 grid(static_cast<unsigned>(g), 1u);
+  if (depth == 2) {
+    fp8_qpn8_m8p_sm70_kernel<2, kSplit><<<grid, kThreads, 0, st>>>(p);
+  } else {
+    fp8_qpn8_m8p_sm70_kernel<4, kSplit><<<grid, kThreads, 0, st>>>(p);
+  }
+  return check_kernel_launch("fp8_qpn8_m8p_sm70_kernel");
+}
+
 // S chosen by launch_fp8_qpn8_small_m (M <= 8, no SiLU fusion, no BA, no DirectPush) and by the M <= 8 branch of
 // onecat_gemm_fp8_grouped2_sm70. 0 = that path is not a fp8_qpn8_proj_m8 launch.
 int32_t m8x_split_like_small_m(int32_t n_out, int32_t k, bool grouped2) {
@@ -424,4 +625,99 @@ extern "C" OnecatStatus onecat_gemm_fp8_qpn8_m8x_sm70(OnecatSession sess,
     fp8_qpn8_m8x_sm70_kernel<4><<<grid, kM8xThreads, 0, cu_stream>>>(p);
   }
   return check_kernel_launch("fp8_qpn8_m8x_sm70_kernel");
+}
+
+// m8p entry: same desc as m8x; workspace, counters and the SiLU pair are not used (silu_inter > 0 ->
+// UNSUPPORTED, the caller runs gemm + silu_and_mul). ctas <= 0: resident grid (occupancy x SMs), depth 2 | 4.
+extern "C" OnecatStatus onecat_gemm_fp8_qpn8_m8p_sm70(OnecatSession sess,
+                                                      const OnecatGemmFp8M8xDesc* d,
+                                                      OnecatStream stream) {
+  if (sess == nullptr || d == nullptr) {
+    onecat::detail::set_last_error("onecat_gemm_fp8_qpn8_m8p_sm70: null session or desc");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (d->m <= 0 || d->m > 8 || d->k <= 0 || (d->k % 16) != 0 || d->num_weights < 1 ||
+      d->num_weights > 4 || d->num_outs < 1 || d->num_outs > 4 || d->input == nullptr ||
+      d->w_codes == nullptr || d->w_scales == nullptr || d->w_n_list == nullptr ||
+      d->outputs == nullptr || (reinterpret_cast<uintptr_t>(d->input) & 15u) != 0u) {
+    onecat::detail::set_last_error("onecat_gemm_fp8_qpn8_m8p_sm70: bad arguments");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (d->silu_inter > 0) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int32_t bn = (d->block_n > 0) ? d->block_n : 128;
+  const int32_t bk = (d->block_k > 0) ? d->block_k : 128;
+  if ((bn % 32) != 0 || (bk % 16) != 0) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  MultiWeightPod mw{};
+  int32_t total_n = 0;
+  for (int i = 0; i < d->num_weights; ++i) {
+    const int32_t wn = d->w_n_list[i];
+    if (wn <= 0 || (wn % 32) != 0 || (wn % bn) != 0 || d->w_codes[i] == nullptr ||
+        d->w_scales[i] == nullptr) {
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    mw.codes[i] = d->w_codes[i];
+    mw.scales[i] = d->w_scales[i];
+    mw.global_scales[i] = 1.0f;
+    mw.w_n[i] = wn;
+    total_n += wn;
+    mw.w_end[i] = total_n;
+  }
+  mw.num_weights = d->num_weights;
+  mw.total_n = total_n;
+  mw.block_n = bn;
+  mw.block_k = bk;
+  const bool grouped2 = d->grouped2 != 0;
+  if (grouped2 && (d->num_weights != 1 || ((total_n >> 1) % 32) != 0)) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  MultiOutPod mo{};
+  int32_t out_total = 0;
+  for (int i = 0; i < d->num_outs; ++i) {
+    const int32_t on = (d->out_n_list != nullptr) ? d->out_n_list[i] : total_n;
+    if (d->outputs[i] == nullptr || on <= 0 || (on % 32) != 0) {
+      return ONECAT_ERR_UNSUPPORTED;
+    }
+    mo.outs[i] = static_cast<half*>(d->outputs[i]);
+    mo.out_n[i] = on;
+    out_total += on;
+    mo.out_end[i] = out_total;
+  }
+  mo.num_outs = d->num_outs;
+  if (out_total != total_n) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const int32_t split = m8x_split_like_small_m(total_n, d->k, grouped2);
+  const int32_t groups_k16 = d->k >> 4;
+  if (split <= 0 || (groups_k16 % split) != 0) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::sm70::resolve_device(sess, stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_gemm_fp8_qpn8_m8p_sm70");
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  M8pArgs p{};
+  p.input = static_cast<const half*>(d->input);
+  p.mw = mw;
+  p.mo = mo;
+  p.n_total = total_n;
+  p.k = d->k;
+  p.m = d->m;
+  p.grouped2 = grouped2 ? 1 : 0;
+  p.n_tiles16 = total_n >> 4;
+  const int32_t depth = (d->depth == 2) ? 2 : 4;
+  switch (split) {
+    case 16:
+      return m8p_launch<16>(p, d->ctas, depth, cu_stream);
+    case 12:
+      return m8p_launch<12>(p, d->ctas, depth, cu_stream);
+    case 8:
+      return m8p_launch<8>(p, d->ctas, depth, cu_stream);
+    default:
+      return ONECAT_ERR_UNSUPPORTED;
+  }
 }

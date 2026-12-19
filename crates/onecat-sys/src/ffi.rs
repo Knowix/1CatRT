@@ -6666,6 +6666,11 @@ unsafe extern "C" {
         desc: *const OnecatGemmFp8M8xDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_fp8_qpn8_m8p_sm70(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp8M8xDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_fp16_absmax(
         data: *const c_void,
         numel: i64,

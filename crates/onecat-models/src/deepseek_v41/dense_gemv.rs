@@ -45,6 +45,8 @@ pub(super) struct DenseGemvX {
     ctr_shared: DeviceBuffer,
     ctas: i32,
     depth: i32,
+    /// `p`: m8p (the default kernel's CTA layout + deep load ring, no partials / counters).
+    kernel_p: bool,
 }
 
 fn env_i32(key: &str) -> Option<i32> {
@@ -54,31 +56,41 @@ fn env_i32(key: &str) -> Option<i32> {
 }
 
 impl DenseGemvX {
-    /// Reads `ONECAT_DSV41_DENSE_GEMV` once at init: `x` enables the m8x GEMV, unset / `0` / `off` keeps the
-    /// default kernels. Tuning: `ONECAT_DSV41_DENSE_GEMV_CTAS` (grid, default 160), `_DEPTH` (2 | 4 | 6).
+    /// Reads `ONECAT_DSV41_DENSE_GEMV` once at init: `x` enables the m8x GEMV, `p` the m8p GEMV, unset / `0` /
+    /// `off` keeps the default kernels. Tuning: `ONECAT_DSV41_DENSE_GEMV_CTAS` (grid; default 160 for x, the
+    /// resident grid for p), `_DEPTH` (x: 2 | 4 | 6, p: 2 | 4).
     pub(super) fn from_env(sess: &Session, stream: OnecatStream) -> Result<Option<Self>> {
         let sel = std::env::var("ONECAT_DSV41_DENSE_GEMV").unwrap_or_default();
         match sel.trim() {
             "" | "0" | "off" => return Ok(None),
-            "x" => {}
-            other => bail!("ONECAT_DSV41_DENSE_GEMV={other}: expected x | off"),
+            "x" | "p" => {}
+            other => bail!("ONECAT_DSV41_DENSE_GEMV={other}: expected x | p | off"),
         }
+        let kernel_p = sel.trim() == "p";
         let ctas = env_i32("ONECAT_DSV41_DENSE_GEMV_CTAS").unwrap_or(0);
         let depth = env_i32("ONECAT_DSV41_DENSE_GEMV_DEPTH").unwrap_or(4);
-        if !matches!(depth, 2 | 4 | 6) {
-            bail!("ONECAT_DSV41_DENSE_GEMV_DEPTH={depth}: expected 2 | 4 | 6");
+        if !matches!(depth, 2 | 4 | 6) || (kernel_p && depth == 6) {
+            bail!("ONECAT_DSV41_DENSE_GEMV_DEPTH={depth}: expected 2 | 4 | 6 (x) or 2 | 4 (p)");
         }
-        let ws_main = sess.alloc_buffer(MAIN_WS_BYTES)?;
-        let ws_shared = sess.alloc_buffer(SHARED_WS_BYTES)?;
-        let ctr_main = sess.alloc_buffer(MAX_TILES * 4)?;
-        let ctr_shared = sess.alloc_buffer(MAX_TILES * 4)?;
+        // m8p uses neither partials nor counters: token buffers only.
+        let (ws_m, ws_s, ctr_n) = if kernel_p {
+            (256, 256, 4)
+        } else {
+            (MAIN_WS_BYTES, SHARED_WS_BYTES, MAX_TILES)
+        };
+        let ws_main = sess.alloc_buffer(ws_m)?;
+        let ws_shared = sess.alloc_buffer(ws_s)?;
+        let ctr_main = sess.alloc_buffer(ctr_n * 4)?;
+        let ctr_shared = sess.alloc_buffer(ctr_n * 4)?;
         // The kernel needs zero counters at its first launch and leaves them zero.
         ctr_main.memset(0, stream)?;
         ctr_shared.memset(0, stream)?;
         ops_mem::stream_sync(stream)?;
         info!(
             ctas,
-            depth, "DeepSeek-V4.1 dense GEMV m8x on (ONECAT_DSV41_DENSE_GEMV=x)"
+            depth,
+            kernel = if kernel_p { "m8p" } else { "m8x" },
+            "DeepSeek-V4.1 dense GEMV on (ONECAT_DSV41_DENSE_GEMV)"
         );
         Ok(Some(Self {
             ws_main,
@@ -87,6 +99,7 @@ impl DenseGemvX {
             ctr_shared,
             ctas,
             depth,
+            kernel_p,
         }))
     }
 }
@@ -204,7 +217,11 @@ impl DeepseekV41Rank {
             ctas: x.ctas,
             depth: x.depth,
         };
-        ops_linear::gemm_fp8_qpn8_m8x_sm70(sess, &desc, stream)
+        if x.kernel_p {
+            ops_linear::gemm_fp8_qpn8_m8p_sm70(sess, &desc, stream)
+        } else {
+            ops_linear::gemm_fp8_qpn8_m8x_sm70(sess, &desc, stream)
+        }
     }
 
     /// `linear_forward_fast` that first tries the opt-in m8x GEMV (one weight, one output).

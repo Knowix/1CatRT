@@ -84,6 +84,22 @@ pub fn gemm_fp8_qpn8_m8x_sm70(
     Ok(true)
 }
 
+/// Opt-in M = 1..8 FP8-QPN8 deep-prefetch GEMV (m8p, same desc as m8x). `Ok(false)`: the kernel does not cover this shape
+/// (`ONECAT_ERR_UNSUPPORTED`, nothing launched); the caller runs its usual path.
+#[inline]
+pub fn gemm_fp8_qpn8_m8p_sm70(
+    sess: &Session,
+    desc: &OnecatGemmFp8M8xDesc,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe { ffi::onecat_gemm_fp8_qpn8_m8p_sm70(sess.raw(), desc, stream) };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
+}
+
 #[inline]
 pub fn gemm_wna16(sess: &Session, desc: &OnecatGemmWna16Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_wna16(sess.raw(), desc, stream) })?;

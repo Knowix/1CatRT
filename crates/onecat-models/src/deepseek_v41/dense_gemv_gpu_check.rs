@@ -5,7 +5,11 @@
 //     shared gate_up + SiLU pair vs gemm + silu_and_mul), three repeats (tile counters reset), counters zero after;
 //   - microbench of both (back-to-back launches, no graph) for the ring depths 2 / 4 / 6 and grids 80 / 160.
 //
-// Opt-in (does nothing otherwise): `ONECAT_DENSE_GEMV_GPU=<device>`. Optional `ONECAT_DENSE_ITERS` (default
+// m8p (`onecat_gemm_fp8_qpn8_m8p_sm70`, `ONECAT_DENSE_GEMV_KERNELS` contains `p`, the default) gets the same bit
+// checks and its own timing variants. Timed loops rotate over weight copies (>= 24 MiB in all) so the 6 MiB L2
+// cannot keep a weight between launches (as in the engine, where every layer has its own weights).
+//
+// Opt-in (does nothing otherwise): `ONECAT_DENSE_GEMV_GPU=<device>`, `ONECAT_DENSE_GEMV_KERNELS` (`p`, `x`, `x,p`). Optional `ONECAT_DENSE_ITERS` (default
 // 200), `ONECAT_DENSE_GEMV_BLOCK` (block_n = block_k, default 32 = FP8_BLOCK32 dense store; 128 also valid),
 // `ONECAT_DENSE_GEMV_SHAPES` (comma list of shape names). Prints one TSV line per (shape, M, variant).
 
@@ -41,6 +45,12 @@ struct Shape {
 // TP4 per-rank shapes (hidden 5120): q_lora 1280, kv 512, 64 local heads x 128, idx 8 x 128,
 // wo_a 2 groups x 1024 over 4096, shared inter 576.
 const SHAPES: &[Shape] = &[
+    Shape {
+        name: "sh_gate_up",
+        kind: Kind::Single,
+        w_n: &[1152],
+        k: 5120,
+    },
     Shape {
         name: "qkv_fused",
         kind: Kind::Multi,
@@ -126,8 +136,9 @@ impl Rng {
 
 struct Bufs {
     x: DeviceBuffer,
-    codes: Vec<DeviceBuffer>,
-    scales: Vec<DeviceBuffer>,
+    /// [copy][weight]; copy 0 for the bit checks, all copies in rotation for timing.
+    codes: Vec<Vec<DeviceBuffer>>,
+    scales: Vec<Vec<DeviceBuffer>>,
     y_ref: DeviceBuffer,
     y_x: DeviceBuffer,
     tmp: DeviceBuffer,
@@ -164,12 +175,13 @@ fn run_ref(
     sess: &Session,
     s: &Shape,
     b: &Bufs,
+    copy: usize,
     m: i32,
     blk: i32,
     stream: OnecatStream,
 ) -> Result<()> {
-    let codes: Vec<*const c_void> = b.codes.iter().map(|c| c.as_ptr()).collect();
-    let scales: Vec<*const c_void> = b.scales.iter().map(|c| c.as_ptr()).collect();
+    let codes: Vec<*const c_void> = b.codes[copy].iter().map(|c| c.as_ptr()).collect();
+    let scales: Vec<*const c_void> = b.scales[copy].iter().map(|c| c.as_ptr()).collect();
     let single = |out: *mut c_void, n: i32| OnecatGemmFp8Desc {
         input: b.x.as_ptr(),
         weight_codes: codes[0],
@@ -243,14 +255,14 @@ fn run_x(
     sess: &Session,
     s: &Shape,
     b: &Bufs,
+    copy: usize,
     m: i32,
     blk: i32,
-    ctas: i32,
-    depth: i32,
+    (kernel_p, ctas, depth): (bool, i32, i32),
     stream: OnecatStream,
 ) -> Result<bool> {
-    let codes: Vec<*const c_void> = b.codes.iter().map(|c| c.as_ptr()).collect();
-    let scales: Vec<*const c_void> = b.scales.iter().map(|c| c.as_ptr()).collect();
+    let codes: Vec<*const c_void> = b.codes[copy].iter().map(|c| c.as_ptr()).collect();
+    let scales: Vec<*const c_void> = b.scales[copy].iter().map(|c| c.as_ptr()).collect();
     let outs = if s.kind == Kind::Multi {
         out_ptrs(s, &b.y_x, m)
     } else {
@@ -287,7 +299,11 @@ fn run_x(
         ctas,
         depth,
     };
-    ops_linear::gemm_fp8_qpn8_m8x_sm70(sess, &desc, stream)
+    if kernel_p {
+        ops_linear::gemm_fp8_qpn8_m8p_sm70(sess, &desc, stream)
+    } else {
+        ops_linear::gemm_fp8_qpn8_m8x_sm70(sess, &desc, stream)
+    }
 }
 
 fn read_y(y: &DeviceBuffer, elems: usize, stream: OnecatStream) -> Result<Vec<u16>> {
@@ -336,6 +352,7 @@ fn dsv41_dense_gemv_m8x_vs_default() -> Result<()> {
     let only: Option<Vec<String>> = std::env::var("ONECAT_DENSE_GEMV_SHAPES")
         .ok()
         .map(|v| v.split(',').map(str::to_string).collect());
+    let kernels = std::env::var("ONECAT_DENSE_GEMV_KERNELS").unwrap_or_else(|_| "p".to_string());
     let sess = Session::new(dev)?;
     let stream = sess.compute_stream();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -366,6 +383,34 @@ fn dsv41_dense_gemv_m8x_vs_default() -> Result<()> {
             codes.push(dc);
             scales.push(ds);
         }
+        // Weight copies for timing: >= 24 MiB in all (4x the L2), at most 8.
+        let copies = (24usize << 20).div_ceil(wbytes).clamp(1, 8);
+        let mut codes = vec![codes];
+        let mut scales = vec![scales];
+        for _ in 1..copies {
+            let mut cc = Vec::new();
+            let mut ss = Vec::new();
+            for (c0, s0) in codes[0].iter().zip(&scales[0]) {
+                let dc = sess.alloc_buffer(c0.len())?;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf(&dc),
+                    DevicePtr::from_buf(c0),
+                    c0.len(),
+                    stream,
+                )?;
+                let ds = sess.alloc_buffer(s0.len())?;
+                ops_mem::memcpy_d2d_async(
+                    DeviceMutPtr::from_buf(&ds),
+                    DevicePtr::from_buf(s0),
+                    s0.len(),
+                    stream,
+                )?;
+                cc.push(dc);
+                ss.push(ds);
+            }
+            codes.push(cc);
+            scales.push(ss);
+        }
         let n_tot = total_n(s) as usize;
         let d_x = sess.alloc_buffer(x.len() * 2)?;
         d_x.copy_from_host_slice(&x, stream)?;
@@ -385,54 +430,83 @@ fn dsv41_dense_gemv_m8x_vs_default() -> Result<()> {
         for m in 1..=8i32 {
             let elems = (m as usize) * out_cols(s) as usize;
             b.y_ref.memset(0, stream)?;
-            run_ref(&sess, s, &b, m, blk, stream)?;
+            run_ref(&sess, s, &b, 0, m, blk, stream)?;
             let want = read_y(&b.y_ref, elems, stream)?;
-            let mut mism = 0usize;
-            let mut covered = true;
-            for rep in 0..3 {
-                b.y_x.memset(0xFF, stream)?;
-                if !run_x(&sess, s, &b, m, blk, 0, 4, stream)? {
-                    covered = false;
-                    break;
-                }
-                let got = read_y(&b.y_x, elems, stream)?;
-                let d = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-                if d > 0 && rep == 0 {
-                    let i = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(0);
-                    eprintln!(
-                        "MISMATCH {} m={m}: {d}/{elems} first at {i}: got {:#06x} want {:#06x}",
-                        s.name, got[i], want[i]
-                    );
-                }
-                mism += d;
-            }
-            let mut ctr_h = vec![0u32; 4096];
-            ops_mem::memcpy_d2h_slice_async(&mut ctr_h, DevicePtr::from_buf(&b.ctr), stream)?;
-            ops_mem::stream_sync(stream)?;
-            let ctr_nonzero = ctr_h.iter().filter(|&&c| c != 0).count();
-            mismatches_total += mism + ctr_nonzero;
+            let mut rot = 0usize;
             let ref_us = time_us(&sess, iters, stream, || {
-                run_ref(&sess, s, &b, m, blk, stream)
+                rot += 1;
+                run_ref(&sess, s, &b, rot % copies, m, blk, stream)
             })?;
             let gbps = |us: f64| wbytes as f64 / us / 1e3;
             let mut line = format!(
-                "M8X\t{}\tm={m}\tn={n_tot}\tk={k}\tblk={blk}\tcovered={covered}\tbit_mismatch={mism}\t\
-                 ctr_nonzero={ctr_nonzero}\tref_us={ref_us:.2}\tref_GBps={:.0}",
+                "M8\t{}\tm={m}\tn={n_tot}\tk={k}\tblk={blk}\tcopies={copies}\tref_us={ref_us:.2}\tref_GBps={:.0}",
                 s.name,
                 gbps(ref_us)
             );
-            if covered {
-                for (ctas, depth) in [(160, 2), (160, 4), (160, 6), (80, 4)] {
+            for (tag, kernel_p, variants) in [
+                ("x", false, [(160, 2), (160, 4), (160, 6), (80, 4)]),
+                ("p", true, [(0, 2), (0, 4), (80, 4), (120, 4)]),
+            ] {
+                if !kernels.split(',').any(|k| k.trim() == tag) {
+                    continue;
+                }
+                // Bits: 3 repeats with the default knobs (x also checks its counters).
+                let mut mism = 0usize;
+                let mut covered = true;
+                for rep in 0..3 {
+                    b.y_x.memset(0xFF, stream)?;
+                    if !run_x(&sess, s, &b, 0, m, blk, (kernel_p, 0, 4), stream)? {
+                        covered = false;
+                        break;
+                    }
+                    let got = read_y(&b.y_x, elems, stream)?;
+                    let d = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+                    if d > 0 && rep == 0 {
+                        let i = got.iter().zip(&want).position(|(a, b)| a != b).unwrap_or(0);
+                        eprintln!(
+                            "MISMATCH {tag} {} m={m}: {d}/{elems} first at {i}: got {:#06x} want {:#06x}",
+                            s.name, got[i], want[i]
+                        );
+                    }
+                    mism += d;
+                }
+                let mut ctr_h = vec![0u32; 4096];
+                ops_mem::memcpy_d2h_slice_async(&mut ctr_h, DevicePtr::from_buf(&b.ctr), stream)?;
+                ops_mem::stream_sync(stream)?;
+                let ctr_nonzero = ctr_h.iter().filter(|&&c| c != 0).count();
+                mismatches_total += mism + ctr_nonzero;
+                line += &format!(
+                    "\t{tag}:covered={covered}/bit_mismatch={mism}/ctr_nonzero={ctr_nonzero}"
+                );
+                if !covered {
+                    continue;
+                }
+                for (ctas, depth) in variants {
+                    let mut rot = 0usize;
                     let us = time_us(&sess, iters, stream, || {
-                        run_x(&sess, s, &b, m, blk, ctas, depth, stream).map(|_| ())
+                        rot += 1;
+                        run_x(
+                            &sess,
+                            s,
+                            &b,
+                            rot % copies,
+                            m,
+                            blk,
+                            (kernel_p, ctas, depth),
+                            stream,
+                        )
+                        .map(|_| ())
                     })?;
-                    // Every variant must give the same bits (the grid and the ring depth only move work).
+                    // Every variant must give the same bits (grid and ring depth only move work).
+                    b.y_x.memset(0xFF, stream)?;
+                    run_x(&sess, s, &b, 0, m, blk, (kernel_p, ctas, depth), stream)?;
                     let got = read_y(&b.y_x, elems, stream)?;
                     let d = got.iter().zip(&want).filter(|(a, b)| a != b).count();
                     mismatches_total += d;
                     line += &format!(
-                        "\tx_c{ctas}_d{depth}_us={us:.2}/{:.0}GBps/mism={d}",
-                        gbps(us)
+                        "\t{tag}_c{ctas}_d{depth}_us={us:.2}/{:.0}GBps/{:.2}x/mism={d}",
+                        gbps(us),
+                        ref_us / us
                     );
                 }
             }
@@ -440,7 +514,7 @@ fn dsv41_dense_gemv_m8x_vs_default() -> Result<()> {
         }
     }
     if mismatches_total > 0 {
-        bail!("m8x: {mismatches_total} mismatching outputs / non-zero counters");
+        bail!("m8x/m8p: {mismatches_total} mismatching outputs / non-zero counters");
     }
     Ok(())
 }

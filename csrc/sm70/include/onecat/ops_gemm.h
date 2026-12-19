@@ -150,6 +150,14 @@ OnecatStatus onecat_gemm_fp8_qpn8_m8x_sm70(OnecatSession sess,
                                            const OnecatGemmFp8M8xDesc* desc,
                                            OnecatStream stream);
 
+// Opt-in M = 1..8 FP8-QPN8 GEMV "m8p": the default kernel's CTA layout (S slices of one 16-col tile per CTA,
+// shared-memory slice sum, no workspace / counters) with a deep per-thread load ring and a resident grid
+// that loops over tiles. Same desc (workspace, counters, silu_* ignored; silu_inter > 0 -> UNSUPPORTED).
+// Bit-identical to the default M <= 8 kernels; needs (K / 16) % S == 0. ctas <= 0: resident grid; depth 2 | 4.
+OnecatStatus onecat_gemm_fp8_qpn8_m8p_sm70(OnecatSession sess,
+                                           const OnecatGemmFp8M8xDesc* desc,
+                                           OnecatStream stream);
+
 // ---- Fast Quantization & Bounded INT8 LM-Head Helpers ----
 OnecatStatus onecat_fp16_absmax(const void* data, int64_t numel,
                                 float* dev_out_max, OnecatStream stream);
