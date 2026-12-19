@@ -147,7 +147,7 @@ while kill -0 $PID 2>/dev/null; do
       elif grep -aq 'hierarchical TP4 AR off' $LOG; then why="$why hierarchical path did not engage: $(grep -a -m1 'hierarchical TP4 AR off' $LOG);"
       elif [ ${t%.*} -gt 180 ]; then why="$why no hierarchical mode line after ${t}s;"; fi
     fi
-    ab=$(grep -aE 'hier_status [a-z]+ rank=[0-9]+ .*aborted=1|hierarchical TP4 all-reduce aborted' $LOG | head -1)
+    ab=$(grep -aE '^\[1cat-comm\] hier_status [a-z]+ rank=[0-9]+ .*aborted=1|hierarchical TP4 all-reduce aborted' $LOG | grep -av 'WATCHER KILL' | head -1)
     [ -n "$ab" ] && { hier_abort=1; why="$why HIER ABORT: $ab;"; }
     [ ${t%.*} -ge $CAP ] && { capkill=1; why="$why wall-time cap ${CAP}s of arm $ARM reached;"; }
   elif grep -aq 'TP=4 hierarchical switch-aware AR on' $LOG; then why="$why flat arm but the hierarchical path is on;"; fi
@@ -183,8 +183,9 @@ grep -aE 'DSV41 VRAM runtime' $LOG | grep -aE 'end of run' | while IFS= read -r 
 grep -aE '^(Prompt|Output|Tokens) +:' $LOG | while IFS= read -r l; do say "SUMMARY $l"; done
 if [ "$ARM" != flat ]; then
   say "SUMMARY hier arm $ARM ok=$hier_ok abort=$hier_abort capkill=$capkill cap=${CAP}s mode: $(grep -a -m1 'TP=4 hierarchical switch-aware AR on' $LOG)"
-  say "SUMMARY hier_status lines: start $(grep -ac 'hier_status start' $LOG), alive $(grep -ac 'hier_status alive' $LOG), end $(grep -ac 'hier_status end' $LOG), aborted=1 $(grep -ac 'hier_status.*aborted=1' $LOG)"
-  for r in 0 1 2 3; do l=$(grep -a "hier_status [a-z]* rank=$r " $LOG | tail -1); say "SUMMARY hier_status last rank $r: ${l:-none}"; done
+  HS='^\[1cat-comm\] hier_status'
+  say "SUMMARY hier_status lines: start $(grep -ac "$HS start" $LOG), alive $(grep -ac "$HS alive" $LOG), end $(grep -ac "$HS end" $LOG), aborted=1 $(grep -ac "$HS .*aborted=1" $LOG)"
+  for r in 0 1 2 3; do l=$(grep -a "$HS [a-z]* rank=$r " $LOG | tail -1); say "SUMMARY hier_status last rank $r: ${l:-none}"; done
 fi
 grep -a SUMMARY $LOG > $O/summary.txt
 [ -e $O/blocked ] && exit 99
