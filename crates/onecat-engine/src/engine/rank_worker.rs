@@ -106,7 +106,9 @@ pub(super) fn rank_worker_main(
     };
 
     let mut cmd_pacer = super::single_node_dispatch::WorkerCmdPacer::new(world_size > 1);
+    let mut hier_beat = std::time::Instant::now();
     while let Ok(cmd) = cmd_pacer.recv(&cmd_rx) {
+        ops_comm::hier_heartbeat(ctx.comm.as_ref(), rank, &mut hier_beat);
         match cmd {
             WorkerCmd::Adapter(update) => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);

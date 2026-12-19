@@ -203,6 +203,16 @@ pub fn hier_log(comm: Option<&Comm>, rank: usize, when: &str) {
     }
 }
 
+/// At most one "alive" hier_status line per 30 s (checked when a worker command
+/// arrives), so a run whose server is killed before the "end" line still shows
+/// the abort word close to its end.
+pub fn hier_heartbeat(comm: Option<&Comm>, rank: usize, last: &mut std::time::Instant) {
+    if last.elapsed() >= std::time::Duration::from_secs(30) {
+        *last = std::time::Instant::now();
+        hier_log(comm, rank, "alive");
+    }
+}
+
 #[inline]
 pub fn all_reduce(
     comm: &Comm,
