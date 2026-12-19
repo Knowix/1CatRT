@@ -17,6 +17,7 @@ use crate::blocks::{
     resolve_max_batch,
 };
 
+use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
@@ -96,16 +97,25 @@ impl DeepseekV41Rank {
             );
         }
 
+        // Dense projection store: empty for the official FP8 `.1cw` (everything resolves from the arena).
+        // EXL3 checkpoints (`ONECAT_EXL3_DIR`): the EXL3 loader dequantises every dense linear of this rank to
+        // FP16 and hands it to `DenseStore::insert_fp16` here, BEFORE the routed experts are loaded (VRAM peak);
+        // the store converts it to `ONECAT_DSV41_DENSE_FORMAT` (fp16 | fp8 | int8).
+        let dense_format = Dsv41DenseFormat::from_env()?;
+        let mut dense_store = DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS);
+        dense_store.finish(rank);
+        let dense = &dense_store;
+
         // Derive runtime dimensions directly from loaded arena weights.
         let first_lp = format!("layers.{start_layer}");
-        let wq_a_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.attn.wq_a"))?;
-        let wq_b_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.attn.wq_b"))?;
-        let wkv_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.attn.wkv"))?;
-        let wo_a_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.attn.wo_a"))?;
+        let wq_a_0 = dense.resolve(&arena, &format!("{first_lp}.attn.wq_a"))?;
+        let wq_b_0 = dense.resolve(&arena, &format!("{first_lp}.attn.wq_b"))?;
+        let wkv_0 = dense.resolve(&arena, &format!("{first_lp}.attn.wkv"))?;
+        let wo_a_0 = dense.resolve(&arena, &format!("{first_lp}.attn.wo_a"))?;
         let hc_fn_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.hc_attn_fn"))?;
         let gate_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.ffn.gate"))?;
         let sh_down_0 =
-            LinearWeight::resolve(&arena, &format!("{first_lp}.ffn.shared_experts.down_proj"))?;
+            dense.resolve(&arena, &format!("{first_lp}.ffn.shared_experts.down_proj"))?;
         // EXL3 checkpoints (`ONECAT_EXL3_DIR`) keep routed experts out of the .1cw arena.
         let w13_shape_0: Vec<i64> = arena
             .get_opt(&format!("{first_lp}.ffn.experts.w13.weight"))
@@ -127,6 +137,15 @@ impl DeepseekV41Rank {
             1
         };
         let o_lora_rank = (wo_a_out_dim / local_o_groups).max(1);
+        if let LinearWeight::Int8Qpn8 { block_rows, n, .. } = wo_a_0
+            && local_o_groups > 1
+            && block_rows != o_lora_rank
+        {
+            bail!(
+                "DeepseekV41Rank: INT8-QPN8 wo_a has scale blocks of {block_rows} rows (n={n}); grouped \
+                 wo_a needs one block per group of o_lora_rank={o_lora_rank} rows"
+            );
+        }
 
         let num_experts = gate_0.out_features();
         let top_k = if model_cfg.num_experts_per_tok > 0 {
@@ -240,6 +259,7 @@ impl DeepseekV41Rank {
         } = bind_stage_layers(
             sess,
             &arena,
+            dense,
             &model_cfg.sources.model_dir,
             start_layer,
             end_layer,
@@ -681,6 +701,7 @@ impl DeepseekV41Rank {
 
         Ok(Self {
             _arena: arena,
+            _dense_store: dense_store,
             rank,
             tp_size,
             dcp_size,

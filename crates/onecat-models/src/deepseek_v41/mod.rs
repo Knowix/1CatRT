@@ -14,6 +14,7 @@
 //   - Rank-0 IB NCCL PP4 boundary transfer + local NVLink P2P broadcast (supports both 8,12,12,8
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
+pub mod dense_fmt;
 mod dspark;
 mod dspark_load;
 mod engram;
@@ -34,6 +35,8 @@ mod types;
 mod verify;
 mod weights;
 
+#[cfg(test)]
+mod dense_gpu_check;
 #[cfg(test)]
 mod tests;
 
@@ -67,6 +70,8 @@ struct EngramChannel {
 
 pub struct DeepseekV41Rank {
     _arena: WeightArena,
+    /// Converted dense projections of non-FP8 checkpoints (kept alive; empty on the official path).
+    _dense_store: dense_fmt::DenseStore,
     rank: usize,
     tp_size: usize,
     dcp_size: usize,

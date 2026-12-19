@@ -5,6 +5,7 @@
 
 pub mod auto_pack;
 pub mod cache;
+pub mod dense_requant;
 pub mod format;
 pub mod gguf;
 pub mod gguf_dequant;
@@ -14,6 +15,7 @@ pub mod gguf_pack;
 mod hf_attn;
 mod hf_fp8;
 mod hf_linear;
+pub mod int8_qpn8;
 pub mod loader;
 mod loader_io;
 pub mod lora;
