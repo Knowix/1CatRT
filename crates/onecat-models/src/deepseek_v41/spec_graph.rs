@@ -35,6 +35,7 @@ use crate::{
 use super::DeepseekV41Rank;
 use super::dspark_exl3::dspark_commit_rows;
 use super::spec::{SpecCommit, SpecMode, build_verify_step};
+use super::spec_phase::Phase;
 use super::types::{DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH};
 
 pub const ENV_SPEC_GRAPHS: &str = "ONECAT_DSV41_SPEC_GRAPHS";
@@ -361,6 +362,7 @@ impl DeepseekV41Rank {
             }
         };
         let t0 = std::time::Instant::now();
+        self.spec_phase_start();
         let phys = self.spec_mut()?.slots.begin_round(round)?;
 
         // Draft graph: meta of the real sequences padded with dummy ones, drafts back to the host.
@@ -372,6 +374,7 @@ impl DeepseekV41Rank {
             stream,
             None,
         )?;
+        self.spec_phase(Phase::HostPre, true);
         graph_cache.launch(
             spec_graph_key(MTP_DRAFT_GRAPH_BASE, bucket, k, max_k),
             stream,
@@ -381,17 +384,23 @@ impl DeepseekV41Rank {
             .d_draft_out
             .copy_to_host_slice(&mut drafts, stream)?;
         ops_mem::stream_sync(stream)?;
+        self.spec_phase(Phase::Draft, true);
 
         // Verify graph: the step padded to `bucket * (K+1)` rows (Engram rows on the host).
         let step = build_verify_step(round, &drafts, &phys)?;
         self.vram_rt.before_step(step.num_tokens);
         self.prepare_verify_replay(sess, &step, bucket, k1, stream)?;
+        self.spec_phase(Phase::HostMid, true);
         graph_cache.launch(
             spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, k, max_k),
             stream,
         )?;
+        self.spec_phase_sync(stream)?;
+        self.spec_phase(Phase::VerifyFwd, true);
         self.snapshot_verify_c2_by_slot(&phys, k1, stream)?;
         let verify = self.spec_finish_verify(sess, comm, round, b * k1, stream)?;
+        self.spec_phase(Phase::Finish, true);
+        self.spec_phase_end(true);
 
         let spec = self.spec_mut()?;
         spec.stats.rounds += 1;
