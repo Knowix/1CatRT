@@ -7,9 +7,10 @@
 // (optb/dense: `DenseStore::insert_fp16`, which converts and frees it). Only one FP16 tensor is
 // alive at a time (largest: the lm_head shard, 0.62 GiB at TP2).
 //
-// Per chunk (whole had128 blocks along n, the job's full k): pread the trellis window, dequant on
-// the GPU with optb/m2's `onecat_dequant_exl3_to_fp16` (original basis, `[k, n_c]` FP16), copy it
-// back, transpose on the host to `[n_c, k]` and upload it as a contiguous run of destination rows.
+// Per chunk (whole had128 blocks along n, the whole blocks covering the job's k): pread the trellis
+// window, dequant on the GPU with optb/m2's `onecat_dequant_exl3_to_fp16` (original basis,
+// `[k, n_c]` FP16), copy it back, transpose on the host to `[n_c, k]`, keep the rank's sub-slice
+// (only when a TP4 slice cuts a had128 block) and upload it as a contiguous run of rows.
 // Host RAM per chunk <= `DENSE_CHUNK_ELEMS` x 4 B; device temps ~48 MiB, freed on return.
 //
 // Raw (non-EXL3) tensors (norms, router, `attn_sink`, `hc_*`, embedding) come from the aux `.1cw`
@@ -20,7 +21,7 @@ use std::ops::Range;
 
 use anyhow::{Context, Result, ensure};
 use onecat_exl3::dense::{
-    DENSE_CHUNK_ELEMS, dense_chunks, job_cols, read_fp16_range, read_trellis_window,
+    DENSE_CHUNK_ELEMS, dense_chunks, extract_kept, job_cols, read_fp16_range, read_trellis_window,
     transpose_kn_to_nk,
 };
 use onecat_exl3::exl3::Exl3Linear;
@@ -104,11 +105,14 @@ pub(super) fn for_each_exl3_dense_fp16(
     let d_svh = sess.alloc_buffer(max_n * 2)?;
     let d_out = sess.alloc_buffer(max_kn * 2)?;
     let d_scr = sess.alloc_buffer(max_kn * 4)?;
-    let (mut host_tr, mut host_kn, mut host_nk) = (Vec::new(), Vec::<u16>::new(), Vec::new());
+    let (mut host_tr, mut host_kn, mut host_nk, mut host_keep) =
+        (Vec::new(), Vec::<u16>::new(), Vec::new(), Vec::new());
     for (canon, rows, cols, parts) in plans {
         let buf = sess.alloc_buffer(rows * cols * 2)?;
         for (job, lin, chunks) in parts {
-            let suh = read_fp16_range(st, &lin.suh, job.k_range.start, job.k_range.len())?;
+            // Every chunk of a job spans the same covering k blocks.
+            let (k0, kc) = (chunks[0].k0(), chunks[0].k());
+            let suh = read_fp16_range(st, &lin.suh, k0, kc)?;
             ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&d_suh), &suh, stream)?;
             for c in &chunks {
                 let (k, n) = (c.k(), c.n());
@@ -138,12 +142,18 @@ pub(super) fn for_each_exl3_dense_fp16(
                 ops_mem::stream_sync(stream)?;
                 transpose_kn_to_nk(&host_kn, k, n, &mut host_nk);
                 ensure!(
-                    (c.dst_row + n) * cols * 2 <= buf.len() && k == cols,
+                    k == kc && c.keep_k == cols && (c.dst_row + c.keep_n) * cols * 2 <= buf.len(),
                     "{canon}: chunk {c:?} outside {rows}x{cols}"
                 );
+                let rows_out = if c.keeps_all() {
+                    &host_nk
+                } else {
+                    extract_kept(c, &host_nk, &mut host_keep);
+                    &host_keep
+                };
                 ops_mem::memcpy_h2d_slice_async(
                     DeviceMutPtr::from_buf_offset(&buf, c.dst_row * cols * 2),
-                    &host_nk,
+                    rows_out,
                     stream,
                 )?;
                 // Host vectors and device temps are reused by the next chunk.

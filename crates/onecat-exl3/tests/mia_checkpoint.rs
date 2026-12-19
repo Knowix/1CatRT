@@ -138,7 +138,7 @@ fn mia_metadata_inventory_and_budget() {
     // tensors they fill add up to the planner's FP16 dense + head bytes.
     for (title, topo) in [("PP2xTP2", Topology::pp2_tp2()), ("TP4", Topology::tp4())] {
         let rb16 = rank_weight_bytes(&st, &topo, DenseMode::Fp16, 384).unwrap();
-        let mut refused: BTreeMap<String, usize> = BTreeMap::new();
+        let mut partial = 0usize;
         for (s, ranks16) in rb16.iter().enumerate() {
             for (r, b16) in ranks16.iter().enumerate() {
                 let jobs = dense_jobs(&st, &topo, s, r).unwrap();
@@ -147,24 +147,11 @@ fn mia_metadata_inventory_and_budget() {
                 for j in &jobs {
                     let lin = &lins[&j.base];
                     canon.insert(j.canonical.clone(), (j.dst_rows, job_cols(j)));
-                    let ch = match dense_chunks(lin, j, DENSE_CHUNK_ELEMS) {
-                        Ok(ch) => ch,
-                        // TP4 cuts 2304-wide shared experts into 576 and the 129280-row head
-                        // into 32320 rows: neither is whole had128 blocks (TP2 is fine).
-                        Err(e) if title == "TP4" => {
-                            let kind = j.base.split('.').skip(2).collect::<Vec<_>>().join(".");
-                            *refused
-                                .entry(if kind.is_empty() {
-                                    j.base.clone()
-                                } else {
-                                    kind
-                                })
-                                .or_default() += 1;
-                            let _ = e;
-                            continue;
-                        }
-                        Err(e) => panic!("{title} stage {s} rank {r}: {e}"),
-                    };
+                    // TP4 cuts the 2304-wide shared experts into 576 and the head into 32320
+                    // rows: covering had128 windows, the rank keeps its sub-slice.
+                    let ch = dense_chunks(lin, j, DENSE_CHUNK_ELEMS)
+                        .unwrap_or_else(|e| panic!("{title} stage {s} rank {r}: {e}"));
+                    partial += ch.iter().filter(|c| !c.keeps_all()).count();
                     for c in &ch {
                         max_chunk = max_chunk.max(c.k() * c.n());
                         trellis += (c.win.tiles() * lin.tile_bytes()) as u64;
@@ -186,8 +173,8 @@ fn mia_metadata_inventory_and_budget() {
                 assert!(max_chunk <= DENSE_CHUNK_ELEMS);
             }
         }
-        println!("DENSE_HOOK {title} refused (not had128-aligned): {refused:?}");
-        assert_eq!(refused.is_empty(), title != "TP4");
+        println!("DENSE_HOOK {title} chunks keeping a sub-slice of a had128 window: {partial}");
+        assert_eq!(partial == 0, title != "TP4");
     }
 }
 

@@ -4,7 +4,8 @@
 // RAM plan. Weight bytes are exact (headers); runtime buffers are formulas (THEORETICAL).
 //
 //   dsv41_exl3_plan --exl3-dir /srv/models/.../mia-exl3 [--headers-dir DIR] [--layer-split 20,20]
-//                   [--tp 2] [--dense int8|fp8|fp16] [--engram-cache-bits 24]
+//                   [--tp 2] [--split inter|ep] [--dense int8|fp8|fp16] [--engram-cache-bits 24]
+//   TP4 (no PP): --layer-split 40 --tp 4 (split defaults to ep above TP2)
 //                   [--max-context 262144] [--max-step-tokens 2048] [--slots 8]
 //
 // `--headers-dir` (headers/<shard>.json + sizes.tsv + model.safetensors.index.json, as fetched by
@@ -18,7 +19,10 @@ use anyhow::{Context, Result, bail, ensure};
 use onecat_exl3::dense::{DENSE_CHUNK_ELEMS, dense_chunks, job_cols};
 use onecat_exl3::exl3::collect_linears;
 use onecat_exl3::expert_pack::{RankSlice, plan_layer};
-use onecat_exl3::plan::{DenseMode, ExpertSplit, Topology, dense_jobs, rank_weight_bytes};
+use onecat_exl3::plan::{
+    DenseMode, ExpertSplit, Topology, dense_jobs, layer_experts, place_experts_lpt,
+    rank_weight_bytes, whole_bytes,
+};
 use onecat_exl3::st::ShardedSafetensors;
 use serde_json::Value;
 
@@ -30,6 +34,7 @@ struct Args {
     headers_dir: Option<PathBuf>,
     layer_split: Vec<usize>,
     tp: usize,
+    split: ExpertSplit,
     dense: DenseMode,
     engram_cache_bits: u32,
     max_context: u64,
@@ -57,14 +62,23 @@ fn parse_args() -> Result<Args> {
         "fp16" => DenseMode::Fp16,
         other => bail!("--dense {other}: expected int8|fp8|fp16"),
     };
+    let tp: usize = get("tp", "2").parse()?;
+    let split = match kv.get("split").map(String::as_str) {
+        Some("inter") => ExpertSplit::Inter,
+        Some("ep") => ExpertSplit::ExpertParallel,
+        None if tp <= 2 => ExpertSplit::Inter,
+        None => ExpertSplit::ExpertParallel,
+        Some(other) => bail!("--split {other}: expected inter|ep"),
+    };
     Ok(Args {
+        split,
         exl3_dir: PathBuf::from(kv.get("exl3-dir").context("--exl3-dir is required")?),
         headers_dir: kv.get("headers-dir").map(PathBuf::from),
         layer_split: get("layer-split", "20,20")
             .split(',')
             .map(|s| s.trim().parse::<usize>())
             .collect::<std::result::Result<_, _>>()?,
-        tp: get("tp", "2").parse()?,
+        tp,
         dense,
         engram_cache_bits: get("engram-cache-bits", "24").parse()?,
         max_context: get("max-context", "262144").parse()?,
@@ -202,7 +216,7 @@ fn main() -> Result<()> {
         st.total_tensor_bytes()
     );
     let lins = collect_linears(&st)?;
-    let topo = Topology::new(&a.layer_split, a.tp, ExpertSplit::Inter)?;
+    let topo = Topology::new(&a.layer_split, a.tp, a.split)?;
     ensure!(
         topo.num_layers == cfg["num_hidden_layers"].as_u64().unwrap_or(40) as usize,
         "--layer-split must cover every layer"
@@ -210,8 +224,8 @@ fn main() -> Result<()> {
     let rb = rank_weight_bytes(&st, &topo, a.dense, num_experts)?;
 
     println!(
-        "\n## Per GPU (GiB; dense={:?}; weights exact from headers, runtime THEORETICAL)",
-        a.dense
+        "\n## Per GPU (GiB; dense={:?}; experts {:?}; weights exact from headers, runtime THEORETICAL)",
+        a.dense, a.split
     );
     println!(
         "| GPU | stage | layers | routed+tables | dense | raw | embed | lm_head | head copies | **weights** | KV | rings | act+ws | CUDA ctx | **total** | to 30 GiB |"
@@ -275,7 +289,7 @@ fn main() -> Result<()> {
                     RankSlice {
                         tp: a.tp,
                         rank: r,
-                        split: ExpertSplit::Inter,
+                        split: a.split,
                     },
                 )?;
                 routed += t.total_bytes();
@@ -292,6 +306,63 @@ fn main() -> Result<()> {
                 routed as f64 / GIB
             );
         }
+    }
+
+    if a.split == ExpertSplit::ExpertParallel {
+        println!(
+            "\n## Expert placement over {} ranks (whole experts; bytes = w1+w2+w3 trellis+suh+svh)",
+            a.tp
+        );
+        println!(
+            "| placement | GiB per rank (all layers) | max-min GiB | experts per rank per layer (min..max) | worst layer max/mean bytes |"
+        );
+        println!("|---|---|---|---|---|");
+        for name in ["lpt-bytes (used)", "by-id (contiguous ids)"] {
+            let mut tot = vec![0u64; a.tp];
+            let (mut cmin, mut cmax, mut worst) = (usize::MAX, 0usize, 0f64);
+            for stg in &topo.stages {
+                for l in stg.layers.clone() {
+                    let ex = layer_experts(&lins, l, num_experts)?;
+                    let bytes: Vec<u64> =
+                        ex.iter().map(|t| t.iter().map(whole_bytes).sum()).collect();
+                    let owner: Vec<usize> = if name.starts_with("lpt") {
+                        place_experts_lpt(&bytes, a.tp)
+                    } else {
+                        (0..bytes.len()).map(|e| e * a.tp / bytes.len()).collect()
+                    };
+                    let mut lb = vec![0u64; a.tp];
+                    let mut cnt = vec![0usize; a.tp];
+                    for (e, &r) in owner.iter().enumerate() {
+                        lb[r] += bytes[e];
+                        cnt[r] += 1;
+                    }
+                    for r in 0..a.tp {
+                        tot[r] += lb[r];
+                    }
+                    cmin = cmin.min(*cnt.iter().min().unwrap_or(&0));
+                    cmax = cmax.max(*cnt.iter().max().unwrap_or(&0));
+                    let mean = lb.iter().sum::<u64>() as f64 / a.tp as f64;
+                    worst = worst.max(*lb.iter().max().unwrap_or(&0) as f64 / mean.max(1.0));
+                }
+            }
+            let (mx, mn) = (
+                *tot.iter().max().unwrap_or(&0),
+                *tot.iter().min().unwrap_or(&0),
+            );
+            println!(
+                "| {name} | {} | {:.3} | {cmin}..{cmax} | {worst:.3} |",
+                tot.iter()
+                    .map(|b| format!("{:.3}", *b as f64 / GIB))
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+                (mx - mn) as f64 / GIB
+            );
+        }
+        println!(
+            "Per-token load depends on which experts the router picks (6 of {num_experts}); byte balance \
+             only evens the memory and the cost per picked expert. Popularity-balanced placement \
+             needs routing statistics (none yet)."
+        );
     }
 
     println!("\n## Host RAM per process (THEORETICAL)");

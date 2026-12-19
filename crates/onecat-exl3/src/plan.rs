@@ -282,6 +282,8 @@ pub fn rank_weight_bytes(
         let (k, n) = (lin.k as u64, lin.n as u64);
         let full = match dense {
             DenseMode::Fp16 => lin.fp16_bytes(),
+            // optb/dense keeps these FP16 under every re-quantised format (`effective_format`).
+            DenseMode::Fp8Block32 if keeps_fp16(&m.canonical) => lin.fp16_bytes(),
             DenseMode::Fp8Block32 => k * n + (k / 32) * (n / 32) * 4,
             DenseMode::Exl3 => whole_bytes(lin),
             DenseMode::Int8Qpn8 if m.canonical.contains(".engram.") => {
@@ -297,7 +299,8 @@ pub fn rank_weight_bytes(
         for r in &mut out[stage] {
             if m.role == Role::Head {
                 r.head += per_rank;
-                if dense == DenseMode::Int8Qpn8 {
+                // init.rs builds the copies from every FP16-resident head, whatever the format.
+                if dense != DenseMode::Exl3 {
                     r.head_copies += lm_head_copy_bytes(n / tpu, k);
                 }
             } else {

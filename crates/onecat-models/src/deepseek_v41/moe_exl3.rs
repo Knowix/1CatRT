@@ -4,8 +4,12 @@
 //
 // Modeled on PR #1939's moe_gguf.rs: `MoeWeights.exl3` carries the rank's experts; when set,
 // `run_moe_block` routes through `run_exl3_routed` instead of the MXFP4 paths, and the block's
-// existing FP32 all-reduce sums the partial outputs (TP "Inter": every rank holds a 1/tp slice of
-// each expert's intermediate).
+// existing FP32 all-reduce sums the partial outputs. Two splits:
+// - "Inter" (TP2): every rank holds a 1/tp slice of every expert's intermediate;
+// - "EP" (TP4, inter 576 is not whole had128 blocks): every rank holds whole experts (LPT by
+//   bytes, ~96 per layer). The router's global ids are copied into the head of the workspace and
+//   remapped in place to local ids (-1 = other rank, the kernel skips the slot) with the existing
+//   `onecat_remap_ids_i32`; non-local slots contribute 0 and the all-reduce adds the other ranks.
 //
 // No repack on disk: experts are `pread` from the shards; each rank keeps its tile window of every
 // expert in exllamav3's own tile order (what optb/m2's `onecat_moe_exl3_forward` reads), uploaded
@@ -23,6 +27,7 @@ use onecat_exl3::expert_pack::{
 };
 use onecat_exl3::plan::ExpertSplit;
 use onecat_exl3::st::ShardedSafetensors;
+use onecat_ops::lm_head as ops_lm_head;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeExl3Desc, OnecatStream, Session};
@@ -64,6 +69,8 @@ pub(super) struct Exl3MoeExperts {
     pub(super) kx2_2: DeviceBuffer,
     pub(super) tables: ExpertLayerTables,
     pub(super) ksplit: i32,
+    /// EP only: `[num_experts] i32` global -> local id (-1 = owned by another rank).
+    pub(super) g2l: Option<DeviceBuffer>,
 }
 
 impl Exl3MoeExperts {
@@ -76,6 +83,7 @@ impl Exl3MoeExperts {
             + self.kx2_13.len()
             + self.offs2.len()
             + self.kx2_2.len()
+            + self.g2l.as_ref().map_or(0, DeviceBuffer::len)
     }
 
     /// Descriptor for `num_tokens` tokens starting at token `t0` (pointers into the block buffers).
@@ -115,7 +123,8 @@ impl Exl3MoeExperts {
             workspace: ws.as_mut_ptr(),
             workspace_bytes: ws_bytes,
             num_tokens,
-            num_experts: self.tables.num_experts as i32,
+            // Local experts: the ids the kernel sees are local (EP remaps them first).
+            num_experts: self.tables.local_experts.len() as i32,
             top_k,
             hidden_size: h as i32,
             intermediate_size: self.tables.inter_local as i32,
@@ -194,12 +203,6 @@ pub(super) fn load_exl3_layer_experts(
     slice: RankSlice,
     stream: OnecatStream,
 ) -> Result<Exl3MoeExperts> {
-    // m2's kernel takes global expert ids and indexes the expert tables with them, so every
-    // expert must be local: Inter split only (EP would need an id remap before the launch).
-    ensure!(
-        slice.split == ExpertSplit::Inter,
-        "EXL3 routed experts: only the Inter split is wired (ONECAT_EXL3_EXPERT_SPLIT=inter, TP<=2)"
-    );
     let (tables, local) = plan_layer(st, lins, layer, num_experts, slice)
         .with_context(|| format!("EXL3 experts of layer {layer}"))?;
     let mut parts = BTreeMap::new();
@@ -225,7 +228,21 @@ pub(super) fn load_exl3_layer_experts(
             );
         }
     }
+    // The kernel indexes its tables with the ids it is given: with whole experts on each rank
+    // (EP) the router's global ids are remapped to local ones first.
+    let g2l = if tables.local_experts.len() < tables.num_experts {
+        ensure!(
+            slice.split == ExpertSplit::ExpertParallel,
+            "layer {layer}: {} of {} experts local without EP",
+            tables.local_experts.len(),
+            tables.num_experts
+        );
+        Some(upload(sess, &tables.global_to_local, stream)?)
+    } else {
+        None
+    };
     let ex = Exl3MoeExperts {
+        g2l,
         offs13: upload(sess, &tables.offs13_words, stream)?,
         kx2_13: upload(sess, &tables.kx2_13, stream)?,
         offs2: upload(sess, &tables.offs2_words, stream)?,
@@ -262,9 +279,24 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let hidden = DevicePtr::from_buf(&self.d_block_in);
-        let ids = DevicePtr::from_buf(&self.d_expert_ids);
+        let mut ids = DevicePtr::from_buf(&self.d_expert_ids);
         let weights = DevicePtr::from_buf(&self.d_expert_weights);
         let out = DeviceMutPtr::from_buf(&self.d_moe_out_fp32);
+        let (mut ws, mut ws_bytes) = (ws, ws_bytes);
+        if let Some(g2l) = &ex.g2l {
+            // EP: local ids in the first bytes of the workspace (graph-safe: D2D copy + remap).
+            let count = num_tokens as usize * top_k as usize;
+            let ids_bytes = (count * 4).div_ceil(256) * 256;
+            ensure!(
+                ws_bytes > ids_bytes,
+                "EXL3 MoE (EP): workspace {ws_bytes} B < local ids {ids_bytes} B"
+            );
+            ops_mem::memcpy_d2d_async(ws, ids, count * 4, stream)?;
+            ops_lm_head::remap_ids_i32(ws, DevicePtr::from_buf(g2l), count as i32, stream)?;
+            ids = ws.as_const();
+            ws = ws.byte_add(ids_bytes);
+            ws_bytes -= ids_bytes;
+        }
         // Bytes of one token's slots (host-only size query, no CUDA call).
         let per_tok = ops_moe::moe_exl3_workspace_size(
             &ex.desc(hidden, ids, weights, out, ws, 0, 0, 1, top_k),
