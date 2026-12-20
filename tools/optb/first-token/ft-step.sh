@@ -144,7 +144,10 @@ gcheck(){ local h m ab
       elif [ "$1" = exit ]; then g_mode=1; why="$why no gather mode line before the step exited;"
       elif [ "$1" -gt 180 ]; then g_mode=1; why="$why no gather mode line after ${1}s;"; fi
     fi
-    m=$(grep -aE "$GS" $LOG | grep -avE " mode=$GARM position=" | head -1)
+    # judge well-formed status entries only: the engine's READY banner can interleave into a status line (s8
+    # F8s-p01 / FP8-p19: "... rank=3 mode=p2p[1Cat-vLLM 2.0.0 READY] boot_s=..."); such a fragment carries no complete
+    # mode and is counted as unjudged in the summary (aborts are still caught by the aborted=1 / "aborted" greps below)
+    m=$(grep -aE "$GS" $LOG | grep -aE "$GS(.* )?mode=[a-z0-9_]+ position=[0-9]+" | grep -avE " mode=$GARM position=" | head -1)
     [ -n "$m" ] && { g_mode=1; why="$why hier_gather_status with a mode other than $GARM: $m;"; }
     ab=$(grep -aE "$GS.*aborted=1|hierarchical TP4 gather aborted" $LOG | grep -av 'WATCHER KILL' | head -1)
     [ -n "$ab" ] && { g_abort=1; why="$why GATHER ABORT: $ab;"; }
@@ -247,6 +250,8 @@ say "SUMMARY gather arm $GARM ok=$g_ok abort=$g_abort capkill=$g_cap modekill=$g
 GSS='^\[1cat-comm\] hier_gather_status'
 say "SUMMARY hier_gather_status lines: start $(grep -ac "$GSS start " $LOG), alive $(grep -ac "$GSS alive " $LOG), end $(grep -ac "$GSS end " $LOG), aborted=1 $(grep -aEc "$GSS .*aborted=1" $LOG)"
 for r in 0 1 2 3; do l=$(grep -aE "$GSS [a-z]+ rank=$r " $LOG | tail -1); say "SUMMARY hier_gather_status last rank $r: ${l:-none}"; done
+GWF='^\[1cat-comm\] hier_gather_status [a-z]+ rank=[0-9]+ (.* )?mode=[a-z0-9_]+ position=[0-9]+'
+say "SUMMARY hier_gather_status well-formed ranks $(grep -aE "$GWF" $LOG | grep -aoE ' rank=[0-9]+ ' | sort -u | wc -l) of 4, unjudged fragments $(grep -aE "$GSS [a-z]+ rank=[0-9]+ " $LOG | grep -avEc "$GWF")"
 grep -a SUMMARY $LOG > $O/summary.txt
 [ -e $O/blocked ] && exit 99
 [ $hier_abort = 1 ] && exit 95
