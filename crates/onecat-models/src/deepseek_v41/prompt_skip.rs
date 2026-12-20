@@ -79,6 +79,10 @@ pub fn prompt_chunk_skippable(
 pub(super) struct PromptSkip {
     on: bool,
     step: bool,
+    /// Evidence for the per-step log line: first position, rows and sequences of the noted step.
+    first_pos: i32,
+    rows: i32,
+    seqs: i32,
 }
 
 impl PromptSkip {
@@ -93,7 +97,10 @@ impl PromptSkip {
                 "DeepSeek-V4.1 long-prompt skip armed (ONECAT_DSV41_PROMPT_SKIP)"
             );
         }
-        Self { on, step: false }
+        Self {
+            on,
+            ..Self::default()
+        }
     }
 
     /// Re-evaluated on every eager prepare: the scheduler hint plus the model's own guards.
@@ -104,6 +111,9 @@ impl PromptSkip {
             && input.num_tokens > 0
             && input.max_q_len >= PROMPT_SKIP_MIN_Q_LEN
             && input.logit_token_indices.is_empty();
+        self.first_pos = input.positions.first().copied().unwrap_or(-1);
+        self.rows = input.num_tokens;
+        self.seqs = input.num_seqs;
     }
 
     /// Active for this forward (a graph capture has decode/verify dims, so a stale flag never cuts it).
@@ -159,6 +169,16 @@ impl DeepseekV41Rank {
             dims.max_blocks_per_seq,
             stream,
         )?;
+        // Evidence (CP-14 sec. 6): one rank-0 line per step that took the skip, after every model guard.
+        if self.rank == 0 {
+            tracing::info!(
+                first_pos = self.prompt_skip.first_pos,
+                rows = self.prompt_skip.rows,
+                seqs = self.prompt_skip.seqs,
+                cut_layer = DSV41_PROMPT_SKIP_CUT_LAYER,
+                "W16 prompt skip step: layer 20 KV only, layers 21-39 skipped"
+            );
+        }
         Ok(true)
     }
 }
