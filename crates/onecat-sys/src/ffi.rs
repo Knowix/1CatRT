@@ -7220,6 +7220,20 @@ unsafe extern "C" {
         cols: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_tensor_fp32_to_fp16_sat(
+        src_fp32: *const f32,
+        dst_fp16: *mut c_void,
+        count: usize,
+        sat_count: *mut u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_tensor_fp16_to_fp32_sat(
+        src_fp16: *const c_void,
+        dst_fp32: *mut f32,
+        count: usize,
+        sat_count: *mut u32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_spec_conv_prepare_pack(
         weight: *const c_void,
         dst_packed: *mut c_void,

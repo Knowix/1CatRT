@@ -450,6 +450,19 @@ OnecatStatus onecat_tensor_unpack_fp16_scaled_to_fp32(
     const void* src_fp16, const float* src_scales, float* dst_fp32,
     int32_t num_rows, int32_t cols, OnecatStream stream);
 
+// Saturating casts around an FP16-wire all-reduce (fp16_sat_cast.cu): clamp to
+// +-65,504 then RN to FP16; widen FP16 exactly, +-inf -> +-65,504. NaN passes.
+// `sat_count` (device u32, nullable) += number of saturated elements.
+OnecatStatus onecat_tensor_fp32_to_fp16_sat(const float* src_fp32,
+                                            void* dst_fp16, size_t count,
+                                            uint32_t* sat_count,
+                                            OnecatStream stream);
+
+OnecatStatus onecat_tensor_fp16_to_fp32_sat(const void* src_fp16,
+                                            float* dst_fp32, size_t count,
+                                            uint32_t* sat_count,
+                                            OnecatStream stream);
+
 // ---- Speculative Draft Fused Conv-Prepare, Gate-Up-SwiGLU & WMMA GEMM ----
 typedef struct OnecatSpecConvPrepareDesc {
   const void* input;

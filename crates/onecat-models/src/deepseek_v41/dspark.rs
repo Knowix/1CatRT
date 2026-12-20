@@ -332,6 +332,7 @@ impl DeepseekV41Rank {
                 t,
                 hidden_elems,
                 fuse_moe_ar,
+                false, // drafter: FP32 MoE sum always (W17 FP16 wire is target prefill only)
                 stream,
             )?;
 

@@ -307,6 +307,7 @@ impl DeepseekV41Rank {
                 num_tokens,
                 hidden_elems,
                 fuse_moe_ar,
+                self.moe_ar16.on_for_step(max_q_len),
                 stream,
             )?;
             // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
