@@ -1157,6 +1157,7 @@ impl ContinuousScheduler {
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
+            super::prompt_skip::log_snapshot_save(seq_id, end_len, dst_prefix_slot);
         }
     }
 

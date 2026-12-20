@@ -383,3 +383,107 @@ fn g_shape_reuses_the_split_in_both_arms() {
         "OFF: {off:?}"
     );
 }
+
+/// Records the `seq_id`, `rows` and `slot` fields of the CHECKPOINT-20 snapshot lines.
+#[derive(Default)]
+struct SnapshotLines(std::sync::Mutex<Vec<(String, u64, u64, i64)>>);
+
+#[derive(Default)]
+struct Fields {
+    msg: String,
+    seq_id: u64,
+    rows: u64,
+    slot: i64,
+}
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+        if f.name() == "message" {
+            self.msg = format!("{v:?}");
+        }
+    }
+    fn record_u64(&mut self, f: &tracing::field::Field, v: u64) {
+        match f.name() {
+            "seq_id" => self.seq_id = v,
+            "rows" => self.rows = v,
+            "slot" => self.slot = v as i64,
+            _ => {}
+        }
+    }
+    fn record_i64(&mut self, f: &tracing::field::Field, v: i64) {
+        if f.name() == "slot" {
+            self.slot = v;
+        }
+    }
+}
+
+impl tracing::Subscriber for SnapshotLines {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let mut f = Fields::default();
+        e.record(&mut f);
+        if f.msg.starts_with("W16 snapshot") {
+            self.0
+                .lock()
+                .unwrap()
+                .push((f.msg, f.seq_id, f.rows, f.slot));
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// CHECKPOINT-20: the save and restore lines name the sequence, so "B saved 2,992 and C restored it" is visible in a
+/// log. In the G shape with the skip on, the 2,992 save is planned by sequence 2 (A was refused) and sequence 3
+/// restores 2,992 rows from the same slot.
+#[test]
+fn snapshot_lines_name_the_saver_and_the_reader() {
+    let sub = std::sync::Arc::new(SnapshotLines::default());
+    // Callsite interest is global and cached at first use; a parallel test can register these two callsites while
+    // only the no-op dispatcher exists. Hitting both once inside this scope (seq_id 0, ignored below) registers them
+    // with this subscriber present, which makes the test independent of the test order.
+    tracing::subscriber::with_default(sub.clone(), || {
+        super::prompt_skip::log_snapshot_save(0, 0, -1);
+        super::prompt_skip::log_snapshot_restore(0, 0, Some((-1, 0)));
+        tracing::callsite::rebuild_interest_cache();
+        g_scenario(Some(KEEP))
+    });
+    let lines: Vec<_> = sub
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.1 != 0)
+        .cloned()
+        .collect();
+    let save = lines
+        .iter()
+        .find(|l| l.0 == "W16 snapshot save planned" && l.2 == 2_992)
+        .unwrap_or_else(|| panic!("no 2,992 save line: {lines:?}"));
+    assert_eq!(save.1, 2, "the saver is B: {lines:?}");
+    let restore = lines
+        .iter()
+        .find(|l| l.0 == "W16 snapshot restore")
+        .unwrap_or_else(|| panic!("no restore line: {lines:?}"));
+    assert_eq!(
+        (restore.1, restore.2, restore.3),
+        (3, 2_992, save.3),
+        "{lines:?}"
+    );
+}
