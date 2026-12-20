@@ -44,6 +44,11 @@ case $S in
   wrong_cap) on "pinned host RAM" 40960; sleep 60 ;;
   off_line) echo "[1cat-comm] hierarchical TP4 gather off (cross-switch P2P not available); flat path kept" >&2; sleep 60 ;;
   mode_mismatch) on "direct cross-switch P2P"; st start host; sleep 60 ;;
+  ready_split) on "direct cross-switch P2P"; for r in 0 1 2; do echo "[1cat-comm] hier_gather_status start rank=$r mode=p2p position=$r aborted=0" >&2; done
+    echo "[1cat-comm] hier_gather_status start rank=3 mode=p2p[1Cat-vLLM 2.0.0 READY] boot_s=4.666 total_ready_s=149.931" >&2
+    echo "[1cat-comm] hier_gather_status start rank=2 mode=[1Cat-vLLM 2.0.0 READY] boot_s=4.671" >&2; sleep 3; st end p2p ;;
+  ready_split_wrong) on "direct cross-switch P2P"; echo "[1cat-comm] hier_gather_status start rank=3 mode=p2p[1Cat-vLLM 2.0.0 READY] boot_s=4.666" >&2
+    st start host; sleep 60 ;;
   abort_status) on "direct cross-switch P2P"; st start p2p; sleep 2
     echo "[1cat-comm] hier_gather_status alive rank=2 mode=p2p position=2 aborted=1" >&2; sleep 60 ;;
   abort_error) on "pinned host RAM"; st start host; sleep 2
@@ -88,6 +93,8 @@ run_case p2p_gets_host  p2p  host_ok         97 20 -- 'wrong gather mode line: .
 run_case wrong_cap      host wrong_cap       97 20 -- 'wrong gather mode line: .*<= 40960 bytes/slice' &
 run_case off_line       p2p  off_line        97 20 -- 'gather path did not engage: .*cross-switch P2P not available' &
 run_case mode_mismatch  p2p  mode_mismatch   97 20 -- 'hier_gather_status with a mode other than p2p' &
+run_case ready_split    p2p  ready_split      0 20 -- 'gather OK' 'unjudged fragments 2' 'well-formed ranks 4 of 4' &
+run_case ready_split_wrong p2p ready_split_wrong 97 20 -- 'hier_gather_status with a mode other than p2p: .*mode=host position=' &
 run_case abort_status   p2p  abort_status    95 20 -- 'WATCHER KILL .*GATHER ABORT: .*rank=2 .*aborted=1' 'abort=1' 'aborted=1 1' &
 run_case abort_error    host abort_error     95 20 -- 'GATHER ABORT: Error: rank 1: hierarchical TP4 gather aborted' &
 run_case abort_at_exit  host abort_at_exit   95 20 -- 'GATHER ABORT: onecat: hierarchical TP4 gather aborted earlier' &
