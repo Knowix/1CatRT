@@ -199,6 +199,8 @@ static STEP: Mutex<Option<HashMap<usize, StepRows>>> = Mutex::new(None);
 /// prepare_step hook: keeps the first rows of the step's token ids and positions for this rank
 /// (only while a capture is armed).
 pub(super) fn note_step(rank: usize, token_ids: &[i32], positions: &[i32]) {
+    // W18 per-layer probe (layer_probe.rs) shares this hook; no-op unless ONECAT_DSV41_PROBE_DIR.
+    super::layer_probe::note_step(rank, token_ids, positions);
     if !any_armed() {
         return;
     }

@@ -25,7 +25,7 @@ use onecat_exl3::dense::{
     transpose_kn_to_nk,
 };
 use onecat_exl3::exl3::Exl3Linear;
-use onecat_exl3::plan::{DenseJob, dense_jobs_for_layers};
+use onecat_exl3::plan::{DenseJob, dense_jobs_for_layers_with};
 use onecat_exl3::st::ShardedSafetensors;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
@@ -46,7 +46,8 @@ pub(super) struct Exl3DenseStats {
 
 /// Dequantises every dense EXL3 linear of the stage holding `layers` (+ the head when
 /// `has_head`) for `rank` of `tp`, and calls `sink(canonical, rows, cols, fp16_buffer)` once per
-/// canonical tensor. Tensors for which `skip(canonical)` is true are not touched.
+/// canonical tensor. Tensors for which `skip(canonical)` is true are not touched; tensors for which
+/// `replicate(canonical)` is true are kept whole instead of TP-sliced (W18 no-DCP indexer).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn for_each_exl3_dense_fp16(
     sess: &Session,
@@ -57,10 +58,11 @@ pub(super) fn for_each_exl3_dense_fp16(
     tp: usize,
     rank: usize,
     stream: OnecatStream,
+    replicate: impl Fn(&str) -> bool,
     skip: impl Fn(&str) -> bool,
     sink: impl FnMut(&str, usize, usize, DeviceBuffer) -> Result<()>,
 ) -> Result<Exl3DenseStats> {
-    let jobs = dense_jobs_for_layers(lins, layers, has_head, tp, rank)?;
+    let jobs = dense_jobs_for_layers_with(lins, layers, has_head, tp, rank, replicate)?;
     for_each_exl3_dense_job_fp16(sess, st, lins, &jobs, rank, stream, skip, sink)
 }
 

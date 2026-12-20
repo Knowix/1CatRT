@@ -32,9 +32,7 @@ use super::types::{
     DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig, dsv41_engram_channel,
     dsv41_graph_max_kv_len, resolve_dsv41_prefix_snapshot_slots,
 };
-use super::weights::{
-    BoundStageLayers, StageKvTopology, bind_stage_layers, open_exl3_source, prepack_stage_weights,
-};
+use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::win_rings::{
     WinRings, kv_bytes_per_phys_block, kv_floor_for, ring_charged_bytes, usable_kv_blocks_for,
 };
@@ -64,6 +62,8 @@ impl DeepseekV41Rank {
         // Diagnostic captures (ONECAT_DSV41_*_DUMP_*) are eager only: refuse the load if one is armed
         // with CUDA graphs on, or if a value does not parse (auditor CHECKPOINT-6 1.1).
         super::diag_capture::check_at_load(plan.enable_cudagraph, rank)?;
+        // W18 per-layer probe (ONECAT_DSV41_PROBE_DIR): eager only, refused with graphs on.
+        super::layer_probe::check_at_load(plan.enable_cudagraph, rank)?;
         super::engram_peer::maybe_start_engram_peer_server();
         // W9 router-id log (ONECAT_DSV41_ROUTE_LOG_DIR): eager only, refused with graphs on.
         super::route_log::check_at_load(plan.enable_cudagraph, rank, tp_size)?;
@@ -155,7 +155,7 @@ impl DeepseekV41Rank {
                 "DeepSeek-V4.1 option X: official dense tensors loaded"
             );
         }
-        let exl3_src = open_exl3_source(tp_size)?;
+        let (exl3_src, nodcp) = super::nodcp::open_source(rank, tp_size, dcp_size)?; // W18 switch
         if let Some((st, lins, ..)) = exl3_src.as_ref() {
             // One FP16 tensor at a time -> `insert_fp16` converts and frees it (VRAM peak).
             // Skipped: `layers.{1,14}.engram.*` (Engram sidecar, optb/engram) and every prefix option X
@@ -172,6 +172,7 @@ impl DeepseekV41Rank {
                 tp_size,
                 rank,
                 load_stream,
+                |canonical| nodcp && onecat_exl3::plan::dsv41_nodcp_replicated(canonical),
                 |canonical| canonical.contains(".engram.") || store.borrow().contains(canonical),
                 |prefix, rows, cols, buf| {
                     store
@@ -376,6 +377,7 @@ impl DeepseekV41Rank {
             moe_inter_local,
             &engram_channels,
             exl3_src.as_ref(),
+            nodcp.then_some(model_cfg.sources.pack_dir.as_path()),
             &mut comp_cache_ratios,
             &mut kv_source_to_slot,
             stream,
@@ -793,7 +795,7 @@ impl DeepseekV41Rank {
         // DSpark reserve active: prefix slots leave one full context of KV, rings pooled (win_rings.rs).
         let ring_pooled = drafter_reserve.total() > 0;
         let bytes_per_phys_block = kv_bytes_per_phys_block(&comp_cache_ratios, block_size as usize);
-        let kv_floor = kv_floor_for(ring_pooled, plan, dcp_size, bytes_per_phys_block);
+        let kv_floor = kv_floor_for(ring_pooled || nodcp, plan, dcp_size, bytes_per_phys_block);
         let num_prefix_slots = prefix_snapshots_on as usize
             * resolve_dsv41_prefix_snapshot_slots(
                 plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
@@ -846,6 +848,7 @@ impl DeepseekV41Rank {
             plan.max_context,
             usable_kv_blocks as i32,
         )?;
+        super::nodcp::check_pool(rank, nodcp, usable_kv_blocks, block_size, plan.max_context)?;
         onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
         let dummy_kv_block = usable_kv_blocks as i32;
         let phys_usable_blocks = usable_kv_blocks / dcp_size;

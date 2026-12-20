@@ -71,7 +71,7 @@ pub(super) fn kv_bytes_per_phys_block(comp_cache_ratios: &[i32], block_size: usi
 }
 
 /// KV floor handed to the prefix-slot resolver: one full `max_context` when the DSpark reserve is
-/// active (`gate`), else 0 (default sizing unchanged).
+/// active or W18 no-DCP holds the whole KV per rank (`gate`), else 0 (default sizing unchanged).
 pub(super) fn kv_floor_for(
     gate: bool,
     plan: &SM70ExecutionPlan,

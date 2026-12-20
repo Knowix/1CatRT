@@ -266,6 +266,7 @@ impl DeepseekV41Rank {
             // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
             let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, num_tokens);
             let fused_ar_comm = fuse_ll_ar_mhc.then_some(comm).flatten();
+            self.probe_attn_in(layer, stream)?; // W18 probe, off unless ONECAT_DSV41_PROBE_DIR
             self.run_layer_attention(
                 sess,
                 comm,
@@ -281,6 +282,7 @@ impl DeepseekV41Rank {
                 &mut mode_a_compacted,
                 stream,
             )?;
+            self.probe_attn_out(layer, fuse_ll_ar_mhc, stream)?; // W18 probe (layer_probe.rs)
 
             // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
             self.run_mhc_transition(
@@ -311,6 +313,7 @@ impl DeepseekV41Rank {
             )?;
             // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
             self.maybe_dump_moe(layer, num_tokens, stream)?;
+            self.probe_moe(layer, fuse_moe_ar, stream)?; // W18 probe (layer_probe.rs)
 
             // W9 router-id log (diagnostic, off unless ONECAT_DSV41_ROUTE_LOG_DIR; route_log.rs).
             self.maybe_log_routes(layer.global_id, num_tokens, stream)?;

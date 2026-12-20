@@ -435,6 +435,27 @@ pub fn dense_jobs_for_layers(
     tp: usize,
     rank: usize,
 ) -> Result<Vec<DenseJob>> {
+    dense_jobs_for_layers_with(lins, layers, has_head, tp, rank, |_| false)
+}
+
+/// Canonical dense tensors a DeepSeek-V4.1 rank keeps whole when it runs without decode context
+/// parallelism at TP > 1 (W18, `ONECAT_DSV41_NODCP=1`): the indexer query projection, so every
+/// rank scores all 32 index heads locally (`weights_proj`, a raw tensor, is handled by the model).
+pub fn dsv41_nodcp_replicated(canonical: &str) -> bool {
+    canonical.ends_with(".attn.indexer.wq_b")
+}
+
+/// [`dense_jobs_for_layers`] where every canonical tensor for which `replicate` is true is kept
+/// whole (rule `Replicated`) instead of its checkpoint TP rule. Grouped tensors (`wo_a` slices) and
+/// the head are never replicated by this switch.
+pub fn dense_jobs_for_layers_with(
+    lins: &BTreeMap<String, Exl3Linear>,
+    layers: Range<usize>,
+    has_head: bool,
+    tp: usize,
+    rank: usize,
+    replicate: impl Fn(&str) -> bool,
+) -> Result<Vec<DenseJob>> {
     ensure!(rank < tp, "rank {rank} >= tp {tp}");
     let mut jobs = Vec::new();
     // wo_a: groups split across ranks (Col on the stacked [o_groups*o_rank, k] tensor).
@@ -452,7 +473,13 @@ pub fn dense_jobs_for_layers(
     for (base, lin) in lins {
         let m = map_linear(base)?;
         let (rule, group) = match m.role {
-            Role::LayerDense { layer, rule, group } if layers.contains(&layer) => (rule, group),
+            Role::LayerDense { layer, rule, group } if layers.contains(&layer) => {
+                if group.is_none() && replicate(&m.canonical) {
+                    (TpRule::Replicated, None)
+                } else {
+                    (rule, group)
+                }
+            }
             Role::Head if has_head => (TpRule::Col, None),
             _ => continue,
         };
@@ -527,6 +554,81 @@ mod tests {
         }
         let (mx, mn) = (*load.iter().max().unwrap(), *load.iter().min().unwrap());
         assert!(mx - mn <= 1100, "{load:?}");
+    }
+
+    fn fake_lin(base: &str, k: usize, n: usize) -> Exl3Linear {
+        let t = |suf: &str| crate::st::StTensor {
+            name: format!("{base}.{suf}"),
+            dtype: crate::st::StDtype::F16,
+            shape: vec![1],
+            shard: 0,
+            offset: 0,
+            nbytes: 2,
+        };
+        Exl3Linear {
+            base: base.to_string(),
+            k,
+            n,
+            k_x2: 10,
+            trellis: t("trellis"),
+            suh: t("suh"),
+            svh: t("svh"),
+            mul1: None,
+        }
+    }
+
+    /// W18: the indexer query projection is whole on every rank under the replicate predicate, every
+    /// other tensor keeps its TP rule, and the default entry point is unchanged.
+    #[test]
+    fn nodcp_replicates_only_the_indexer_wq_b() {
+        let mut lins = BTreeMap::new();
+        for (base, k, n) in [
+            ("layers.2.attn.indexer.wq_b", 1280, 4096),
+            ("layers.2.attn.wq_b", 1280, 32768),
+            ("layers.2.attn.wo_b", 8192, 5120),
+            ("layers.2.attn.indexer.wk", 5120, 128),
+        ] {
+            lins.insert(base.to_string(), fake_lin(base, k, n));
+        }
+        for rank in 0..4 {
+            let plain = dense_jobs_for_layers(&lins, 0..40, false, 4, rank).unwrap();
+            let rep =
+                dense_jobs_for_layers_with(&lins, 0..40, false, 4, rank, dsv41_nodcp_replicated)
+                    .unwrap();
+            assert_eq!(plain.len(), rep.len());
+            for (p, r) in plain.iter().zip(&rep) {
+                assert_eq!(p.base, r.base);
+                if p.base == "layers.2.attn.indexer.wq_b" {
+                    assert_eq!(p.rule, TpRule::Col);
+                    assert_eq!(p.n_range, rank * 1024..(rank + 1) * 1024);
+                    assert_eq!(p.dst_rows, 1024);
+                    assert_eq!(r.rule, TpRule::Replicated);
+                    assert_eq!(r.n_range, 0..4096);
+                    assert_eq!(r.k_range, 0..1280);
+                    assert_eq!(r.dst_rows, 4096);
+                    assert_eq!(r.dst_row0, 0);
+                } else {
+                    assert_eq!(p, r, "{} must keep its TP rule", p.base);
+                }
+            }
+            // The whole tensor is the concatenation of the four rank slices, in rank order.
+            let slices: Vec<_> = (0..4)
+                .map(|q| {
+                    dense_jobs_for_layers(&lins, 0..40, false, 4, q)
+                        .unwrap()
+                        .into_iter()
+                        .find(|j| j.base == "layers.2.attn.indexer.wq_b")
+                        .unwrap()
+                        .n_range
+                })
+                .collect();
+            assert_eq!(slices.first().unwrap().start, 0);
+            assert!(slices.windows(2).all(|w| w[0].end == w[1].start));
+            assert_eq!(slices.last().unwrap().end, 4096);
+        }
+        assert!(dsv41_nodcp_replicated("layers.36.attn.indexer.wq_b"));
+        assert!(!dsv41_nodcp_replicated("layers.36.attn.wq_b"));
+        assert!(!dsv41_nodcp_replicated("layers.36.attn.indexer.wk"));
     }
 
     #[test]
