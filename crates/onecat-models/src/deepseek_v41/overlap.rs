@@ -421,7 +421,8 @@ mod tests {
     #[test]
     fn non_plain_steps_are_refused() {
         let base = chunk(512, 512);
-        let cases: [(&str, fn(&mut StepInput)); 6] = [
+        type Edit = fn(&mut StepInput);
+        let cases: [(&str, Edit); 6] = [
             ("decode", |s| s.is_pure_decode = true),
             ("positions", |s| s.positions[100] += 1),
             ("vision", |s| s.token_ids[7] = DSV41_IMAGE_TOKEN_ID),
