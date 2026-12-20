@@ -46,6 +46,19 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
     Ok(())
 }
 
+/// FP32-output `gemm_fp16` with every row-count-dependent choice made for `plan_m` rows (W13 OV-1, N6);
+/// `plan_m <= 0` is `gemm_fp16`.
+#[inline]
+pub fn gemm_fp16_planned(
+    sess: &Session,
+    desc: &OnecatGemmFp16Desc,
+    plan_m: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_planned(sess.raw(), desc, plan_m, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_nvfp4(sess.raw(), desc, stream) })?;

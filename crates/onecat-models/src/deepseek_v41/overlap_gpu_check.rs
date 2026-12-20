@@ -12,8 +12,10 @@
 // Kernels:
 //   FP8 QPN8: dense_linear_ex fused q/kv, gemm_fp8 wq_b, wo_a group, wo_b, shared gate_up / down (plan_m)
 //   FP16 cuBLASLt (batch-invariant algo): indexer wq_b, indexer wk, compressor wkv (ratio 1)
-//   FP16 -> FP32 cublasGemmEx (heuristic, CHECKPOINT-17 follow-up N6): router gate, compressor wkv / wgate
-//     (ratio 2), indexer weights_proj
+//   FP16 -> FP32 N6 GEMMs (cublasGemmEx heuristic / tiny-N split-K follow M): router gate, compressor wkv /
+//     wgate (ratio 2), indexer weights_proj. Reference = today's `gemm_fp16`; split = `gemm_fp16_planned`
+//     (plan_m = chunk rows); open point 1 (`op1_diff`) = `gemm_fp16_planned` at the chunk's own rows vs today's
+//     call, 0 bytes required; control = the split without a plan (must differ on some N6 case).
 //   mHC: mixes, transition (FP32 and FP16 block input), collapse_norm, expand; router top-k (sqrtsoftplus)
 // Not covered here (engine-level, OV-1b): DCP attention and the indexer score / top-k (paged caches).
 // cuBLASLt algo / tile / split-K: run with CUBLASLT_LOG_LEVEL=5 CUBLASLT_LOG_FILE=<path> and read the trace.
@@ -182,7 +184,14 @@ struct Case {
 
 impl Case {
     fn planned(&self) -> bool {
-        matches!(self.kind, Kind::Fp8 { .. } | Kind::Fp8Multi { .. })
+        matches!(
+            self.kind,
+            Kind::Fp8 { .. } | Kind::Fp8Multi { .. } | Kind::Fp16Out32 { .. }
+        )
+    }
+
+    fn n6(&self) -> bool {
+        matches!(self.kind, Kind::Fp16Out32 { .. })
     }
 
     fn reset(&self, stream: OnecatStream) -> Result<()> {
@@ -215,7 +224,15 @@ impl Case {
     #[allow(clippy::too_many_lines)]
     fn launch(&self, cx: &Ctx, r0: usize, m: usize, plan: usize) -> Result<()> {
         let (sess, stream) = (&cx.sess, cx.stream);
-        let (mi, pm) = (m as i32, if plan > m { plan as i32 } else { 0 });
+        // plan == m only for the N6 open-point-1 run (planned path at the chunk's own rows).
+        let (mi, pm) = (
+            m as i32,
+            if plan >= m && plan > 0 {
+                plan as i32
+            } else {
+                0
+            },
+        );
         let ws = (cx.ws.as_mut_ptr(), cx.ws.len());
         let x = |i: usize| self.ins[i].at(r0);
         let o = |i: usize| self.outs[i].at_mut(r0);
@@ -261,7 +278,7 @@ impl Case {
                     stream,
                 )?;
             }
-            Kind::Fp16Out32 { w, n, alpha } => ops_linear::gemm_fp16(
+            Kind::Fp16Out32 { w, n, alpha } => ops_linear::gemm_fp16_planned(
                 sess,
                 &OnecatGemmFp16Desc {
                     a: x(0).as_ptr(),
@@ -276,6 +293,7 @@ impl Case {
                     out_fp32: true,
                     accumulate_fp32: true,
                 },
+                pm,
                 stream,
             )?,
             Kind::MhcMixes { fn_w, scale, base } => ops_mhc::hc_mixes_split80_fp32(
@@ -647,7 +665,7 @@ fn ov1a_microbatch_split_bytes() -> Result<()> {
     } else {
         "full_first"
     };
-    let (mut pinned_bad, mut fp8_control_seen) = (0usize, false);
+    let (mut pinned_bad, mut fp8_control_seen, mut n6_control_seen) = (0usize, false, false);
     for c in &cases {
         if only
             .as_ref()
@@ -690,32 +708,47 @@ fn ov1a_microbatch_split_bytes() -> Result<()> {
                 }
                 c.read(n, cx.stream)?
             };
+            // Open point 1 (N6): the planned path at the chunk's own rows must give today's bytes.
+            let op1 = if c.n6() {
+                c.reset(cx.stream)?;
+                c.launch(&cx, 0, n, n)?;
+                let p = c.read(n, cx.stream)?;
+                Some(diff(&want, &p).0)
+            } else {
+                None
+            };
             let (d1, first) = diff(&want, &pinned);
             let (d2, _) = diff(&want, &pinned2);
             let (d3, _) = diff(&want, &full2);
             let (dc, _) = diff(&want, &control);
-            pinned_bad += d1 + d2 + d3;
-            fp8_control_seen |= c.planned() && dc > 0;
+            pinned_bad += d1 + d2 + d3 + op1.unwrap_or(0);
+            fp8_control_seen |= c.class.starts_with("fp8") && dc > 0;
+            n6_control_seen |= c.n6() && dc > 0;
             let unwritten = want.chunks(4).filter(|w| *w == [0xFF; 4]).count();
             println!(
                 "OV1A\t{}\tclass={}\tn={n}\tsplit={a}+{}\torder={order}\tbytes={}\tpinned_diff={d1}\t\
-                 pinned_rep_diff={d2}\tfull_rep_diff={d3}\tcontrol_diff={dc}\tref_ff_words={unwritten}{}",
+                 pinned_rep_diff={d2}\tfull_rep_diff={d3}\tcontrol_diff={dc}\top1_diff={}\tref_ff_words={unwritten}{}",
                 c.name,
                 c.class,
                 n - a,
                 want.len(),
+                op1.map_or_else(|| "-".to_string(), |d| d.to_string()),
                 first.map_or(String::new(), |i| format!("\tfirst_diff_byte={i}")),
             );
         }
     }
     println!(
-        "OV1A_SUMMARY\torder={order}\tpinned_bad_bytes={pinned_bad}\tfp8_control_differs={fp8_control_seen}"
+        "OV1A_SUMMARY\torder={order}\tpinned_bad_bytes={pinned_bad}\tfp8_control_differs={fp8_control_seen}\t\
+         n6_control_differs={n6_control_seen}"
     );
     if pinned_bad > 0 {
         bail!("OV-1a: {pinned_bad} differing bytes with the row plan");
     }
-    if only.is_none() && !fp8_control_seen {
-        bail!("OV-1a: the unpinned control never differed (the check cannot see a missing plan)");
+    if only.is_none() && !(fp8_control_seen && n6_control_seen) {
+        bail!(
+            "OV-1a: an unpinned control never differed (fp8 {fp8_control_seen}, n6 {n6_control_seen}): \
+             the check cannot see a missing plan"
+        );
     }
     Ok(())
 }

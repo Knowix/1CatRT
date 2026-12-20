@@ -32,6 +32,16 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               const OnecatGemmFp16Desc* desc,
                               OnecatStream stream);
 
+// W13 OV-1 (N6): FP32-output onecat_gemm_fp16 whose row-count-dependent
+// choices (tiny-N route / split-K; the cuBLASLt algo cublasGemmEx's heuristic
+// picks) are made for plan_m rows while m rows are computed, so a row range of
+// a plan_m-row step gets the full step's bytes. plan_m <= 0 = onecat_gemm_fp16.
+// Needs out_fp32, no bias, m <= plan_m; an algo that does not fit m returns
+// ONECAT_ERR_UNSUPPORTED (no fallback).
+OnecatStatus onecat_gemm_fp16_planned(OnecatSession sess,
+                                      const OnecatGemmFp16Desc* desc,
+                                      int32_t plan_m, OnecatStream stream);
+
 typedef struct OnecatGemmNvfp4Desc {
   const void* input;         // [M, K] FP16
   const void* weight_codes;  // Packed NVFP4 (layout specified below)

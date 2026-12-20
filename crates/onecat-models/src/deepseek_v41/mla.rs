@@ -53,7 +53,7 @@ impl DeepseekV41Rank {
                 out_fp32: true,
                 accumulate_fp32: true,
             };
-            ops_linear::gemm_fp16(sess, &wkv_desc, stream)?;
+            self.gemm_n6(sess, &wkv_desc, stream)?;
             let wgate_w = comp
                 .wgate_weight
                 .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires wgate"))?;
@@ -70,7 +70,7 @@ impl DeepseekV41Rank {
                 out_fp32: true,
                 accumulate_fp32: true,
             };
-            ops_linear::gemm_fp16(sess, &wgate_desc, stream)?;
+            self.gemm_n6(sess, &wgate_desc, stream)?;
             let c2_slot = comp
                 .c2_state_slot
                 .ok_or_else(|| anyhow::anyhow!("ratio-2 compressor requires C2 state"))?;

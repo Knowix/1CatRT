@@ -14,8 +14,9 @@ use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
 use onecat_ops::comm_list as ops_comm_list;
+use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{Comm, OnecatStream, Session};
+use onecat_ops::{Comm, OnecatGemmFp16Desc, OnecatStream, Session};
 use tracing::{debug, info, warn};
 
 use crate::{ForwardOutcome, GraphCaptureDims, StepCancelContext, StepInput};
@@ -152,6 +153,22 @@ fn plain_prefill(input: &StepInput) -> std::result::Result<(), &'static str> {
 }
 
 impl DeepseekV41Rank {
+    /// CHECKPOINT-17 N6: the FP16 -> FP32 GEMMs whose kernel choice follows M (router gate, ratio-2 compressor
+    /// `wkv` / `wgate`, indexer `weights_proj`: `cublasGemmEx`'s heuristic or the tiny-N split-K). Inside a split
+    /// (`ov.plan_rows` > m) every choice is made for the chunk's rows; otherwise today's call.
+    pub(super) fn gemm_n6(
+        &self,
+        sess: &Session,
+        desc: &OnecatGemmFp16Desc,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.ov.plan_rows > desc.m {
+            ops_linear::gemm_fp16_planned(sess, desc, self.ov.plan_rows, stream)
+        } else {
+            ops_linear::gemm_fp16(sess, desc, stream)
+        }
+    }
+
     /// `prepare_step` entry for physical steps: today's prepare, or sub-step A of an eligible split.
     pub(super) fn ov_prepare_step(
         &mut self,

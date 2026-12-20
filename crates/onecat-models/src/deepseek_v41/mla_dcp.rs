@@ -7,7 +7,6 @@ use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::linear as ops_linear;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatMlaDcpCombineDesc,
@@ -194,7 +193,7 @@ impl DeepseekV41Rank {
             out_fp32: true,
             accumulate_fp32: true,
         };
-        ops_linear::gemm_fp16(sess, &wp_desc, stream)?;
+        self.gemm_n6(sess, &wp_desc, stream)?;
 
         let mut row_start = 0usize;
         while row_start < total {

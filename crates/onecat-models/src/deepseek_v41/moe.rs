@@ -5,7 +5,6 @@ use std::ptr;
 
 use anyhow::Result;
 use onecat_ops::comm as ops_comm;
-use onecat_ops::linear as ops_linear;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::moe as ops_moe;
@@ -266,7 +265,7 @@ impl DeepseekV41Rank {
                 out_fp32: true,
                 accumulate_fp32: true,
             };
-            ops_linear::gemm_fp16(sess, &gate_desc, stream)?;
+            self.gemm_n6(sess, &gate_desc, stream)?;
 
             if use_bias_vl && let Some(bias_vl) = moe.gate_bias_vl {
                 for &(run_start, run_len, is_img) in &self.step_image_runs {
