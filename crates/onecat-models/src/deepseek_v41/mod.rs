@@ -48,6 +48,7 @@ mod spec;
 mod spec_graph;
 mod spec_phase;
 mod spec_prefetch;
+mod spec_relax;
 mod spec_window;
 mod stage_graph;
 mod types;

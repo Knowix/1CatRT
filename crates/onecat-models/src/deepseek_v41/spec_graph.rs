@@ -424,7 +424,7 @@ impl DeepseekV41Rank {
         self.spec_phase_sync(stream)?;
         self.spec_phase(Phase::VerifyFwd, true);
         self.snapshot_verify_c2_by_slot(&phys, w1, stream)?;
-        let verify = self.spec_finish_verify(sess, comm, v_round, b * w1, stream)?;
+        let verify = self.spec_finish_verify(sess, comm, v_round, v_drafts, b * w1, stream)?;
         self.spec_phase(Phase::Finish, true);
         self.spec_phase_end(true);
         // Back to K drafts / K + 1 rows: pads never match, so the engine accepts at most `w`.

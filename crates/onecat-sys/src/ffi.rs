@@ -8028,6 +8028,15 @@ unsafe extern "C" {
         conf_out: *mut f32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_relax_stats_fp16(
+        logits: *const c_void,
+        draft_ids: *const i32,
+        out: *mut f32,
+        num_rows: i32,
+        local_vocab: i32,
+        vocab_offset: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_spec_markov_multi_step_bf16(
         desc: *const OnecatSpecMarkovDesc,
         stream: OnecatStream,

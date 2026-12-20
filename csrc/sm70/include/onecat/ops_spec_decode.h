@@ -212,6 +212,14 @@ OnecatStatus onecat_spec_markov_step_local_argmax_lse_bf16(
 OnecatStatus onecat_spec_markov_pick_global_argmax_conf(
     const OnecatSpecMarkovDesc* desc, float* conf_out, OnecatStream stream);
 
+// optb/w21-relax (ONECAT_DSV41_SPEC_RELAX): per-row stats of a vocab shard
+// [num_rows, local_vocab] FP16 for the relaxed acceptance rules: out[row * 8 + i] =
+// (top1 logit, top1 global id bits, top2 logit, top2 id bits, sum exp(l - m),
+//  sum exp(l - m) * (l - m), draft logit or -inf, 0), m = top1 logit. draft_ids may be null.
+OnecatStatus onecat_spec_relax_stats_fp16(const void* logits, const int32_t* draft_ids,
+                                          float* out, int32_t num_rows, int32_t local_vocab,
+                                          int32_t vocab_offset, OnecatStream stream);
+
 // Single-launch 80-CTA persistent multi-step Markov transition + inline
 // 1-hop NVLink P2P-LL top-1 argmax (CUDA-Graph safe, lmem == 0).
 OnecatStatus onecat_spec_markov_multi_step_bf16(

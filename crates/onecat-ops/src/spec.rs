@@ -311,6 +311,33 @@ pub fn spec_markov_pick_global_argmax_conf(
     Ok(())
 }
 
+/// optb/w21-relax (`ONECAT_DSV41_SPEC_RELAX`): per-row statistics of a vocab shard
+/// `[num_rows, local_vocab]` FP16 into `out` (`[num_rows, 8]` FP32): top-1 / top-2 (logit, global
+/// id bits), sum exp(l - m), sum exp(l - m) * (l - m), the draft's logit (or -inf), 0.
+#[inline]
+pub fn spec_relax_stats_fp16(
+    logits: DevicePtr,
+    draft_ids: DevicePtr,
+    out: DeviceMutPtr,
+    num_rows: i32,
+    local_vocab: i32,
+    vocab_offset: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_relax_stats_fp16(
+            logits.as_ptr(),
+            draft_ids.as_typed_ptr::<i32>(),
+            out.as_typed_mut_ptr::<f32>(),
+            num_rows,
+            local_vocab,
+            vocab_offset,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn spec_markov_multi_step_bf16(
     desc: &OnecatSpecMarkovDesc,

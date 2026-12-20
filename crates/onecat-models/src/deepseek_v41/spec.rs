@@ -37,8 +37,8 @@ use super::DeepseekV41Rank;
 use super::spec_graph::{ENV_SPEC_GRAPHS, SpecGraphState, parse_spec_graphs};
 use super::spec_phase::{ENV_SPEC_PHASES, Phase, PhaseTimer};
 use super::spec_prefetch::{ENV_SPEC_ENGRAM_PREFETCH, parse_engram_prefetch};
-use super::spec_window::SpecWindow;
 use super::types::{DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K};
+use super::{spec_relax::SpecRelax, spec_window::SpecWindow};
 
 pub const ENV_SPEC: &str = "ONECAT_DSV41_SPEC";
 pub const ENV_SPEC_K: &str = "ONECAT_DSV41_SPEC_K";
@@ -470,6 +470,7 @@ pub struct Dsv41Spec {
     pub engram_prefetch: bool,
     /// `ONECAT_DSV41_SPEC_CONF` / `_WINDOW` (`spec_window.rs`); off by default.
     pub window: SpecWindow,
+    pub relax: SpecRelax, // ONECAT_DSV41_SPEC_RELAX (spec_relax.rs), lossy; off by default
 }
 
 impl Dsv41Spec {
@@ -553,6 +554,7 @@ impl Dsv41Spec {
             );
         }
         Ok(Some(Self {
+            relax: SpecRelax::build(&get, &cfg, rank)?,
             cfg,
             max_batch,
             slots,
@@ -706,7 +708,7 @@ impl DeepseekV41Rank {
         let k1 = k + 1;
         self.snapshot_verify_c2_by_slot(&phys, k1, stream)?;
 
-        let verify = self.spec_finish_verify(sess, comm, round, b * k1, stream)?;
+        let verify = self.spec_finish_verify(sess, comm, round, &drafts, b * k1, stream)?;
         self.spec_phase(Phase::Finish, false);
         self.spec_phase_end(false);
         let spec = self.spec_mut()?;
@@ -722,6 +724,7 @@ impl DeepseekV41Rank {
         sess: &Session,
         comm: Option<&Comm>,
         round: &MtpRoundInput,
+        drafts: &[i32],
         n: usize,
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
@@ -735,10 +738,7 @@ impl DeepseekV41Rank {
             false,
             stream,
         )?;
-        let mut verify = vec![0i32; n];
-        self.lm_head
-            .d_verify_tokens
-            .copy_to_host_slice(&mut verify, stream)?;
+        let verify = self.spec_verify_tokens(sess, comm, round, drafts, n, stream)?;
         if round.materialize_logits {
             // Exact FP16 logits of every row for the engine's rejection sampler (non-greedy).
             self.lm_head.project_logits_only(
