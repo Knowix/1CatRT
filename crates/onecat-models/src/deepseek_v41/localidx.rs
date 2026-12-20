@@ -70,6 +70,18 @@ impl LocalIdx {
         if !on {
             return Ok(s);
         }
+        // DCP 1 (W18 ONECAT_DSV41_NODCP=1, or TP 1): every rank holds the whole index-key cache, so there
+        // are no other shards to mirror and lever 3 is off too (localkv.rs): logged, not refused.
+        if dcp_size == 1 {
+            info!(
+                dcp_rank,
+                "{LOCALIDX_ENV}={} ignored with dcp_size 1 (whole indexer on every rank)",
+                v.trim()
+            );
+            s.on = false;
+            s.long = false;
+            return Ok(s);
+        }
         if !localkv.on || localkv.cap_blocks == 0 || dcp_size != 4 {
             bail!("{LOCALIDX_ENV}=1 needs ONECAT_PREFILL_LOCALKV=1 (dcp_size 4, a shadow)");
         }
