@@ -72,6 +72,24 @@ enum class PcMode : int32_t { OFF = 0, HOST = 1, PAIR = 2 };
 enum PcOp : int32_t { kPcAllGather = 0, kPcAllToAll = 1, kPcAllReduceF32 = 2, kPcAllReduceF16 = 3 };
 enum PcLink : int32_t { kPcLinkPair = 0, kPcLinkCross = 1 };
 
+// Protocol section (also seen by PC_PROTOCOL_ONLY users: CTest, bench_prefill_comm).
+// Op mask of ONECAT_PREFILL_COMM_OPS: all_gather, all_to_all, fp16 all_reduce,
+// fp32 all_reduce.
+// "ar" = both all_reduce bits (kPcOpAr), "ar16" / "ar32" one of them.
+inline constexpr uint32_t kPcOpAg = 1u, kPcOpA2a = 2u, kPcOpAr16 = 4u, kPcOpAr32 = 8u;
+inline constexpr uint32_t kPcOpAr = kPcOpAr16 | kPcOpAr32;
+inline constexpr uint32_t kPcOpAll = kPcOpAg | kPcOpA2a | kPcOpAr;
+
+// Mask bit of a PcOp (0 for an unknown op): used by the all_reduce hook and the
+// harness route rule.
+inline constexpr uint32_t pc_op_bit(int op) noexcept {
+  return op == kPcAllGather ? kPcOpAg
+         : op == kPcAllToAll ? kPcOpA2a
+         : op == kPcAllReduceF16 ? kPcOpAr16
+         : op == kPcAllReduceF32 ? kPcOpAr32
+                                  : 0u;
+}
+
 // Per-rank kernel arguments (pointers valid in that rank's device context).
 struct PcArgs {
   const void* in;
@@ -374,13 +392,6 @@ PC_HD void pc_run_block(C& c, const PcArgs& a, int b) {
 
 namespace onecat::comm {
 
-// Op mask of ONECAT_PREFILL_COMM_OPS: all_gather, all_to_all, fp16 all_reduce,
-// fp32 all_reduce.
-// "ar" = both all_reduce bits (kPcOpAr), "ar16" / "ar32" one of them.
-inline constexpr uint32_t kPcOpAg = 1u, kPcOpA2a = 2u, kPcOpAr16 = 4u, kPcOpAr32 = 8u;
-inline constexpr uint32_t kPcOpAr = kPcOpAr16 | kPcOpAr32;
-inline constexpr uint32_t kPcOpAll = kPcOpAg | kPcOpA2a | kPcOpAr;
-
 struct PrefillCommState {
   PcMode mode = PcMode::OFF;
   size_t piece = kPcPieceDefault;
@@ -420,15 +431,6 @@ struct P2PGroup;
 // ONECAT_HIER_TP4_DENY (M1 deny list) turns it off. Never fails the group.
 void prefill_comm_setup(P2PGroup& g);
 bool pc_parse_ops(const std::string& s, uint32_t* ops) noexcept;
-// Mask bit of a PcOp (0 for an unknown op): used by the all_reduce hook and the
-// harness route rule.
-inline constexpr uint32_t pc_op_bit(int op) noexcept {
-  return op == kPcAllGather ? kPcOpAg
-         : op == kPcAllToAll ? kPcOpA2a
-         : op == kPcAllReduceF16 ? kPcOpAr16
-         : op == kPcAllReduceF32 ? kPcOpAr32
-                                  : 0u;
-}
 bool pc_parse_piece(const std::string& s, size_t* piece) noexcept;
 bool pc_parse_slots(const std::string& s, size_t piece, int32_t* slots) noexcept;
 bool pc_parse_max_bytes(const std::string& s, size_t* max_bytes) noexcept;

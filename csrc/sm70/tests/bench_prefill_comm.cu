@@ -44,7 +44,10 @@
 #include "onecat/types.h"
 #include "runtime/internal.hpp"
 
+#include <string>
+
 namespace onecat::comm {  // internal lib1cat_sm70 symbols
+bool pc_parse_ops(const std::string& s, uint32_t* ops) noexcept;
 bool prefill_comm_fits(int op, uint64_t n, size_t elem_bytes) noexcept;
 OnecatStatus prefill_bulk_all_gather(OnecatComm comm, const void* send, void* recv,
                                      size_t slice_bytes, OnecatStream stream);
