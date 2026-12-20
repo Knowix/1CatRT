@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1CatRT optb/w17-fp16sum — CPU tests of the W17 switch and of the FP16-wire MoE sum numerics, plus an
+// 1CatRT optb/w17-fp16sum — CPU tests of the W17 switch (off / prefill / all) and of the FP16-wire MoE sum numerics, plus an
 // opt-in one-GPU check of the two cast kernels (`ONECAT_MOE_AR16_GPU=<device>`; skipped otherwise).
 //
 // CPU reference of the engine pipeline (moe_ar16.rs R1 -> R2 -> W) for one element over the ranks'
@@ -13,7 +13,9 @@ use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{DeviceMutPtr, DevicePtr, Session};
 use onecat_weights::gguf_dequant::{f16_to_f32, f32_to_f16};
 
-use super::moe_ar16::{ENV_MOE_AR16, MOE_AR16_MIN_Q_LEN, MoeAr16, parse_switch, step_is_prefill};
+use super::moe_ar16::{
+    Ar16Mode, ENV_MOE_AR16, MOE_AR16_MIN_Q_LEN, MoeAr16, parse_mode, parse_switch, step_is_prefill,
+};
 
 /// Largest finite FP16 value; partials and sums saturate here (fp16_sat_cast.cu kFp16Max).
 const FP16_MAX: f32 = 65_504.0;
@@ -88,25 +90,29 @@ impl Rng {
 #[test]
 fn switch_parses_like_the_other_dsv41_flags() {
     for (v, want) in [
-        (None, false),
-        (Some(""), false),
-        (Some("0"), false),
-        (Some("off"), false),
+        (None, Ar16Mode::Off),
+        (Some(""), Ar16Mode::Off),
+        (Some("0"), Ar16Mode::Off),
+        (Some("off"), Ar16Mode::Off),
+        (Some("1"), Ar16Mode::Prefill),
+        (Some(" on "), Ar16Mode::Prefill),
+        (Some("prefill"), Ar16Mode::Prefill),
+        (Some("all"), Ar16Mode::All),
     ] {
-        assert_eq!(parse_switch(ENV_MOE_AR16, v).unwrap(), want, "{v:?}");
+        assert_eq!(parse_mode(v).unwrap(), want, "{v:?}");
     }
-    for v in ["1", "on", " 1 "] {
-        assert!(parse_switch(ENV_MOE_AR16, Some(v)).unwrap(), "{v}");
+    for v in ["2", "true", "fp16", "decode"] {
+        assert!(parse_mode(Some(v)).is_err(), "{v}");
     }
-    for v in ["2", "true", "fp16"] {
-        assert!(parse_switch(ENV_MOE_AR16, Some(v)).is_err(), "{v}");
-    }
+    assert!(parse_switch(ENV_MOE_AR16, Some("1")).unwrap());
+    assert!(!parse_switch(ENV_MOE_AR16, None).unwrap());
+    assert!(parse_switch(ENV_MOE_AR16, Some("all")).is_err());
 }
 
 #[test]
 fn only_prefill_steps_use_the_fp16_wire() {
     assert_eq!(MOE_AR16_MIN_Q_LEN, 16);
-    let on = MoeAr16::for_test(true, 4);
+    let on = MoeAr16::for_test(Ar16Mode::Prefill, 4);
     // decode (1), MTP / DSpark verify (2..=5), short steps up to 16: FP32 sum unchanged.
     for q in [0, 1, 2, 3, 4, 5, 8, 16] {
         assert!(!step_is_prefill(q) && !on.on_for_step(q), "max_q_len {q}");
@@ -115,10 +121,13 @@ fn only_prefill_steps_use_the_fp16_wire() {
     for q in [17, 64, 420, 512, 2048] {
         assert!(on.on_for_step(q), "max_q_len {q}");
     }
-    // flag off, or one rank (no all-reduce): never.
-    for q in [1, 17, 512] {
-        assert!(!MoeAr16::for_test(false, 4).on_for_step(q));
-        assert!(!MoeAr16::for_test(true, 1).on_for_step(q));
+    // diagnostic `all`: every step; flag off, or one rank (no all-reduce): never.
+    let all = MoeAr16::for_test(Ar16Mode::All, 4);
+    for q in [1, 5, 17, 512] {
+        assert!(all.on_for_step(q));
+        assert!(!MoeAr16::for_test(Ar16Mode::Off, 4).on_for_step(q));
+        assert!(!MoeAr16::for_test(Ar16Mode::Prefill, 1).on_for_step(q));
+        assert!(!MoeAr16::for_test(Ar16Mode::All, 1).on_for_step(q));
     }
 }
 
