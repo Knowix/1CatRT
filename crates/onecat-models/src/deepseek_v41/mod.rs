@@ -25,6 +25,7 @@ mod dspark_reserve;
 mod embed_vp;
 mod engram;
 mod engram_dump;
+mod engram_full;
 mod engram_host;
 mod engram_io;
 mod engram_late;
@@ -253,6 +254,7 @@ pub struct DeepseekV41Rank {
     d_engram_emb: DeviceBuffer,      // [max_tokens, 6144] FP16
     d_engram_local: DeviceBuffer,    // [max_tokens, 6400] FP16
     d_engram_gathered: DeviceBuffer, // [tp_size, engram_gather_chunk_rows, 6400] FP16
+    d_engram_full: DeviceBuffer,     // ENGRAM_FULL: [tp_size, max_step_tokens, 6400] FP16 or empty
 
     // PP4 contiguous send/recv, double-buffered [2] async IB ring, & export staging buffers
     d_pp_recv: DeviceBuffer,

@@ -21,6 +21,7 @@ use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::engram_dump;
+use super::engram_full::{engram_full_active, engram_full_assemble, engram_full_slot};
 use super::engram_host::wait_engram_ticket_and_upload;
 use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, EngramRowCodec};
 use onecat_weights::{SafetensorsSource, SourceDtype, WeightSource};
@@ -35,6 +36,8 @@ pub(super) struct EngramGpuWeights {
     pub(super) wkv_scales_fp32: DeviceBuffer, // [local_cols/32, 192] FP32
     pub(super) local_cols: i32,               // 5*H / tp_size (TP2 12800, TP4 6400)
     pub(super) wkv_qpn8: bool,
+    /// `ONECAT_DSV41_ENGRAM_FULL=1` only: every rank's wkv slice by owning rank (`None` here), else empty.
+    pub(super) peers: Vec<Option<EngramGpuWeights>>,
 }
 
 /// Width of one Engram wkv input row: 24 heads x 256.
@@ -178,6 +181,7 @@ pub(super) fn load_engram_gpu_weights(
         wkv_scales_fp32: upload(sess, &h.wkv_scales, stream)?,
         local_cols: h.local_cols as i32,
         wkv_qpn8: false,
+        peers: Vec::new(),
     })
 }
 
@@ -396,6 +400,24 @@ impl DeepseekV41Rank {
             num_tokens,
             stream,
         )?;
+        // ONECAT_DSV41_ENGRAM_FULL=1 (prefill-sized steps): compute the other ranks' slices here.
+        let lc = engram.local_cols as usize;
+        let full_on = engram_full_active(
+            &engram.peers,
+            &self.d_engram_full,
+            self.tp_size,
+            lc,
+            num_tokens as usize,
+        );
+        if full_on {
+            for (s, peer) in engram.peers.iter().enumerate() {
+                if let Some(peer) = peer {
+                    let out = engram_full_slot(&self.d_engram_full, s, self.tp_size, lc);
+                    let emb = DevicePtr::from_buf(&self.d_engram_emb);
+                    engram_wkv_gemm(sess, peer, emb, out, &self.d_workspace, num_tokens, stream)?;
+                }
+            }
+        }
         // V9c-s in-situ dump (diagnostic): None unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set; see engram_dump.rs.
         let dump = RefCell::new(engram_dump::try_arm(
             self.rank,
@@ -451,14 +473,22 @@ impl DeepseekV41Rank {
                     } else {
                         &self.d_engram_gathered
                     };
-                    ops_comm::all_gather(
-                        require_comm(comm, "DeepSeek-V4.1 Engram all_gather")?,
-                        local_ptr,
-                        DeviceMutPtr::from_buf(dst_buf),
-                        rows * local_cols,
-                        OnecatDtype::ONECAT_DTYPE_FP16,
-                        stream,
-                    )?;
+                    if full_on {
+                        let (own, full) = (&self.d_engram_local, &self.d_engram_full);
+                        let (r, tp) = (self.rank, self.tp_size);
+                        engram_full_assemble(
+                            own, full, dst_buf, r, tp, local_cols, start, rows, stream,
+                        )?;
+                    } else {
+                        ops_comm::all_gather(
+                            require_comm(comm, "DeepSeek-V4.1 Engram all_gather")?,
+                            local_ptr,
+                            DeviceMutPtr::from_buf(dst_buf),
+                            rows * local_cols,
+                            OnecatDtype::ONECAT_DTYPE_FP16,
+                            stream,
+                        )?;
+                    }
                     DevicePtr::from_buf(dst_buf)
                 } else {
                     local_ptr
@@ -466,10 +496,11 @@ impl DeepseekV41Rank {
                 if start == 0
                     && let Some(d) = dump.borrow_mut().as_mut()
                 {
-                    let how = match (self.tp_size > 1, use_ws_gather) {
-                        (false, _) => "local (TP1)",
-                        (true, true) => "all_gather into d_workspace",
-                        (true, false) => "all_gather into d_engram_gathered",
+                    let how = match (self.tp_size > 1, use_ws_gather, full_on) {
+                        (false, _, _) => "local (TP1)",
+                        (true, _, true) => "ENGRAM_FULL local GEMMs + device copies",
+                        (true, true, false) => "all_gather into d_workspace",
+                        (true, false, false) => "all_gather into d_engram_gathered",
                     };
                     d.capture_kv(gathered_ptr, rows, local_cols, how, stream)?;
                 }

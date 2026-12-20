@@ -25,6 +25,7 @@ use onecat_exl3::st::ShardedSafetensors;
 use super::EngramChannel;
 use super::dense_fmt::DenseStore;
 use super::engram::{engram_prepack_wkv_qpn8, load_engram_gpu_weights};
+use super::engram_full::load_engram_peers;
 use super::moe_exl3::load_exl3_layer_experts;
 use super::types::{
     CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
@@ -293,18 +294,33 @@ pub(super) fn bind_stage_layers(
             .find(|(_, c)| c.layer == l)
         {
             let host = &channel.host;
-            Some(load_engram_gpu_weights(
+            let (path, codec, bias, hs) =
+                (&host.small_path, host.codec, host.row_bias, hidden_size);
+            let mut w = load_engram_gpu_weights(
                 sess,
-                &host.small_path,
+                path,
                 l,
                 ch,
-                host.codec,
-                host.row_bias,
+                codec,
+                bias,
                 rank,
                 tp_size,
-                hidden_size as usize,
+                hs as usize,
                 stream,
-            )?)
+            )?;
+            w.peers = load_engram_peers(
+                sess,
+                path,
+                l,
+                ch,
+                codec,
+                bias,
+                rank,
+                tp_size,
+                hs as usize,
+                stream,
+            )?;
+            Some(w)
         } else {
             None
         };
@@ -540,10 +556,13 @@ pub(super) fn prepack_stage_weights(
                 qpn8_prepacked_count += 1;
             }
         }
-        if let Some(engram) = &mut layer.engram
-            && engram_prepack_wkv_qpn8(engram, d_workspace, stream)?
-        {
-            qpn8_prepacked_count += 1;
+        if let Some(engram) = &mut layer.engram {
+            qpn8_prepacked_count +=
+                usize::from(engram_prepack_wkv_qpn8(engram, d_workspace, stream)?);
+            for peer in engram.peers.iter_mut().flatten() {
+                qpn8_prepacked_count +=
+                    usize::from(engram_prepack_wkv_qpn8(peer, d_workspace, stream)?);
+            }
         }
         if layer.moe.qpn_prepacked {
             ops_moe::moe_mxfp4_qpn_prepack(
