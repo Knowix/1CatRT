@@ -5,7 +5,7 @@
 // AER snapshots (lab-notes/optb/prefill-comm/SAFETY-RUN.md). MODE pair is a P2P run:
 // it needs the auditor's go (checkpoint 8, section 2, condition 5) first.
 //
-// usage: bench_prefill_comm MODE KIND N ITERS CHECK NEG [INPLACE] [MAXSEC] [BUSY]
+// usage: bench_prefill_comm MODE KIND N ITERS CHECK NEG [INPLACE] [MAXSEC] [BUSY] [PRIO]
 //   MODE  flat | host | pair  (flat: bulk path off, flat collectives only)
 //   KIND  ag | a2a : every call all_gather / all_to_all, N bytes per slice
 //         ar32 | ar16 : every call all_reduce FP32 / FP16, N elements
@@ -44,6 +44,8 @@
 //         tensor-core work of a 256-row micro-batch), mem = a 1 GiB read stream (the weight
 //         reads of a micro-batch's MoE). The load is first timed alone for ~1 s, then beside
 //         the comm replays; both per-launch times are reported (busy slowdown).
+//   PRIO  hi (default) | eq: with BUSY given, eq creates the comm stream at default priority,
+//         the same as the busy stream (tests whether the priority causes the busy slowdown)
 // exit: 0 ok, 4 mode not active, 5 wrong data or route, 6 timeout/abort, 7 negative
 //       control not detected, 9 new uncorrectable AER, 2 bad args, 3 CUDA/API error
 #define PC_PROTOCOL_ONLY 1
@@ -272,7 +274,8 @@ int main(int argc, char** argv) {
   const int inplace = argc > 7 ? std::atoi(argv[7]) : 0;
   const double maxsec = argc > 8 ? std::atof(argv[8]) : 0.0;
   const std::string busy = argc > 9 ? argv[9] : "";
-  const bool hi_prio = !busy.empty();
+  const std::string prio = argc > 10 ? argv[10] : "hi";
+  const bool hi_prio = !busy.empty() && prio == "hi";
   const bool busy_on = busy == "gemm" || busy == "mem";
   const bool bulk = mode == "host" || mode == "pair";
 
@@ -352,6 +355,7 @@ int main(int argc, char** argv) {
     plan_ok = false;
   }
   if (!busy.empty() && !busy_on && busy != "none") plan_ok = false;
+  if (prio != "hi" && prio != "eq") plan_ok = false;
   if (busy_on && (check || mode != "flat")) plan_ok = false;
   const int K = (int)plan.size();
   if (!plan_ok || iters <= 0 || neg < 0 || neg > 2 || (neg && !check && neg != 2) ||
@@ -432,9 +436,9 @@ int main(int argc, char** argv) {
   long n_bulk = 0;
   for (const Call& c : plan) n_bulk += bulk && bulk_route(c, max_bytes, ops);
   std::printf("# mode=%s piece=%d slots=%d max_bytes=%zu kind=%s K=%d (bulk-routed %ld) inplace=%d "
-              "check=%d neg=%d ops=0x%x\n",
+              "check=%d neg=%d ops=0x%x busy=%s comm_prio=%s\n",
               mode.c_str(), piece, slots, max_bytes, kind.c_str(), K, n_bulk, inplace, check, neg,
-              ops);
+              ops, busy.empty() ? "-" : busy.c_str(), hi_prio ? "high" : "default");
 
   if (neg == 2) {  // ---- timeout / sticky-abort test (no graphs) ----
     const Call c{kPcAllGather, 3 * 65536, 0, 0};
