@@ -16,6 +16,7 @@
 
 #include "../common/sm70_weight_loaders.cuh"
 #include "nvfp4_common.cuh"
+#include "gemm_dispatch_plan.h"
 
 namespace onecat::sm70::dense_detail {
 
@@ -1327,14 +1328,7 @@ __global__ __launch_bounds__((BM / 16) * 64,
   }
 }
 
-// Optimal BM selection for zero-padding on key decode/spec batches:
-//   M <= 64             -> BM = 64 (gy=1, 0% pad at C=8 DFlash2-7 M=64!)
-//   65..80 or 129..160  -> BM = 80 (gy=1/2, 0% pad at C=16/32 MTP-4 M=80,160!)
-//   81..128 or >= 161   -> BM = 64 (gy=2/3/4, 0% pad at M=128,192,256,512!)
-inline int select_tiled_bm(int32_t m) {
-  if ((m > 64 && m <= 80) || (m > 128 && m <= 160)) return 80;
-  return 64;
-}
+// select_tiled_bm: gemm_dispatch_plan.h (shared with the CPU dispatch CTest).
 
 // Adaptive SplitK selection targeting 112-160 CTAs (2 CTAs/SM on 80-SM V100):
 //   - DirectPush with base_ctas >= 80 (e.g. M >= 128) keeps SK=1 (fused NVLink
@@ -1342,44 +1336,7 @@ inline int select_tiled_bm(int32_t m) {
 //   - DirectPush with base_ctas <= 40 (e.g. M = 41..80): SK=4 for deep K
 //     (num_k64 >= 32 -> 160 CTAs = 2 CTAs/SM!), SK=2 for short K (num_k64 >= 16
 //     -> 80 CTAs, 100% L2-resident 3.27 MiB partials!).
-inline int select_tiled_splitk(int32_t gx, int32_t gy, int32_t m,
-                               int32_t n_partials, int32_t k, bool direct_push,
-                               void* workspace, size_t workspace_bytes) {
-  if (workspace == nullptr ||
-      ((reinterpret_cast<uintptr_t>(workspace) & 15u) != 0u)) {
-    return 1;
-  }
-  const int32_t base_ctas = gx * gy;
-  const int32_t num_k64 = k >> 6;
-  if (direct_push && base_ctas >= 80) {
-    return 1;
-  }
-  int sk = 1;
-  if (direct_push) {
-    if (base_ctas <= 40 && num_k64 >= 32) {
-      sk = 4;
-    } else if (base_ctas <= 40 && num_k64 >= 16) {
-      sk = 2;
-    }
-  } else {
-    if (base_ctas <= 20 && num_k64 >= 32) {
-      sk = 8;
-    } else if (base_ctas <= 40 && num_k64 >= 16) {
-      sk = 4;
-    } else if (base_ctas <= 80 && num_k64 >= 16) {
-      sk = 2;
-    } else if (base_ctas <= 40 && num_k64 >= 8) {
-      sk = 2;
-    }
-  }
-  while (sk > 1) {
-    const size_t need = static_cast<size_t>(sk) * static_cast<size_t>(m) *
-                        static_cast<size_t>(n_partials) * sizeof(float);
-    if (need <= workspace_bytes) break;
-    sk >>= 1;
-  }
-  return sk;
-}
+// Split-K choice: tiled_splitk_core / tiled_hmma_plan in gemm_dispatch_plan.h.
 
 // Non-templated SplitK reduce launcher (defined once in dense_linear_unified.cu
 // so all quantization TUs share the exact same reduce kernels!).
@@ -1393,15 +1350,20 @@ OnecatStatus launch_dense_tiled_hmma_typed(
     const half* a_fp16, const MultiWeightPod& mw, const MultiOutPod& mo,
     half* out_k16, void* workspace, size_t workspace_bytes,
     DirectPushMailbox mb, int32_t push_world, bool fuse_silu_mul, int32_t m,
-    int32_t n_out, int32_t k, cudaStream_t cu_stream) {
-  const int bm =
-      TiledBm80Support<QuantTag>::value ? select_tiled_bm(m) : 64;
+    int32_t n_out, int32_t k, cudaStream_t cu_stream, int32_t plan_m = 0) {
+  // bm and split-K follow the dispatch rows (plan_m > m: a row range of a larger
+  // step makes that step's choices, gemm_dispatch_plan.h); the grid covers m.
+  const bool is_dp = (!fuse_silu_mul && (push_world == 2 || push_world == 4));
+  const bool ws_usable =
+      workspace != nullptr &&
+      ((reinterpret_cast<uintptr_t>(workspace) & 15u) == 0u);
+  const TiledHmmaPlan tp = tiled_hmma_plan(
+      gemm_dispatch_rows(m, plan_m), n_out, k, fuse_silu_mul, is_dp,
+      TiledBm80Support<QuantTag>::value, ws_usable, workspace_bytes);
+  const int bm = tp.bm;
+  const int sk = tp.sk;
   const int gx = fuse_silu_mul ? ceil_div(n_out, 64) : ceil_div(n_out, 128);
   const int gy = ceil_div(m, bm);
-  const int32_t n_part = fuse_silu_mul ? (n_out * 2) : n_out;
-  const bool is_dp = (!fuse_silu_mul && (push_world == 2 || push_world == 4));
-  const int sk = select_tiled_splitk(gx, gy, m, n_part, k, is_dp, workspace,
-                                     workspace_bytes);
   const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy),
                   static_cast<unsigned>(sk));
   const unsigned threads = (bm == 80) ? 320u : 256u;
@@ -1479,7 +1441,8 @@ OnecatStatus launch_fp8_qpn8_dense(
     const MultiOutPod& mo, half* out_k16, const half* ba_fp16_weight,
     half* out_ba, int32_t n_ba, void* workspace, size_t workspace_bytes,
     DirectPushMailbox mb, int32_t push_world, bool fuse_silu_mul, int32_t m,
-    int32_t n_out, int32_t k, bool* ba_handled, cudaStream_t cu_stream);
+    int32_t n_out, int32_t k, bool* ba_handled, cudaStream_t cu_stream,
+    int32_t plan_m = 0);
 
 OnecatStatus launch_wna16_bf16_tiled_hmma(
     OnecatDtype weight_dtype, int32_t wna_bits, const half* a_fp16,

@@ -5,11 +5,11 @@ use std::ffi::c_void;
 
 use anyhow::{Result, bail};
 use onecat_sys::ffi::{
-    OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc, OnecatGemmFp16MultiDesc,
-    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
-    OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc, OnecatNvfp4Qpn2ExDesc,
-    OnecatNvfp4Qpn2Split4Desc, OnecatStream,
+    OnecatDequantExl3Desc, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatGemmFp8Desc,
+    OnecatGemmFp8M8xDesc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
+    OnecatGemmWna16Desc, OnecatGgmlType, OnecatNvfp4DirectPushDesc, OnecatNvfp4QkvzBaDesc,
+    OnecatNvfp4Qpn2ExDesc, OnecatNvfp4Qpn2Split4Desc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -46,6 +46,19 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
     Ok(())
 }
 
+/// FP32-output `gemm_fp16` with every row-count-dependent choice made for `plan_m` rows (W13 OV-1, N6);
+/// `plan_m <= 0` is `gemm_fp16`.
+#[inline]
+pub fn gemm_fp16_planned(
+    sess: &Session,
+    desc: &OnecatGemmFp16Desc,
+    plan_m: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_gemm_fp16_planned(sess.raw(), desc, plan_m, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_nvfp4(sess.raw(), desc, stream) })?;
@@ -66,6 +79,22 @@ pub fn gemm_fp8_grouped2_sm70(
 ) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp8_grouped2_sm70(sess.raw(), desc, stream) })?;
     Ok(())
+}
+
+/// Opt-in M = 1..8 FP8-QPN8 balanced GEMV. `Ok(false)`: the kernel does not cover this shape
+/// (`ONECAT_ERR_UNSUPPORTED`, nothing launched); the caller runs its usual path.
+#[inline]
+pub fn gemm_fp8_qpn8_m8x_sm70(
+    sess: &Session,
+    desc: &OnecatGemmFp8M8xDesc,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe { ffi::onecat_gemm_fp8_qpn8_m8x_sm70(sess.raw(), desc, stream) };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
 }
 
 #[inline]
@@ -144,6 +173,13 @@ pub fn dense_linear_ex(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_dense_linear_ex(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Load-time EXL3 trellis -> FP16 dequant (dense projections).
+#[inline]
+pub fn dequant_exl3_to_fp16(desc: &OnecatDequantExl3Desc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dequant_exl3_to_fp16(desc, stream) })?;
     Ok(())
 }
 

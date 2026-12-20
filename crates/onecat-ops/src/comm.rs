@@ -169,6 +169,134 @@ pub fn get_nccl_unique_id() -> Result<[u8; ONECAT_NCCL_ID_BYTES]> {
     Ok(id)
 }
 
+/// Fails when the switch-aware pair-first TP4 all_gather / all_to_all has
+/// aborted on any rank (a bounded spin timed out). From then on its outputs are
+/// 0xFF bytes, so the caller must fail the step. Reads one pinned host word;
+/// `Ok` when the path is off or there is no communicator.
+pub fn hier_gather_check(comm: Option<&Comm>) -> Result<()> {
+    if let Some(c) = comm {
+        let (mode, _, aborted) = c.hier_gather_status()?;
+        if mode != 0 && aborted {
+            anyhow::bail!(
+                "hierarchical TP4 gather aborted (spin timeout on a peer GPU); \
+                 outputs since then are invalid, restart the engine"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Fails when the switch-aware hierarchical TP4 all-reduce has aborted on any
+/// rank (a bounded spin timed out). From then on its outputs are NaN, so the
+/// caller must fail the step. Reads one pinned host word; `Ok` when the path is
+/// off or there is no communicator.
+pub fn hier_check(comm: Option<&Comm>) -> Result<()> {
+    if let Some(c) = comm {
+        let (mode, _, _, aborted) = c.hier_status()?;
+        if mode != 0 && aborted {
+            anyhow::bail!(
+                "hierarchical TP4 all-reduce aborted (spin timeout on a peer GPU); \
+                 outputs since then are invalid, restart the engine"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Logs one stderr line with the pair-first gather state of this rank (`when` =
+/// "start" / "alive" / "end"); silent when the path is off or there is no comm.
+pub fn hier_gather_log(comm: Option<&Comm>, rank: usize, when: &str) {
+    let Some(c) = comm else { return };
+    match c.hier_gather_status() {
+        Ok((0, ..)) => {}
+        Ok((mode, pos, aborted)) => eprintln!(
+            "[1cat-comm] hier_gather_status {when} rank={rank} mode={} position={pos} aborted={}",
+            if mode == 1 { "host" } else { "p2p" },
+            u8::from(aborted)
+        ),
+        Err(e) => eprintln!("[1cat-comm] hier_gather_status {when} rank={rank} query failed: {e}"),
+    }
+}
+
+/// At most one "alive" hier_gather_status line per 30 s (checked when a worker
+/// command arrives), so a run killed before its "end" line still shows the
+/// abort word close to its end.
+pub fn hier_gather_heartbeat(comm: Option<&Comm>, rank: usize, last: &mut std::time::Instant) {
+    if last.elapsed() >= std::time::Duration::from_secs(30) {
+        *last = std::time::Instant::now();
+        hier_gather_log(comm, rank, "alive");
+    }
+}
+
+/// Fails when the pipelined pair-first TP4 prefill collectives have aborted on
+/// any rank (a bounded spin timed out). From then on their outputs are 0xFF
+/// bytes, so the caller must fail the step. Reads one pinned host word; `Ok`
+/// when the path is off or there is no communicator.
+pub fn prefill_comm_check(comm: Option<&Comm>) -> Result<()> {
+    if let Some(c) = comm {
+        let (mode, _, aborted) = c.prefill_comm_status()?;
+        if mode != 0 && aborted {
+            anyhow::bail!(
+                "prefill bulk comm aborted (spin timeout on a peer GPU); \
+                 outputs since then are invalid, restart the engine"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Logs one stderr line with the prefill bulk comm state of this rank (`when` =
+/// "start" / "alive" / "end"); silent when the path is off or there is no comm.
+pub fn prefill_comm_log(comm: Option<&Comm>, rank: usize, when: &str) {
+    let Some(c) = comm else { return };
+    match c.prefill_comm_status() {
+        Ok((0, ..)) => {}
+        Ok((mode, piece, aborted)) => eprintln!(
+            "[1cat-comm] prefill_comm_status {when} rank={rank} mode={} piece={piece} aborted={}",
+            if mode == 1 { "host" } else { "pair" },
+            u8::from(aborted)
+        ),
+        Err(e) => eprintln!("[1cat-comm] prefill_comm_status {when} rank={rank} query failed: {e}"),
+    }
+}
+
+/// At most one "alive" prefill_comm_status line per 30 s (checked when a worker
+/// command arrives), so a run killed before its "end" line still shows the abort
+/// word close to its end.
+pub fn prefill_comm_heartbeat(comm: Option<&Comm>, rank: usize, last: &mut std::time::Instant) {
+    if last.elapsed() >= std::time::Duration::from_secs(30) {
+        *last = std::time::Instant::now();
+        prefill_comm_log(comm, rank, "alive");
+    }
+}
+
+/// Logs one stderr line with the hierarchical TP4 all-reduce state of this
+/// rank (`when` = "start" / "end"); silent when the path is off or there is no
+/// comm. A/B runs read the "end" line for `aborted=0`.
+pub fn hier_log(comm: Option<&Comm>, rank: usize, when: &str) {
+    let Some(c) = comm else { return };
+    match c.hier_status() {
+        Ok((0, ..)) => {}
+        Ok((mode, exact, pos, aborted)) => eprintln!(
+            "[1cat-comm] hier_status {when} rank={rank} mode={} exact={} position={pos} aborted={}",
+            if mode == 1 { "host" } else { "p2p" },
+            u8::from(exact),
+            u8::from(aborted)
+        ),
+        Err(e) => eprintln!("[1cat-comm] hier_status {when} rank={rank} query failed: {e}"),
+    }
+}
+
+/// At most one "alive" hier_status line per 30 s (checked when a worker command
+/// arrives), so a run whose server is killed before the "end" line still shows
+/// the abort word close to its end.
+pub fn hier_heartbeat(comm: Option<&Comm>, rank: usize, last: &mut std::time::Instant) {
+    if last.elapsed() >= std::time::Duration::from_secs(30) {
+        *last = std::time::Instant::now();
+        hier_log(comm, rank, "alive");
+    }
+}
+
 #[inline]
 pub fn all_reduce(
     comm: &Comm,
@@ -178,6 +306,7 @@ pub fn all_reduce(
     dtype: OnecatDtype,
     stream: OnecatStream,
 ) -> Result<()> {
+    crate::comm_list::note("all_reduce", Some(dtype), count);
     check(unsafe {
         ffi::onecat_comm_all_reduce(
             comm.raw(),
@@ -199,6 +328,7 @@ pub fn broadcast(
     root_rank: i32,
     stream: OnecatStream,
 ) -> Result<()> {
+    crate::comm_list::note("broadcast", None, nbytes);
     check(unsafe {
         ffi::onecat_comm_broadcast(comm.raw(), buf.as_mut_ptr(), nbytes, root_rank, stream)
     })?;
@@ -214,6 +344,7 @@ pub fn all_gather(
     dtype: OnecatDtype,
     stream: OnecatStream,
 ) -> Result<()> {
+    crate::comm_list::note("all_gather", Some(dtype), send_count);
     check(unsafe {
         ffi::onecat_comm_all_gather(
             comm.raw(),
@@ -236,6 +367,7 @@ pub fn all_to_all(
     dtype: OnecatDtype,
     stream: OnecatStream,
 ) -> Result<()> {
+    crate::comm_list::note("all_to_all", Some(dtype), slice_count);
     check(unsafe {
         ffi::onecat_comm_all_to_all(
             comm.raw(),
@@ -247,6 +379,49 @@ pub fn all_to_all(
         )
     })?;
     Ok(())
+}
+
+/// Pair-first DCP O+LSE hop on the switch-aware gather path (see
+/// `onecat_comm_hier_pf_exchange`). `Ok(false)` = not taken (path off or call not
+/// eligible, nothing launched): the caller keeps its all_to_all path.
+#[inline]
+pub fn hier_pf_exchange(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    slice_bytes: usize,
+    stride_bytes: usize,
+    cross: bool,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe {
+        ffi::onecat_comm_hier_pf_exchange(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            slice_bytes,
+            stride_bytes,
+            i32::from(cross),
+            stream,
+        )
+    };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
+}
+
+/// `(in-pair partner, cross partner, diagonal)` ranks for the pair-first hops;
+/// `None` when the switch-aware gather path is off.
+pub fn hier_pf_peers(comm: &Comm) -> Result<Option<(i32, i32, i32)>> {
+    let (mut q, mut x, mut y) = (-1i32, -1i32, -1i32);
+    let st = unsafe { ffi::onecat_comm_hier_pf_peers(comm.raw(), &mut q, &mut x, &mut y) };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(None);
+    }
+    check(st)?;
+    Ok(Some((q, x, y)))
 }
 
 #[inline]

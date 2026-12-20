@@ -29,6 +29,22 @@ use super::types::{
     DraftD2hSlot, DsparkDrafter, DsparkLayer, MhcWeights, MoeWeights, prepack_fp8_qpn8_in_place,
 };
 
+/// Loaded drafter weights handed to [`DeepseekV41Rank::install_dspark`].
+pub(super) struct DsparkWeights {
+    pub(super) arena: Option<WeightArena>,
+    pub(super) exl3_keep: Option<super::dspark_exl3::DsparkExl3Keep>,
+    pub(super) embed_tokens: DevicePtr,
+    pub(super) main_proj: LinearWeight,
+    /// main_proj holds `hidden / tp` output rows on this rank (EXL3 Col split).
+    pub(super) main_proj_col: bool,
+    pub(super) main_norm: DevicePtr,
+    pub(super) final_norm: DevicePtr,
+    pub(super) markov_embed: DevicePtr,
+    pub(super) markov_head_bf16: DevicePtr,
+    pub(super) layers: Vec<DsparkLayer>,
+    pub(super) markov_force_gather: bool,
+}
+
 impl DeepseekV41Rank {
     /// Configures target aux feature capture for an eager prefill chunk (last <=128 tokens/seq).
     /// Returns `(ctx_slots, ctx_positions)` to pass to `dspark_commit_context_kv` right after forward.
@@ -165,7 +181,7 @@ impl DeepseekV41Rank {
                 .ctx_runner
                 .launch_bucket(bucket, stream)?;
         } else {
-            self.run_dspark_ctx_commit_raw(sess, count as i32, stream)?;
+            self.run_dspark_ctx_commit_raw(sess, None, count as i32, stream)?;
         }
         Ok(())
     }
@@ -375,10 +391,64 @@ impl DeepseekV41Rank {
                     moe_layout: w13_meta.layout,
                     shared_gate_up,
                     shared_down,
+                    exl3: None,
                 },
             });
         }
 
+        // Preload persistent 5-step Markov CUDA module on each rank BEFORE TP4 barrier so
+        // CUDA 12 lazy module loading never deadlocks under concurrent NVLink P2P polling.
+        ops_spec::spec_markov_multi_step_bf16(
+            &OnecatSpecMarkovDesc {
+                block_size: DSPARK_BLOCK_SIZE as i32,
+                local_vocab: self.lm_head.vocab_local,
+                full_vocab: self.vocab_size,
+                vocab_start: self.lm_head.vocab_offset,
+                ..Default::default()
+            },
+            stream,
+        )?;
+        ops_mem::stream_sync(stream)?;
+        // Warm up Stage 3 TP4 NVLink P2P-LL top1x handle in lockstep before any graph capture.
+        let p2p_ll_top1x = self.lm_head.ensure_p2p_ll_ready(tp_comm, false)?.is_some();
+        info!(
+            rank = self.rank,
+            layers = DSPARK_NUM_LAYERS,
+            experts = DSPARK_NUM_EXPERTS,
+            top_k = DSPARK_TOP_K,
+            dspark_qpn8_count,
+            p2p_ll_top1x,
+            "loaded DSpark5 speculative drafter on Stage 3 (QPN + QPN8 prepacked)"
+        );
+        self.install_dspark(
+            sess,
+            DsparkWeights {
+                arena: Some(arena),
+                exl3_keep: None,
+                embed_tokens,
+                main_proj,
+                main_proj_col: false,
+                main_norm,
+                final_norm,
+                markov_embed,
+                markov_head_bf16,
+                layers,
+                markov_force_gather: false,
+            },
+        )?;
+        self.accel.spec = AccelDecision::active(
+            SpecAccelPolicy::DSparkMarkov,
+            format!("DSpark5 Markov drafter loaded on stage {}", self.pp_stage),
+        );
+        self.accel.spec_draft_steps = DSPARK_VERIFY_K - 1;
+        Ok(true)
+    }
+
+    /// Allocates the per-slot ctx rings, aux / draft scratch, events and graph runners around
+    /// loaded drafter weights and installs `self.dspark` (shared by the PP4 sidecar loader and the
+    /// EXL3 loader in `dspark_exl3.rs`).
+    pub(super) fn install_dspark(&mut self, sess: &Session, w: DsparkWeights) -> Result<()> {
+        let stream = sess.compute_stream();
         let total_slots = (self.dummy_state_slot as usize) + 1;
         let ring_bytes = total_slots * (DSPARK_RING_LEN as usize) * 512 * 2;
         let mut ctx_rings = Vec::with_capacity(DSPARK_NUM_LAYERS);
@@ -426,42 +496,24 @@ impl DeepseekV41Rank {
         h_draft_meta[DSPARK_META_OFF_SLOTS..DSPARK_META_OFF_SLOTS + max_db]
             .fill(self.dummy_state_slot);
 
-        // Preload persistent 5-step Markov CUDA module on each rank BEFORE TP4 barrier so
-        // CUDA 12 lazy module loading never deadlocks under concurrent NVLink P2P polling.
-        ops_spec::spec_markov_multi_step_bf16(
-            &OnecatSpecMarkovDesc {
-                block_size: DSPARK_BLOCK_SIZE as i32,
-                local_vocab: self.lm_head.vocab_local,
-                full_vocab: self.vocab_size,
-                vocab_start: self.lm_head.vocab_offset,
-                ..Default::default()
-            },
-            stream,
-        )?;
-        ops_mem::stream_sync(stream)?;
-        // Warm up Stage 3 TP4 NVLink P2P-LL top1x handle in lockstep before any graph capture.
-        let p2p_ll_top1x = self.lm_head.ensure_p2p_ll_ready(tp_comm, false)?.is_some();
-
-        info!(
-            rank = self.rank,
-            layers = DSPARK_NUM_LAYERS,
-            experts = DSPARK_NUM_EXPERTS,
-            top_k = DSPARK_TOP_K,
-            ring_mb = (ring_bytes * DSPARK_NUM_LAYERS) / (1024 * 1024),
-            dspark_qpn8_count,
-            p2p_ll_top1x,
-            "loaded DSpark5 speculative drafter on Stage 3 (QPN + QPN8 prepacked)"
-        );
-
+        let main_proj_col = if w.main_proj_col {
+            let cols = (self.hidden_size as usize) / self.tp_size.max(1);
+            Some(sess.alloc_zeroed(DSPARK_AUX_MAX_TOKS * cols * 2, stream)?)
+        } else {
+            None
+        };
         self.dspark = Some(DsparkDrafter {
-            _arena: arena,
-            embed_tokens,
-            main_proj,
-            main_norm,
-            final_norm,
-            markov_embed,
-            markov_head_bf16,
-            layers,
+            _arena: w.arena,
+            _exl3_keep: w.exl3_keep,
+            embed_tokens: w.embed_tokens,
+            main_proj: w.main_proj,
+            main_proj_col,
+            markov_force_gather: w.markov_force_gather,
+            main_norm: w.main_norm,
+            final_norm: w.final_norm,
+            markov_embed: w.markov_embed,
+            markov_head_bf16: w.markov_head_bf16,
+            layers: w.layers,
             ctx_rings,
             d_aux_cat,
             d_aux_src_idx,
@@ -503,14 +555,18 @@ impl DeepseekV41Rank {
             aux_capture_count: 0,
             aux_capture_direct: false,
         });
-        self.accel.spec = AccelDecision::active(
-            SpecAccelPolicy::DSparkMarkov,
-            format!("DSpark5 Markov drafter loaded on stage {}", self.pp_stage),
+        info!(
+            rank = self.rank,
+            ring_mib = (ring_bytes * DSPARK_NUM_LAYERS) / (1024 * 1024),
+            main_proj_col = w.main_proj_col,
+            markov_force_gather = w.markov_force_gather,
+            "DSpark5 drafter buffers installed"
         );
-        self.accel.spec_draft_steps = DSPARK_VERIFY_K - 1;
-        Ok(true)
+        Ok(())
     }
+}
 
+impl DeepseekV41Rank {
     /// Captures CUDA Graphs for `dspark_draft_5` at batch buckets (e.g. `[1, 2, 4, 8]`) and
     /// `dspark_commit_context_kv` across all Track A & Track B verify token counts (`[5..48]`).
     pub fn capture_dspark_draft_graphs(
@@ -659,11 +715,11 @@ impl DeepseekV41Rank {
                     .d_ctx_positions
                     .copy_from_host_slice(&dspark.h_ctx_positions[..cap], stream)?;
             }
-            self.run_dspark_ctx_commit_raw(sess, cap as i32, stream)?;
+            self.run_dspark_ctx_commit_raw(sess, tp_comm, cap as i32, stream)?;
             ops_mem::stream_sync(stream)?;
             let ctx_res = (|| -> Result<()> {
                 self.dspark_ref()?.ctx_runner.begin_capture(stream)?;
-                self.run_dspark_ctx_commit_raw(sess, cap as i32, stream)?;
+                self.run_dspark_ctx_commit_raw(sess, tp_comm, cap as i32, stream)?;
                 self.dspark_ref()?
                     .ctx_runner
                     .end_capture_bucket(cap, stream)?;

@@ -1161,8 +1161,13 @@ namespace onecat::sm70::fp16_detail {
 
 OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
-                                    cudaStream_t cu_stream, bool* handled) {
+                                    cudaStream_t cu_stream, bool* handled,
+                                    int plan_m) {
   *handled = false;
+  // W13 OV-1 (N6): `dm` = dispatch rows. Every row-count-dependent choice
+  // below (route, scratch, split-K) uses max(m, plan_m); grids and kernel
+  // extents use m. plan_m = 0 (all callers but onecat_gemm_fp16_planned): m.
+  const int dm = std::max(desc->m, plan_m);
   // Fast warp-cooperative vectorized SM70 GEMV for skinny decode (M <= 4,
   // tiny-N, short-K, or very wide vocab N > 4096). For M in 5..8 with
   // 256 <= N <= 4096 && K >= 1024 (e.g. DeepSeek-V4.1 C2 compressor 512x5120
@@ -1173,7 +1178,7 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   // Volta HMMA884 TensorCore decode/verify fast path for 2 <= M <= 8
   // (exact FP32 accumulation, bank-free swizzled SMEM + deterministic Split-K).
   // Replaces compute-bound SIMT dot8_u4_f32 (313-570 GB/s -> 770-850 GB/s).
-  if (desc->m >= 2 && desc->m <= 8 && !desc->out_fp32 &&
+  if (dm >= 2 && dm <= 8 && !desc->out_fp32 &&
       desc->bias == nullptr && (desc->beta == 0.0f || desc->beta == 1.0f) &&
       (desc->n & 31) == 0 && (desc->k & 63) == 0 && desc->n >= 512 &&
       (desc->k >= 512 || (desc->k >= 192 && desc->n >= 2048)) && aligned16) {
@@ -1182,8 +1187,8 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   }
 
   const bool use_skinny =
-      desc->m <= 8 &&
-      (desc->m <= 4 || desc->n < 256 || desc->n > 4096 || desc->k < 1024);
+      dm <= 8 &&
+      (dm <= 4 || desc->n < 256 || desc->n > 4096 || desc->k < 1024);
   if (use_skinny && (desc->k & 7) == 0 && aligned16) {
     if (desc->out_fp32) {
       launch_skinny_gemv<true>(desc, cu_stream);
@@ -1200,21 +1205,21 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   // invariance across all prefill chunk sizes), else scalar FP32 GEMV for
   // decode (M<=256) and ultra-tiny N<=16 prefill (avoids cublasGemmEx INPLACE
   // FP16 split-K drift on N<64).
-  if (desc->m > 8 && desc->m <= 65536 && desc->n <= 64 && desc->k >= 1024 &&
+  if (dm > 8 && dm <= 65536 && desc->n <= 64 && desc->k >= 1024 &&
       (desc->k & 7) == 0 && aligned16) {
     if ((desc->n & 7) == 0 && (desc->k & 511) == 0) {
       float* tiny_partial = nullptr;
       unsigned int* tiny_done = nullptr;
-      if (desc->m <= 256) {
+      if (dm <= 256) {
         onecat::detail::unwrap_fp16_tiny_n_scratch(sess, &tiny_partial,
                                                    &tiny_done);
       }
       const int nx = desc->n >> 3;
       const int ny = ceil_div(desc->m, 8);
-      const int base_tiles = nx * ny;
+      const int base_tiles = nx * ceil_div(dm, 8);
       const int groups = desc->k >> 4;
       int split_k = 1;
-      if (desc->m <= 256 && tiny_partial != nullptr && tiny_done != nullptr &&
+      if (dm <= 256 && tiny_partial != nullptr && tiny_done != nullptr &&
           base_tiles > 0 && base_tiles <= 64) {
         const int want = std::min<int>(8, std::max<int>(1, 80 / base_tiles));
         for (int cand = want; cand >= 2; --cand) {
@@ -1243,7 +1248,7 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
       *handled = true;
       return check_kernel_launch("fp16_hmma_tiny_n_sm70_kernel");
     }
-    if (desc->m <= 256 || desc->n <= 16) {
+    if (dm <= 256 || desc->n <= 16) {
       const dim3 grid(static_cast<unsigned int>(desc->n),
                       static_cast<unsigned int>(ceil_div(desc->m, 8)));
       if (desc->out_fp32) {
