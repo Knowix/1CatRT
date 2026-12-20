@@ -22,7 +22,7 @@ use super::DeepseekV41Rank;
 use super::dense_gemv::{GemvLane, GemvXCall};
 use super::types::{
     DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, DSV41_ROUTED_SCALING_FACTOR,
-    DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, is_qpn8_direct, linear_forward_fast,
+    DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, is_qpn8_direct,
 };
 
 impl DeepseekV41Rank {
@@ -144,8 +144,8 @@ impl DeepseekV41Rank {
         // `cublas_workspace` and larger dequant scratch, so they must run sequentially on `stream`
         // to avoid multi-stream cuBLAS races and 16 MiB `d_shared_workspace` overflow.
         let overlap_shared = num_tokens >= 1
-            && is_qpn8_direct(&moe.shared_gate_up, num_tokens)
-            && is_qpn8_direct(&moe.shared_down, num_tokens);
+            && is_qpn8_direct(&moe.shared_gate_up, self.dispatch_m(num_tokens))
+            && is_qpn8_direct(&moe.shared_down, self.dispatch_m(num_tokens));
         let sh_stream = if overlap_shared {
             ops_mem::event_record(&self.ev_shared_start, stream)?;
             ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
@@ -185,7 +185,7 @@ impl DeepseekV41Rank {
             )
         };
         if !self.gemv_x(sess, &x_call, sh_stream)? {
-            linear_forward_fast(
+            self.lin_fwd(
                 &moe.shared_gate_up,
                 sess,
                 DevicePtr::from_buf(&self.d_block_in),

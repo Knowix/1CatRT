@@ -184,6 +184,7 @@ fn run_ref(
         block_n: blk,
         block_k: blk,
         layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+        plan_m: 0,
     };
     match s.kind {
         Kind::Single => {

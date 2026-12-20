@@ -274,6 +274,9 @@ pub struct DeepseekV41Rank {
     ev_shared_done: Event,
     /// `ONECAT_DSV41_DENSE_GEMV=x` state (partials + tile counters per lane); `None` = default kernels.
     dense_gemv_x: Option<dense_gemv::DenseGemvX>,
+    /// W13 OV-1: dense GEMM dispatch rows of the current row range (`0` = its own rows, today's
+    /// default). Set only by the prefill micro-batch driver; see `dense_gemv::dispatch_m`.
+    gemm_plan_rows: i32,
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,

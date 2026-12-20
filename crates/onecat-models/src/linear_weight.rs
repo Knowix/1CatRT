@@ -333,6 +333,7 @@ impl LinearWeight {
             ptr::null(),
             output,
             m,
+            0,
             workspace,
             workspace_bytes,
             false,
@@ -359,6 +360,44 @@ impl LinearWeight {
             bias,
             output,
             m,
+            0,
+            workspace,
+            workspace_bytes,
+            false,
+            stream,
+        )
+    }
+
+    /// `forward` whose kernel / tile / split-K choices are made for `plan_m` rows
+    /// (`plan_m >= m`; `0` = `m`, identical to `forward`), so a row range of a `plan_m`-row
+    /// step computes bit-identical rows. FP8 passes the plan to the kernels; FP16 is already
+    /// row-count invariant (batch-invariant cuBLASLt algo); other formats refuse a plan.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn forward_planned(
+        &self,
+        sess: &Session,
+        input: *const c_void,
+        output: *mut c_void,
+        m: i32,
+        plan_m: i32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if plan_m != 0 && plan_m < m {
+            bail!("LinearWeight::forward_planned: plan_m {plan_m} < m {m}");
+        }
+        if plan_m > m && !matches!(self, Self::Fp8 { .. } | Self::Fp16 { .. }) {
+            bail!("LinearWeight::forward_planned: no row plan for this weight format");
+        }
+        self.forward_impl(
+            sess,
+            input,
+            ptr::null(),
+            output,
+            m,
+            plan_m,
             workspace,
             workspace_bytes,
             false,
@@ -395,6 +434,7 @@ impl LinearWeight {
                 ptr::null(),
                 output,
                 m,
+                0,
                 workspace,
                 workspace_bytes,
                 true,
@@ -414,6 +454,7 @@ impl LinearWeight {
         bias: *const c_void,
         output: *mut c_void,
         m: i32,
+        plan_m: i32,
         workspace: *mut c_void,
         workspace_bytes: usize,
         fuse_silu_mul: bool,
@@ -507,6 +548,7 @@ impl LinearWeight {
                     block_n,
                     block_k,
                     layout,
+                    plan_m,
                 },
                 stream,
             )?,

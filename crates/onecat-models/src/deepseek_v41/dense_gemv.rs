@@ -130,6 +130,53 @@ impl<'a> GemvXCall<'a> {
 }
 
 impl DeepseekV41Rank {
+    /// Rows the dense GEMM dispatch decides on for an `m`-row call: `m`, or the planned step rows
+    /// of the current micro-batch (W13 OV-1, `gemm_plan_rows`), so its paths match the full step.
+    #[inline]
+    pub(super) fn dispatch_m(&self, m: i32) -> i32 {
+        m.max(self.gemm_plan_rows)
+    }
+
+    /// `plan_m` for an `m`-row kernel descriptor: the planned rows, or `0` (no plan) when unset.
+    #[inline]
+    pub(super) fn plan_m_for(&self, m: i32) -> i32 {
+        if self.gemm_plan_rows > m {
+            self.gemm_plan_rows
+        } else {
+            0
+        }
+    }
+
+    /// `linear_forward_fast` with the current row plan (`gemm_plan_rows`; `0` = plain forward).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn lin_fwd(
+        &self,
+        w: &LinearWeight,
+        sess: &Session,
+        input: DevicePtr,
+        output: DeviceMutPtr,
+        m: i32,
+        ws_ptr: DeviceMutPtr,
+        ws_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let plan_m = self.plan_m_for(m);
+        if plan_m == 0 {
+            return linear_forward_fast(w, sess, input, output, m, ws_ptr, ws_bytes, stream);
+        }
+        w.forward_planned(
+            sess,
+            input.as_ptr(),
+            output.as_mut_ptr(),
+            m,
+            plan_m,
+            ws_ptr.as_mut_ptr(),
+            ws_bytes,
+            stream,
+        )
+    }
+
     /// Runs `call` on the m8x GEMV. `Ok(false)`: selector off or shape not covered, nothing launched.
     pub(super) fn gemv_x(
         &self,
@@ -142,7 +189,10 @@ impl DeepseekV41Rank {
         };
         let nw = call.weights.len();
         let no = call.outputs.len();
-        if !(1..=8).contains(&call.m) || !(1..=4).contains(&nw) || !(1..=4).contains(&no) {
+        if !(1..=8).contains(&self.dispatch_m(call.m))
+            || !(1..=4).contains(&nw)
+            || !(1..=4).contains(&no)
+        {
             return Ok(false);
         }
         if no > 1 && call.out_n.is_none_or(|o| o.len() != no) {
@@ -229,6 +279,6 @@ impl DeepseekV41Rank {
                 return Ok(());
             }
         }
-        linear_forward_fast(w, sess, input, output, m, ws_ptr, ws_bytes, stream)
+        self.lin_fwd(w, sess, input, output, m, ws_ptr, ws_bytes, stream)
     }
 }

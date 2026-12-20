@@ -97,6 +97,11 @@ typedef struct OnecatGemmFp8Desc {
   int32_t block_n;           // e.g. 128 or 32
   int32_t block_k;           // e.g. 128 or 32
   OnecatQuantLayout layout;  // FP8_BLOCK32 or FP8_QPN8
+  // Dispatch rows (0 = m). When > m, every kernel / split-K / tile choice is
+  // made as for a launch of plan_m rows while only m rows are computed, so a
+  // row range of a larger step gets that step's per-row arithmetic (prefill
+  // micro-batches). Must be 0 or >= m; QPN8 only (other layouts: UNSUPPORTED).
+  int32_t plan_m;
 } OnecatGemmFp8Desc;
 
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
@@ -613,6 +618,9 @@ typedef struct OnecatDenseLinearExDesc {
   bool fuse_silu_mul;
   bool has_zero_point;
   bool zeros_are_fp16;
+  // Dispatch rows (0 = m), as OnecatGemmFp8Desc.plan_m. Honoured on the FP8
+  // path without DirectPush; any other path with 0 < m < plan_m is UNSUPPORTED.
+  int32_t plan_m;
 } OnecatDenseLinearExDesc;
 
 OnecatStatus onecat_dense_linear_ex(OnecatSession sess,

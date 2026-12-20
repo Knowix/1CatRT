@@ -15,7 +15,7 @@ use crate::LinearWeight;
 
 use super::DeepseekV41Rank;
 use super::dense_gemv::{GemvLane, GemvXCall};
-use super::types::{DSV41_RMS_EPS, is_qpn8_direct, linear_forward_fast};
+use super::types::{DSV41_RMS_EPS, is_qpn8_direct};
 
 impl DeepseekV41Rank {
     /// Runs `wq_a -> q_norm -> wq_b` and `wkv` for both target MLA and DSpark5 layers.
@@ -57,7 +57,7 @@ impl DeepseekV41Rank {
                     n: kvn,
                     k: kvk,
                 },
-            ) if num_tokens <= 512
+            ) if self.dispatch_m(num_tokens) <= 512
                 && qk == kvk
                 && (*qk % 128) == 0
                 && qbn == kvbn
@@ -100,6 +100,7 @@ impl DeepseekV41Rank {
                             block_k: *qbk,
                             weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
                             layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                            plan_m: self.plan_m_for(num_tokens),
                             ..Default::default()
                         },
                         stream,
@@ -111,9 +112,9 @@ impl DeepseekV41Rank {
         };
 
         let parallel_kv = !fused_q_kv
-            && is_qpn8_direct(wkv, num_tokens)
-            && is_qpn8_direct(wq_a, num_tokens)
-            && is_qpn8_direct(wq_b, num_tokens);
+            && is_qpn8_direct(wkv, self.dispatch_m(num_tokens))
+            && is_qpn8_direct(wq_a, self.dispatch_m(num_tokens))
+            && is_qpn8_direct(wq_b, self.dispatch_m(num_tokens));
 
         if parallel_kv {
             ops_mem::event_record(&self.ev_shared_start, stream)?;
@@ -178,7 +179,7 @@ impl DeepseekV41Rank {
                     n: in_,
                     k: ik,
                 }),
-            ) if num_tokens <= 512
+            ) if self.dispatch_m(num_tokens) <= 512
                 && qk == ik
                 && (*qk % 128) == 0
                 && qbn == ibn
@@ -222,6 +223,7 @@ impl DeepseekV41Rank {
                             block_k: *qbk,
                             weight_dtype: OnecatDtype::ONECAT_DTYPE_FP8_E4M3,
                             layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                            plan_m: self.plan_m_for(num_tokens),
                             ..Default::default()
                         },
                         stream,
@@ -278,7 +280,7 @@ impl DeepseekV41Rank {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
         if self.local_o_groups <= 1 {
-            return linear_forward_fast(
+            return self.lin_fwd(
                 wo_a,
                 sess,
                 DevicePtr::from_buf(&self.d_attn_out),
@@ -346,7 +348,7 @@ impl DeepseekV41Rank {
             }
         };
 
-        if (1..=48).contains(&num_tokens)
+        if (1..=48).contains(&self.dispatch_m(num_tokens))
             && self.local_o_groups == 2
             && self.local_q_heads == 16
             && (g_out & 31) == 0
@@ -407,11 +409,13 @@ impl DeepseekV41Rank {
                 block_n,
                 block_k,
                 layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
+                plan_m: 0, // never planned: dispatch rows <= 48 above
             };
             return ops_linear::gemm_fp8_grouped2_sm70(sess, &desc, stream);
         }
 
-        let parallel_groups = self.local_o_groups == 2 && is_qpn8_direct(wo_a, num_tokens);
+        let parallel_groups =
+            self.local_o_groups == 2 && is_qpn8_direct(wo_a, self.dispatch_m(num_tokens));
 
         if num_tokens > 1
             && self.local_o_groups == 2
@@ -425,7 +429,7 @@ impl DeepseekV41Rank {
             if parallel_groups {
                 ops_mem::event_record(&self.ev_shared_start, stream)?;
                 ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
-                linear_forward_fast(
+                self.lin_fwd(
                     &w1,
                     sess,
                     DevicePtr::from_buf_offset(&self.d_attn_out, in_group_bytes),
@@ -436,7 +440,7 @@ impl DeepseekV41Rank {
                     self.shared_stream.raw(),
                 )?;
                 ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
-                linear_forward_fast(
+                self.lin_fwd(
                     &w0,
                     sess,
                     DevicePtr::from_buf(&self.d_attn_out),
@@ -449,7 +453,7 @@ impl DeepseekV41Rank {
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
             } else {
                 for (g, gw) in [(0usize, w0), (1usize, w1)] {
-                    linear_forward_fast(
+                    self.lin_fwd(
                         &gw,
                         sess,
                         DevicePtr::from_buf_offset(&self.d_attn_out, g * in_group_bytes),
@@ -477,7 +481,7 @@ impl DeepseekV41Rank {
             let w1 = slice_group_weight(1);
             ops_mem::event_record(&self.ev_shared_start, stream)?;
             ops_mem::stream_wait_event(self.shared_stream.raw(), &self.ev_shared_start)?;
-            linear_forward_fast(
+            self.lin_fwd(
                 &w1,
                 sess,
                 DevicePtr::from_buf_offset(&self.d_attn_out, (g_in as usize) * 2),
@@ -488,7 +492,7 @@ impl DeepseekV41Rank {
                 self.shared_stream.raw(),
             )?;
             ops_mem::event_record(&self.ev_shared_done, self.shared_stream.raw())?;
-            linear_forward_fast(
+            self.lin_fwd(
                 &w0,
                 sess,
                 DevicePtr::from_buf(&self.d_attn_out),
@@ -508,7 +512,7 @@ impl DeepseekV41Rank {
                 let in_ptr = DevicePtr::from_buf_offset(&self.d_attn_out, g * (g_in as usize) * 2);
                 let out_ptr =
                     DeviceMutPtr::from_buf_offset(&self.d_o_mid, g * (g_out as usize) * 2);
-                linear_forward_fast(
+                self.lin_fwd(
                     &group_weight,
                     sess,
                     in_ptr,
@@ -533,7 +537,7 @@ impl DeepseekV41Rank {
                     },
                     stream,
                 )?;
-                linear_forward_fast(
+                self.lin_fwd(
                     &group_weight,
                     sess,
                     DevicePtr::from_buf(&self.d_q_full),

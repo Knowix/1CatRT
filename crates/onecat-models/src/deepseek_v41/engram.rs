@@ -263,6 +263,7 @@ pub(super) fn engram_wkv_gemm(
         block_n: 32,
         block_k: 32,
         layout: wkv_layout,
+        plan_m: 0, // full-chunk op (input = token ids only), never row-split
     };
     ops_linear::gemm_fp8(sess, &wkv_desc, stream)
 }

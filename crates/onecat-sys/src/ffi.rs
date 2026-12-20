@@ -561,6 +561,9 @@ pub struct OnecatGemmFp8Desc {
     pub block_n: i32,
     pub block_k: i32,
     pub layout: OnecatQuantLayout,
+    /// Dispatch rows (0 = `m`): kernel / split-K / tile choices are made as for `plan_m`
+    /// rows while `m` rows are computed (prefill micro-batches). 0 or >= `m`; QPN8 only.
+    pub plan_m: i32,
 }
 
 impl Default for OnecatGemmFp8Desc {
@@ -579,6 +582,7 @@ impl Default for OnecatGemmFp8Desc {
             block_n: 0,
             block_k: 0,
             layout: OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR,
+            plan_m: 0,
         }
     }
 }
@@ -1280,6 +1284,8 @@ pub struct OnecatDenseLinearExDesc {
     pub fuse_silu_mul: bool,
     pub has_zero_point: bool,
     pub zeros_are_fp16: bool,
+    /// Dispatch rows (0 = `m`), as `OnecatGemmFp8Desc::plan_m`; FP8 path without DirectPush only.
+    pub plan_m: i32,
 }
 
 impl Default for OnecatDenseLinearExDesc {
@@ -1320,6 +1326,7 @@ impl Default for OnecatDenseLinearExDesc {
             fuse_silu_mul: false,
             has_zero_point: false,
             zeros_are_fp16: false,
+            plan_m: 0,
         }
     }
 }

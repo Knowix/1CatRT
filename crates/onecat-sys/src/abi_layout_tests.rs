@@ -2387,6 +2387,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmFp8Desc, layout),
     ),
     (
+        "OnecatGemmFp8Desc",
+        Some("plan_m"),
+        offset_of!(ffi::OnecatGemmFp8Desc, plan_m),
+    ),
+    (
         "OnecatQuantizeNvfp4Desc",
         None,
         size_of::<ffi::OnecatQuantizeNvfp4Desc>(),
@@ -9399,6 +9404,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatDenseLinearExDesc",
         Some("zeros_are_fp16"),
         offset_of!(ffi::OnecatDenseLinearExDesc, zeros_are_fp16),
+    ),
+    (
+        "OnecatDenseLinearExDesc",
+        Some("plan_m"),
+        offset_of!(ffi::OnecatDenseLinearExDesc, plan_m),
     ),
     (
         "OnecatGemmFp8M8xDesc",

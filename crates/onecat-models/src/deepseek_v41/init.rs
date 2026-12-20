@@ -1078,6 +1078,7 @@ impl DeepseekV41Rank {
             ev_shared_start,
             ev_shared_done,
             dense_gemv_x,
+            gemm_plan_rows: 0,
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
             dsv41_vision,
