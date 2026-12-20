@@ -52,3 +52,36 @@ https://docs.nvidia.com/cuda/eula/index.html
 Distributors who publish portable archives must ensure compliance with the
 NVIDIA CUDA Toolkit EULA or publish `--thin` archives that rely on a
 user-installed NVIDIA CUDA 12 runtime.
+
+================================================================================
+3. ExLlamaV3 EXL3 Trellis Format (MIT License)
+================================================================================
+
+The EXL3 trellis decode in csrc/sm70/kernels/common/exl3_trellis.cuh,
+csrc/sm70/kernels/moe/moe_exl3.cu, csrc/sm70/kernels/gemm/exl3_dequant.cu
+and the host reference in csrc/sm70/tests/test_exl3_moe.cu follow
+ExLlamaV3 (https://github.com/turboderp-org/exllamav3), in particular
+exllamav3_ext/quant/codebook.cuh, exl3_dq.cuh, frac.cu and reconstruct.cu.
+Upstream license at https://github.com/turboderp-org/exllamav3/blob/master/LICENSE
+
+MIT License
+
+Copyright (c) 2025 Turboderp
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

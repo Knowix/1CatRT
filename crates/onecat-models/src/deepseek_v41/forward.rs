@@ -11,13 +11,14 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, OnecatHcCollapseExpandDesc, OnecatMlaDcpInt8AttnDesc,
-    OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatHcCollapseExpandDesc,
+    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
 use crate::{
-    ForwardOutcome, GraphCaptureDims, LayerCancelPacer, ModelRunner, StepCancelContext, StepInput,
+    ForwardOutcome, GraphCaptureDims, LayerCancelPacer, ModelRunner, MtpRoundInput, MtpSyncInput,
+    StepCancelContext, StepInput,
 };
 
 use super::DeepseekV41Rank;
@@ -26,54 +27,6 @@ use super::types::{
 };
 
 impl DeepseekV41Rank {
-    /// Warms up Stage 3's 1-hop TP4 NVLink P2P-LL top1x handle before any CUDA Graph capture
-    /// so both standard decode and verify graphs use the lock-free 1-hop top1x fast path.
-    pub fn ensure_lm_head_p2p_ll_ready(&self, comm: Option<&Comm>) -> Result<bool> {
-        if !self.is_last_stage() || !self.lm_head.is_sharded() || self.tp_size != 4 {
-            return Ok(false);
-        }
-        Ok(self.lm_head.ensure_p2p_ll_ready(comm, false)?.is_some())
-    }
-
-    /// Returns the in-graph verify token buffer when Stage-3 Verify CUDA Graphs already fused
-    /// `local_argmax_fp16 + p2p_ll_top1x_tp4` directly into `d_verify_tokens`.
-    #[inline]
-    pub fn verify_tokens_buf(&self) -> Option<&onecat_ops::DeviceBuffer> {
-        if self.is_last_stage()
-            && self.lm_head.is_sharded()
-            && self.tp_size == 4
-            && self.lm_head.p2p_ll_handle().is_some()
-        {
-            Some(&self.lm_head.d_verify_tokens)
-        } else {
-            None
-        }
-    }
-
-    /// Same as `prepare_graph_replay` but launches CPU/IB-peer Engram row gathering asynchronously
-    /// so PP stages overlap Engram fetch with `step_io` H2D and upstream IB recv; caller MUST
-    /// invoke `finish_engram_upload(stream)` right before `graph_cache.launch`.
-    pub fn prepare_graph_replay_async_engram(
-        &mut self,
-        _sess: &Session,
-        input: &StepInput,
-        bucket_size: usize,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        self.step_image_runs.clear();
-        self.reset_c2_slots(&input.reset_state_slots, stream)?;
-        self.prepare_engram_rows(input, bucket_size, true, stream)?;
-        self.step_io.prepare_decode_graph_replay(
-            input,
-            bucket_size,
-            self.dummy_kv_block,
-            self.block_size,
-            self.dummy_state_slot,
-            |s| s,
-            stream,
-        )
-    }
-
     /// Final PP stage: delayed mHC collapse + RMSNorm -> optional row gather -> `lm_head` -> local argmax.
     fn run_final_stage_lm_head(
         &self,
@@ -137,44 +90,6 @@ impl DeepseekV41Rank {
         }
     }
 
-    /// Materializes exact FP16 full logits into `lm_head.d_logits` from the preserved post-norm
-    /// `d_block_out_fp16` hidden states when a Verify step skipped FP16 logits via QPN4-certify
-    /// but the request requires non-greedy sampling, penalties, bitmasks, or logprobs.
-    pub fn materialize_verify_logits_fp16(
-        &self,
-        sess: &Session,
-        num_tokens: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        if self.is_last_stage()
-            && (self.lm_head.is_sharded() || self.rank == 0)
-            && self.lm_head.has_qpn4_certify()
-            && (1..=512).contains(&num_tokens)
-        {
-            self.lm_head.project_logits_only(
-                sess,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
-                num_tokens,
-                DeviceMutPtr::from_buf(&self.d_workspace),
-                self.d_workspace.len(),
-                0,
-                4096,
-                stream,
-            )?;
-        }
-        Ok(())
-    }
-    /// Returns the local layer index `li > 0` of this stage's Engram layer (Stage 0: `L1` ->
-    /// `Some(1)`, Stage 1: `L14` -> `Some(3)`), enabling split CUDA Graph capture `[0..li)` and
-    /// `[li..end)` so Engram IB peer RTT overlaps 100% behind prior layers' GPU compute.
-    #[inline]
-    pub fn engram_split_layer_idx(&self) -> Option<usize> {
-        self.layers
-            .iter()
-            .position(|l| l.engram.is_some())
-            .filter(|&li| li > 0)
-    }
-
     /// Executes a contiguous local layer slice `[start_li..end_li)` with optional stage ingress
     /// and egress, enabling split CUDA Graph capture around Layer-1 Engram without duplicating
     /// forward logic.
@@ -199,6 +114,7 @@ impl DeepseekV41Rank {
             max_kv_len,
             max_blocks_per_seq,
         } = dims;
+        self.localkv.begin_forward(num_seqs, num_tokens, max_q_len);
         // Cooperative abort is enabled ONLY for single-stage runs (never breaks PP stage lockstep).
         let single_stage = self.is_first_stage() && self.is_last_stage();
         let mut pacer = LayerCancelPacer::new(single_stage.then_some(cancel).flatten(), num_tokens);
@@ -212,15 +128,26 @@ impl DeepseekV41Rank {
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
         if run_ingress {
             if self.is_first_stage() {
-                ops_tensor::embedding_lookup_fp16(
-                    DevicePtr::from_buf(&self.step_io.d_token_ids),
-                    self.embed_tokens,
-                    DeviceMutPtr::from_buf(&self.d_block_in),
-                    num_tokens,
-                    self.hidden_size,
-                    self.vocab_size,
-                    stream,
-                )?;
+                if let Some(vp) = &self.embed_vp {
+                    vp.lookup(
+                        comm,
+                        DevicePtr::from_buf(&self.step_io.d_token_ids),
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        self.hidden_size,
+                        stream,
+                    )?;
+                } else {
+                    ops_tensor::embedding_lookup_fp16(
+                        DevicePtr::from_buf(&self.step_io.d_token_ids),
+                        self.embed_tokens,
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        self.hidden_size,
+                        self.vocab_size,
+                        stream,
+                    )?;
+                }
                 if let Some(dv) = self.dsv41_vision.as_mut() {
                     let staged = self.step_io.take_staged_vision_inputs();
                     if !staged.is_empty() {
@@ -283,12 +210,13 @@ impl DeepseekV41Rank {
                         let _ = guard.take();
                     }
                 }
+                self.localkv.finish(false);
                 return Ok(ForwardOutcome::Aborted);
             }
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
             if let Some(engram) = &layer.engram {
                 debug_assert!(!attn_mhc_precomputed);
-                self.run_engram(sess, comm, engram, num_tokens, stream)?;
+                self.run_engram(sess, comm, engram, layer.global_id, num_tokens, stream)?;
             }
 
             // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
@@ -379,9 +307,14 @@ impl DeepseekV41Rank {
                 num_tokens,
                 hidden_elems,
                 fuse_moe_ar,
+                self.moe_ar16.on_for_step(max_q_len),
                 stream,
             )?;
+            // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
+            self.maybe_dump_moe(layer, num_tokens, stream)?;
 
+            // W9 router-id log (diagnostic, off unless ONECAT_DSV41_ROUTE_LOG_DIR; route_log.rs).
+            self.maybe_log_routes(layer.global_id, num_tokens, stream)?;
             // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
             if can_fuse_next_attn {
                 let next_layer = &self.layers[li + 1];
@@ -417,6 +350,7 @@ impl DeepseekV41Rank {
             pacer.after_layer(li, stream)?;
         }
         if !run_egress {
+            self.localkv.finish(true);
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
         if pacer.check_before_head(num_layers) {
@@ -425,15 +359,18 @@ impl DeepseekV41Rank {
                     let _ = guard.take();
                 }
             }
+            self.localkv.finish(false);
             return Ok(ForwardOutcome::Aborted);
         }
 
         // 2. Stage egress: non-last PP stage packs boundary payload into `d_pp_send` (rank 0 sends).
         if !self.is_last_stage() {
             self.pack_pp_egress(num_tokens, hidden_fp32_bytes, pre_bytes, stream)?;
+            self.localkv.finish(true);
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
 
+        self.localkv.finish(true);
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
         Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
             sess,
@@ -460,15 +397,21 @@ impl DeepseekV41Rank {
     }
 }
 
-impl ModelRunner for DeepseekV41Rank {
-    fn prepare_step(
+impl DeepseekV41Rank {
+    /// `prepare_step` on physical state slots (spec mode maps the scheduler's slots first).
+    pub(super) fn prepare_step_phys(
         &mut self,
-        _sess: &Session,
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vram_rt.before_step(input.num_tokens);
+        // Diagnostic captures record the step's first token ids / positions (no-op unless armed).
+        super::diag_capture::note_step(self.rank, &input.token_ids, &input.positions);
         self.step_io.validate_step(input)?;
+        // V9c-s dump (diagnostic): no-op unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set.
+        super::engram_dump::note_step(self.rank, input);
         self.step_image_runs.clear();
+        super::route_log::note_step(self.rank, &input.token_ids, &input.positions)?;
         if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
             let mut run_start = 0i32;
             let mut run_img = input.token_ids[0] == DSV41_IMAGE_TOKEN_ID;
@@ -493,9 +436,26 @@ impl ModelRunner for DeepseekV41Rank {
         }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
-        let async_engram = input.num_tokens > 32;
+        // ONECAT_DSV41_HOSTGAP=1: every step (decode too) waits for its rows at the Engram layer instead.
+        let async_engram = input.num_tokens > 32 || self.hostgap;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
+        self.localkv_prepare(input, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
+    }
+}
+
+impl ModelRunner for DeepseekV41Rank {
+    fn prepare_step(
+        &mut self,
+        _sess: &Session,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.spec_phase_no_gap();
+        match self.spec_map_step(input)? {
+            Some(mapped) => self.spec_prepare_step(&mapped, stream),
+            None => self.prepare_step_phys(input, stream),
+        }
     }
 
     fn prepare_graph_capture(
@@ -504,6 +464,9 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
+        super::engram_dump::note_graph_capture();
+        self.localkv.reset_step();
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
@@ -520,6 +483,7 @@ impl ModelRunner for DeepseekV41Rank {
                 stream,
             )?;
         }
+        self.spec_graph_decode_capture(bucket_size, stream)?;
         Ok(dims)
     }
 
@@ -530,9 +494,31 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.spec_phase_no_gap();
+        let mapped = self.spec_map_step(input)?;
+        let input = mapped.as_ref().unwrap_or(input);
+        self.spec_graph_decode_replay(input, bucket_size, stream)?;
+        self.vram_rt.before_step(input.num_tokens);
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        if self.hostgap {
+            // Both channels fetch in parallel behind the step_io uploads; both uploads are still enqueued on
+            // `stream` before the caller's graph launch.
+            self.engram_rows_start(input, bucket_size, stream)?;
+            self.localkv_prepare(input, stream)?;
+            self.step_io.prepare_decode_graph_replay(
+                input,
+                bucket_size,
+                self.dummy_kv_block,
+                self.block_size,
+                self.dummy_state_slot,
+                |s| s,
+                stream,
+            )?;
+            return self.finish_engram_upload(stream);
+        }
         self.prepare_engram_rows(input, bucket_size, false, stream)?;
+        self.localkv_prepare(input, stream)?;
         self.step_io.prepare_decode_graph_replay(
             input,
             bucket_size,
@@ -575,7 +561,7 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
         let num_layers = self.layers.len();
-        self.forward_prepared_layer_range(
+        let out = self.forward_prepared_layer_range(
             sess,
             comm,
             dims,
@@ -586,7 +572,9 @@ impl ModelRunner for DeepseekV41Rank {
             true,
             cancel,
             stream,
-        )
+        )?;
+        self.spec_after_forward(sess, comm, &out, stream)?;
+        Ok(out)
     }
 
     fn logits_ptr(&self) -> *const c_void {
@@ -633,7 +621,9 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn usable_gdn_slots(&self) -> usize {
-        self.step_io.max_batch
+        self.spec
+            .as_ref()
+            .map_or(self.step_io.max_batch, |s| s.slots.logical_usable())
     }
 
     fn num_gdn_prefix_slots(&self) -> usize {
@@ -641,15 +631,128 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn gdn_prefix_slot_start(&self) -> i32 {
-        self.prefix_slot_start
+        self.spec
+            .as_ref()
+            .map_or(self.prefix_slot_start, |s| s.slots.logical_prefix_start())
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.copy_prefix_state_slots(copies, stream)
+        let copies = self.spec_map_copies(copies, true)?;
+        self.copy_prefix_state_slots(&copies, stream)
     }
 
     fn save_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.copy_prefix_state_slots(copies, stream)
+        let copies = self.spec_map_copies(copies, false)?;
+        self.copy_prefix_state_slots(&copies, stream)
+    }
+
+    fn release_gdn_slots(&mut self, slots: &[i32]) {
+        self.spec_release(slots);
+    }
+
+    fn has_mtp(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    fn mtp_steps(&self) -> usize {
+        self.spec.as_ref().map_or(0, |s| s.cfg.k)
+    }
+
+    fn mtp_max_batch(&self) -> usize {
+        self.spec.as_ref().map_or(0, |s| s.max_batch)
+    }
+
+    fn spec_capture_widths(&self) -> Vec<usize> {
+        self.spec_graph_widths()
+    }
+
+    fn set_mtp_capture_width(&mut self, k: usize) {
+        self.spec_graph_set_width(k);
+    }
+
+    fn prepare_mtp_draft_capture(&mut self, _: &Session, b: usize, st: OnecatStream) -> Result<()> {
+        self.spec_graph_prepare_draft(b, st)
+    }
+
+    fn forward_mtp_draft_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        b: usize,
+        st: OnecatStream,
+    ) -> Result<()> {
+        self.spec_graph_forward_draft(sess, comm, b, st)
+    }
+
+    fn prepare_mtp_verify_capture(
+        &mut self,
+        s: &Session,
+        b: usize,
+        st: OnecatStream,
+    ) -> Result<()> {
+        self.spec_graph_prepare_verify(s, b, st)
+    }
+
+    fn forward_mtp_verify_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        _: usize,
+        st: OnecatStream,
+    ) -> Result<()> {
+        self.spec_graph_forward_verify(sess, comm, st)
+    }
+
+    fn prepare_mtp_sync_capture(&mut self, _: &Session, b: usize, st: OnecatStream) -> Result<()> {
+        self.spec_graph_prepare_sync(b, st)
+    }
+
+    fn forward_mtp_sync_prepared(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        b: usize,
+        st: OnecatStream,
+    ) -> Result<()> {
+        self.spec_graph_forward_sync(sess, comm, b, st)
+    }
+
+    fn mtp_prefill_sync(
+        &mut self,
+        _sess: &Session,
+        _comm: Option<&Comm>,
+        input: &StepInput,
+        sampled_tokens: &[i32],
+        _stream: OnecatStream,
+    ) -> Result<()> {
+        self.spec_prefill_sync(input, sampled_tokens);
+        Ok(())
+    }
+
+    fn execute_mtp_round(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        round: &MtpRoundInput,
+        bucket_size: Option<usize>,
+        stream: OnecatStream,
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
+        match self.spec_graph_round(sess, comm, graph_cache, round, bucket_size, stream)? {
+            Some(out) => Ok(out),
+            None => self.spec_execute_round(sess, comm, round, stream),
+        }
+    }
+
+    fn execute_mtp_sync(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        graph_cache: &GraphCache,
+        sync: &MtpSyncInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.spec_execute_sync_timed(sess, comm, graph_cache, sync, stream)
     }
 
     fn accel_profile(&self) -> Option<&AccelerationProfile> {

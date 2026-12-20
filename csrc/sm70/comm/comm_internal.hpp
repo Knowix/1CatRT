@@ -59,6 +59,17 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t slice_count,
                             OnecatDtype dtype, OnecatStream stream);
 
+// Flat host-mapped / NVLink bodies of the two above, without the optional
+// switch-aware pair-first attempt (ONECAT_HIER_GATHER). The harness calls them
+// directly to compare both paths byte by byte.
+OnecatStatus p2p_all_gather_flat(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t send_count,
+                                 OnecatDtype dtype, OnecatStream stream);
+
+OnecatStatus p2p_all_to_all_flat(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t slice_count,
+                                 OnecatDtype dtype, OnecatStream stream);
+
 OnecatStatus p2p_pair_exchange(OnecatComm comm, const void* send_buf,
                                void* recv_buf, void* self_dst, size_t nbytes,
                                int32_t peer_rank, OnecatStream stream);
