@@ -15,20 +15,30 @@
 
 use std::collections::HashMap;
 
-use onecat_models::deepseek_v41::prompt_chunk_skippable;
+use onecat_models::deepseek_v41::{DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_skippable};
 
 use super::ContinuousScheduler;
 
 impl ContinuousScheduler {
     /// Overrides the env-derived keep row count (`None` = off). Used by tests and explicit configs.
+    /// Clamped to at least 2,668 like the env value (CHECKPOINT-16 F3; CHECKPOINT-14: keep is not tunable).
     pub fn with_prompt_skip_keep(mut self, keep: Option<usize>) -> Self {
-        self.prompt_skip_keep = keep;
+        self.prompt_skip_keep = keep.map(|k| k.max(DSV41_PROMPT_SKIP_KEEP_ROWS));
         self
     }
 
-    /// Whether a prefill step may be marked at all: switch on and a single pipeline stage.
+    /// Whether a prefill step may be marked at all: switch on, a single pipeline stage, and no Prefill
+    /// Lane (its late targets and saves have no D1 guard, CHECKPOINT-16 F2).
     pub(super) fn prompt_skip_enabled(&self) -> bool {
-        self.prompt_skip_keep.is_some() && self.policy.pp_stages() <= 1
+        self.prompt_skip_keep.is_some()
+            && self.policy.pp_stages() <= 1
+            && !self.prefill_lane_enabled()
+    }
+
+    /// A newly admitted sequence starts without a D1 bound: a preempted request re-admitted under the
+    /// same id must not inherit its old `exact_from` (CHECKPOINT-16 F1).
+    pub(super) fn prompt_skip_forget(&mut self, seq_id: u64) {
+        self.prompt_skip_exact_from.remove(&seq_id);
     }
 
     /// Whether chunk `[start, end)` of running sequence `idx` qualifies (see `prompt_chunk_skippable`).
