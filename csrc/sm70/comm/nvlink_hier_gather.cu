@@ -121,14 +121,18 @@ __device__ __forceinline__ void hg_st_unit(uint16_t* d, int u, int nhalf, uint64
   }
 }
 
-template <bool A2A>
+// MB = grid limit in blocks (kHgMaxBlocks, x2 or x4 of it for
+// ONECAT_HIER_BIGCHUNK); the inbox plane is MB x kHgThreads words.
+template <bool A2A, int MB>
 __global__ __launch_bounds__(kHgThreads, 4) void p2p_hier_gather_kernel(HierGatherArgs a) {
+  constexpr size_t kPlane = static_cast<size_t>(MB) * kHgThreads;
+  constexpr size_t kSlot = 2u * kPlane;
   const uint32_t seq = hg_ld_u32(a.ctr + blockIdx.x);
   // Sticky abort: one pinned-host read per block, issued now, consumed at the end.
   const uint32_t aborted0 = (threadIdx.x == 0) ? hg_ld_u32(a.abort_flag) : 0u;
   const uint32_t tag = seq + 1u;
   const uint64_t tg = static_cast<uint64_t>(tag & 0xFFFFu) << 48;
-  const size_t base = static_cast<size_t>(seq & 1u) * kHgSlotWords;
+  const size_t base = static_cast<size_t>(seq & 1u) * kSlot;
   const int u = static_cast<int>(blockIdx.x) * kHgThreads + static_cast<int>(threadIdx.x);
   const int nhalf = a.slice_bytes >> 1;
   const int nunits = (nhalf + 2) / 3;
@@ -153,14 +157,14 @@ __global__ __launch_bounds__(kHgThreads, 4) void p2p_hier_gather_kernel(HierGath
   }
 
   uint64_t* a0_peer = a.a_peer + base + static_cast<size_t>(u);
-  uint64_t* a1_peer = a0_peer + kHgPlaneWords;
+  uint64_t* a1_peer = a0_peer + kPlane;
   uint64_t* b0_cross = a.b_cross + base + static_cast<size_t>(u);
   // Level 1 pushes: everything that depends only on my own input (or a tag
   // refresh of a slot this thread owns but does not use this call).
   if (has || stamp) {
     hg_st(a0_peer, d_q | tg);
     hg_st(b0_cross, d_x | tg);
-    if constexpr (A2A) hg_st(b0_cross + kHgPlaneWords, d_y | tg);
+    if constexpr (A2A) hg_st(b0_cross + kPlane, d_y | tg);
   }
 
   bool ok = true;
@@ -172,7 +176,7 @@ __global__ __launch_bounds__(kHgThreads, 4) void p2p_hier_gather_kernel(HierGath
     const uint64_t v_x = w & kHgPayloadMask;
     uint64_t fwd = v_x;
     if constexpr (A2A) {
-      if (ok) ok = hg_wait(b0_mine + kHgPlaneWords, tag, a.abort_flag, w);
+      if (ok) ok = hg_wait(b0_mine + kPlane, tag, a.abort_flag, w);
       fwd = w & kHgPayloadMask;
     }
     // Level 2: forward what the cross partner sent for my in-pair partner.
@@ -185,7 +189,7 @@ __global__ __launch_bounds__(kHgThreads, 4) void p2p_hier_gather_kernel(HierGath
       if (ok) hg_st_unit(out + static_cast<size_t>(a.rank_q) * sl, u, nhalf, w & kHgPayloadMask);
     }
     if (ok) {
-      ok = hg_wait(a0_mine + kHgPlaneWords, tag, a.abort_flag, w);
+      ok = hg_wait(a0_mine + kPlane, tag, a.abort_flag, w);
       if (ok) hg_st_unit(out + static_cast<size_t>(a.rank_y) * sl, u, nhalf, w & kHgPayloadMask);
     }
     if (ok) hg_st_unit(out + static_cast<size_t>(a.rank) * sl, u, nhalf, d_self);
@@ -202,6 +206,22 @@ __global__ __launch_bounds__(kHgThreads, 4) void p2p_hier_gather_kernel(HierGath
     }
   }
   if (threadIdx.x == 0) hg_st_u32(a.ctr + blockIdx.x, seq + 1u);
+}
+
+using HgKernel = void (*)(HierGatherArgs);
+
+// Kernel for the group's BIGCHUNK factor (1, 2 or 4).
+HgKernel hg_pick(bool a2a, int32_t big) {
+  if (big == 4) {
+    return a2a ? p2p_hier_gather_kernel<true, 4 * kHgMaxBlocks>
+               : p2p_hier_gather_kernel<false, 4 * kHgMaxBlocks>;
+  }
+  if (big == 2) {
+    return a2a ? p2p_hier_gather_kernel<true, 2 * kHgMaxBlocks>
+               : p2p_hier_gather_kernel<false, 2 * kHgMaxBlocks>;
+  }
+  return a2a ? p2p_hier_gather_kernel<true, kHgMaxBlocks>
+             : p2p_hier_gather_kernel<false, kHgMaxBlocks>;
 }
 
 __global__ void hg_probe_kernel(uint64_t* dst, uint64_t v) {
@@ -330,6 +350,8 @@ bool hg_probe_link(int wdev, int rdev, uint64_t* inbox, size_t slot, bool host_m
 }
 
 bool hg_alloc(HierGatherState& h, bool host_l2) {
+  const size_t inbox_bytes = kHgInboxBytes * static_cast<size_t>(h.big);
+  const int32_t max_blocks = kHgMaxBlocks * h.big;
   for (int r = 0; r < 4; ++r) {
     detail::ScopedDevice sd(h.dev[r]);
     if (sd.err != cudaSuccess) return false;
@@ -343,19 +365,22 @@ bool hg_alloc(HierGatherState& h, bool host_l2) {
       return q;
     };
     void* p = nullptr;
-    if ((p = dev_zero(kHgInboxBytes)) == nullptr) return false;
+    if ((p = dev_zero(inbox_bytes)) == nullptr) return false;
     h.a[r] = static_cast<uint64_t*>(p);
-    if ((p = dev_zero(sizeof(uint32_t) * kHgMaxBlocks * kHgClasses)) == nullptr) return false;
+    if ((p = dev_zero(sizeof(uint32_t) * static_cast<size_t>(max_blocks) * kHgClasses)) ==
+        nullptr) {
+      return false;
+    }
     h.ctr[r] = static_cast<uint32_t*>(p);
     if (host_l2) {
-      if (cudaHostAlloc(&p, kHgInboxBytes, cudaHostAllocMapped | cudaHostAllocPortable) !=
+      if (cudaHostAlloc(&p, inbox_bytes, cudaHostAllocMapped | cudaHostAllocPortable) !=
           cudaSuccess) {
         return false;
       }
-      std::memset(p, 0, kHgInboxBytes);
+      std::memset(p, 0, inbox_bytes);
       h.b_host[r] = static_cast<uint64_t*>(p);
     } else {
-      if ((p = dev_zero(kHgInboxBytes)) == nullptr) return false;
+      if ((p = dev_zero(inbox_bytes)) == nullptr) return false;
       h.b_vram[r] = static_cast<uint64_t*>(p);
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
@@ -406,14 +431,14 @@ bool hg_build_args(HierGatherState& h, bool host_l2) {
     if (!map_host(h.abort_host, &dp)) return false;
     a.abort_flag = static_cast<uint32_t*>(dp);
     for (int c = 0; c < kHgClasses; ++c) {
-      const size_t off = static_cast<size_t>(c) * kHgClassWords;
+      const size_t off = static_cast<size_t>(c) * kHgClassWords * static_cast<size_t>(h.big);
       HierGatherArgs& ac = h.args[r][c];
       ac = a;
       ac.a_mine += off;
       ac.a_peer += off;
       ac.b_mine += off;
       ac.b_cross += off;
-      ac.ctr += static_cast<size_t>(c) * kHgMaxBlocks;
+      ac.ctr += static_cast<size_t>(c) * kHgMaxBlocks * static_cast<size_t>(h.big);
     }
   }
   return true;
@@ -454,14 +479,14 @@ OnecatStatus hg_launch_one(OnecatComm comm, const HierGatherState& h, const void
   a.out = recv_buf;
   a.slice_bytes = static_cast<int32_t>(len);
   a.stride_bytes = static_cast<int32_t>(stride);
-  const int nunits = static_cast<int>((len / 2u + 2u) / 3u);
-  const int blocks = (nunits + kHgThreads - 1) / kHgThreads;
-  cudaStream_t cs = detail::unwrap_stream(stream);
-  if (a2a) {
-    p2p_hier_gather_kernel<true><<<blocks, kHgThreads, 0, cs>>>(a);
-  } else {
-    p2p_hier_gather_kernel<false><<<blocks, kHgThreads, 0, cs>>>(a);
+  const int blocks = hier_gather_grid_blocks(len);
+  if (blocks > kHgMaxBlocks * h.big) {
+    onecat::detail::set_last_error("hierarchical TP4 gather: grid %d > %d blocks", blocks,
+                                   kHgMaxBlocks * h.big);
+    return ONECAT_ERR_INTERNAL;
   }
+  const HgKernel k = hg_pick(a2a, h.big);
+  k<<<blocks, kHgThreads, 0, detail::unwrap_stream(stream)>>>(a);
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;
 }
@@ -488,8 +513,9 @@ OnecatStatus hg_launch(OnecatComm comm, const void* send_buf, void* recv_buf, si
   // Multi-row: chunk i = bytes [off, off + len) of every rank slice, back to back on
   // the same stream. From here on only OK or an error is returned (never UNSUPPORTED).
   size_t chunk = 0;
-  const int32_t n = hier_chunk_plan(slice_bytes, kHgMaxSliceBytes, kHgMultiRowMaxSliceBytes,
-                                    kHgMultiRowMaxChunks, &chunk);
+  const int32_t n = hier_bigchunk_plan(slice_bytes, kHgMaxSliceBytes, h.big,
+                                       kHgMultiRowMaxSliceBytes, kHgMultiRowMaxChunks, &chunk);
+  if (n == 0) return ONECAT_ERR_INTERNAL;  // eligibility was checked above
   const auto* in = static_cast<const uint8_t*>(send_buf);
   auto* out = static_cast<uint8_t*>(recv_buf);
   for (int32_t i = 0; i < n; ++i) {
@@ -523,6 +549,7 @@ void HierGatherState::release() noexcept {
   abort_host = nullptr;
   mode = HierGatherMode::OFF;
   multirow = false;
+  big = 1;
 }
 
 void hier_gather_setup(P2PGroup& g) {
@@ -587,6 +614,9 @@ void hier_gather_setup(P2PGroup& g) {
       return;
     }
   }
+  const int32_t mrv = hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW"));
+  const int32_t bgv = hier_bigchunk_parse(std::getenv("ONECAT_HIER_BIGCHUNK"));
+  h.big = (bgv > 1 && mrv == 1) ? bgv : 1;
   if (!hg_alloc(h, host_l2) || !hg_build_args(h, host_l2)) {
     (void)cudaGetLastError();
     h.release();
@@ -620,7 +650,6 @@ void hier_gather_setup(P2PGroup& g) {
                "(larger calls flat)\n",
                h.dev[rank_at[0]], h.dev[rank_at[1]], h.dev[rank_at[2]], h.dev[rank_at[3]],
                host_l2 ? "pinned host RAM" : "direct cross-switch P2P", kHgMaxSliceBytes);
-  const int32_t mrv = hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW"));
   h.multirow = mrv == 1;
   if (mrv == 1) {
     std::fprintf(stderr,
@@ -634,6 +663,13 @@ void hier_gather_setup(P2PGroup& g) {
                  "[1cat-comm] hierarchical pair-first gather multi-row chunking off (unknown "
                  "ONECAT_HIER_MULTIROW value); slices above %zu bytes flat\n",
                  kHgMaxSliceBytes);
+  }
+  if (h.big > 1) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical pair-first gather BIGCHUNK x%d on: multi-row slices "
+                 "run as launches of <= %zu bytes/slice (grid <= %d blocks, inbox %zu bytes)\n",
+                 h.big, kHgMaxSliceBytes * static_cast<size_t>(h.big), kHgMaxBlocks * h.big,
+                 kHgInboxBytes * static_cast<size_t>(h.big));
   }
 }
 
@@ -664,8 +700,10 @@ OnecatStatus hier_tp4_all_to_all(OnecatComm comm, const void* send_buf, void* re
 
 void preload_comm_hier_gather_module() {
   cudaFuncAttributes attr{};
-  (void)cudaFuncGetAttributes(&attr, p2p_hier_gather_kernel<false>);
-  (void)cudaFuncGetAttributes(&attr, p2p_hier_gather_kernel<true>);
+  for (int big = 1; big <= kHierBigMax; big *= 2) {
+    (void)cudaFuncGetAttributes(&attr, hg_pick(false, big));
+    (void)cudaFuncGetAttributes(&attr, hg_pick(true, big));
+  }
 }
 
 // Harness/test hook: calls counted by block 0 of class `cls` on `comm`'s rank
@@ -677,7 +715,8 @@ long long hier_gather_block0_calls(OnecatComm comm, int cls) {
   detail::ScopedDevice sd(comm->device_id);
   uint32_t v = 0;
   if (sd.err != cudaSuccess ||
-      cudaMemcpy(&v, h.ctr[comm->rank] + static_cast<size_t>(cls) * kHgMaxBlocks, sizeof(v),
+      cudaMemcpy(&v, h.ctr[comm->rank] + static_cast<size_t>(cls) * kHgMaxBlocks * h.big,
+                 sizeof(v),
                  cudaMemcpyDeviceToHost) != cudaSuccess) {
     (void)cudaGetLastError();
     return -1;

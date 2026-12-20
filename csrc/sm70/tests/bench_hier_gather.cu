@@ -50,6 +50,12 @@
 //   that many block-0 counter steps per call.
 // env M4_BUSY_US=N: co-residency test (160 x 1024-thread spin kernel next to every
 //   replay on a second stream of the same card).
+// env M4_BUSY_POS=list: busy kernel only on the cards at these pair positions (e.g. "0,2"
+//   = one card of each pair, "0,1" = one pair only); default all four.
+// env ONECAT_HIER_BIGCHUNK=x2|x4 (with ONECAT_HIER_MULTIROW=on): passed through; the route
+//   check then expects the BIGCHUNK launch plan, and the timeout test accepts any slice
+//   that runs as one pair-first launch. The route line also prints the re-stamp launches
+//   (block-0 counter values 0, 1 mod 16,384) that ran in the timed window + warm-up.
 // exit: 0 ok, 4 mode not active, 5 wrong data, 6 timeout/abort, 7 negative control
 //       not detected, 9 new uncorrectable AER, 2 bad args, 3 CUDA/API error
 #include "onecat/comm.h"
@@ -198,6 +204,20 @@ static OnecatStatus run_call(OnecatComm c, const Call& k, const void* in, void* 
                : onecat_comm_all_gather(c, in, out, (size_t)k.bytes, ONECAT_DTYPE_UINT8, st);
 }
 
+// M4_BUSY_POS: comma list of pair positions (0..3) that run the busy kernel; unset or
+// empty = all. Returns the list as printed.
+static std::string busy_positions(const char* v, const int32_t* hpos, int W, bool* on) {
+  bool pos_on[4] = {v == nullptr || v[0] == '\0', v == nullptr || v[0] == '\0',
+                    v == nullptr || v[0] == '\0', v == nullptr || v[0] == '\0'};
+  for (const char* c = v; c && *c; ++c)
+    if (*c >= '0' && *c <= '3') pos_on[*c - '0'] = true;
+  std::string s;
+  for (int p = 0; p < 4; ++p)
+    if (pos_on[p]) s += (s.empty() ? "" : ",") + std::to_string(p);
+  for (int r = 0; r < W; ++r) on[r] = pos_on[hpos[r] & 3];
+  return s.empty() ? "none" : s;
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   if (argc < 7) {
@@ -218,14 +238,16 @@ int main(int argc, char** argv) {
   const bool want_hier = !(mode == "flat" || is_null);
   const bool multirow =
       onecat::comm::hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW")) == 1;
+  const int32_t bigv = onecat::comm::hier_bigchunk_parse(std::getenv("ONECAT_HIER_BIGCHUNK"));
+  const int32_t big = (multirow && bigv > 1) ? bigv : 1;
   // Pair-first launches (block-0 counter steps) one call makes.
   auto launches = [&](const Call& c) -> long {
     if (c.off != 0) return 0;
     if (c.bytes <= kCapSlice) return 1;
     if (!multirow) return 0;
-    return onecat::comm::hier_chunk_plan((size_t)c.bytes, (size_t)kCapSlice,
-                                         onecat::comm::kHgMultiRowMaxSliceBytes,
-                                         onecat::comm::kHgMultiRowMaxChunks, nullptr);
+    return onecat::comm::hier_bigchunk_plan((size_t)c.bytes, (size_t)kCapSlice, big,
+                                            onecat::comm::kHgMultiRowMaxSliceBytes,
+                                            onecat::comm::kHgMultiRowMaxChunks, nullptr);
   };
   std::vector<Call> plan;
   bool plan_ok = true;
@@ -328,6 +350,7 @@ int main(int argc, char** argv) {
     if (!fit_ok || !st_ok) return 5;
   }
   std::printf("# multirow=%d\n", multirow ? 1 : 0);
+  std::printf("# bigchunk=%d\n", big);
   std::printf("# mode=%s hier_mode=%d positions r0..r3=%d,%d,%d,%d kind=%s K=%d inplace=%d calls/graph"
               " ag %ld a2a %ld, max slice %d B\n",
               mode.c_str(), hmode[0], hpos[0], hpos[1], hpos[2], hpos[3], kind.c_str(), K, inplace,
@@ -337,7 +360,7 @@ int main(int argc, char** argv) {
 
   if (neg == 2) {  // ---- timeout / sticky-abort test (no graphs) ----
     const Call c = plan[0];
-    if (c.bytes > kCapSlice) { std::fprintf(stderr, "bad args\n"); return 2; }
+    if (launches(c) != 1) { std::fprintf(stderr, "bad args\n"); return 2; }
     std::vector<double> el(W, 0.0);
     std::vector<long> nonff(W, 0);
     std::vector<int> st2(W, 0);
@@ -390,7 +413,11 @@ int main(int argc, char** argv) {
   }
 
   const long busy_us = std::getenv("M4_BUSY_US") ? std::atol(std::getenv("M4_BUSY_US")) : 0;
-  if (busy_us > 0) std::printf("# co-residency: %ld us busy kernel (160 x 1024 threads) per replay\n", busy_us);
+  bool busy_on[W];
+  const std::string busy_pos = busy_positions(std::getenv("M4_BUSY_POS"), hpos, W, busy_on);
+  if (busy_us > 0)
+    std::printf("# co-residency: %ld us busy kernel (160 x 1024 threads) per replay on positions %s\n",
+                busy_us, busy_pos.c_str());
   const bool ab_flat = check && want_hier;
   struct Rank {
     cudaStream_t st, st2;
@@ -473,11 +500,11 @@ int main(int argc, char** argv) {
       for (long rp = 0; rp < replays; rp += chunk) {
         const long qn = std::min<long>(chunk, replays - rp);
         for (long j = 0; j < qn; ++j) {
-          if (busy_us > 0) busy_k<<<160, 1024, 0, x.st2>>>(busy_us * 1380LL, x.ctr + 1);
+          if (busy_us > 0 && busy_on[r]) busy_k<<<160, 1024, 0, x.st2>>>(busy_us * 1380LL, x.ctr + 1);
           CK(cudaGraphLaunch(x.g, x.st));
         }
         CK(cudaStreamSynchronize(x.st));
-        if (busy_us > 0) CK(cudaStreamSynchronize(x.st2));
+        if (busy_us > 0 && busy_on[r]) CK(cudaStreamSynchronize(x.st2));
         const Call& lc = plan[K - 1];
         if (check) {
           last[r].resize(4 * (size_t)lc.bytes);
@@ -560,8 +587,11 @@ int main(int argc, char** argv) {
       const long long a2 = onecat::comm::hier_gather_block0_calls(comm[r], 1) - c0[r][1];
       route_bad += (ag != exp_ag * reps) + (a2 != exp_a2a * reps);
       if (r == 0)
-        std::printf("  route: pair-first calls rank0 ag %lld (want %ld) a2a %lld (want %ld)\n", ag,
-                    exp_ag * reps, a2, exp_a2a * reps);
+        std::printf("  route: pair-first calls rank0 ag %lld (want %ld) a2a %lld (want %ld) | "
+                    "re-stamp launches ag %lld a2a %lld | bigchunk x%d\n",
+                    ag, exp_ag * reps, a2, exp_a2a * reps,
+                    onecat::comm::hier_restamp_count(c0[r][0], c0[r][0] + ag),
+                    onecat::comm::hier_restamp_count(c0[r][1], c0[r][1] + a2), big);
     }
   }
   uint32_t aborted = 0;

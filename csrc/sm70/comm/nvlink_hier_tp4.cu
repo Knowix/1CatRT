@@ -50,9 +50,16 @@ enum HierFmt : int { kFmtH16 = 0, kFmtH16Exact = 1, kFmtF32 = 2 };
 constexpr long long kHierSpinCycles = 3000000000LL;  // ~2 s at 1.4-1.5 GHz
 constexpr uint32_t kHierStampMask = 0x3FFEu;          // calls 0,1 mod 16384
 // Multi-word units (FP32: 3 words, exact FP16 on L2: 2 words) are stored planar:
-// word j of unit u at j * kHierPlane + u, so one warp store covers 256 contiguous
-// bytes (a strided layout splits it into scattered 8-byte PCIe writes).
+// word j of unit u at j * plane + u, so one warp store covers 256 contiguous
+// bytes (a strided layout splits it into scattered 8-byte PCIe writes). The plane
+// is kHierCapUnits words, or kHierCapUnitsBig for ONECAT_HIER_BIGCHUNK=x4 (the
+// BIG instantiation, used for every call of a group set to x4).
 constexpr size_t kHierPlane = static_cast<size_t>(kHierCapUnits);
+constexpr size_t kHierPlaneBig = static_cast<size_t>(kHierCapUnitsBig);
+// Switch off / x2: exactly the CP-10 inbox layout (class = 2 parities x 3 planes).
+static_assert(2u * 3u * kHierPlane == kHierClassWords, "off layout changed");
+static_assert(kHierClasses * 2u * 3u * kHierPlaneBig * sizeof(uint64_t) == kHierInboxBytesBig,
+              "x4 inbox size");
 
 __device__ __forceinline__ uint64_t hv_ld(const uint64_t* p) {
   uint64_t v;
@@ -152,20 +159,20 @@ __device__ __forceinline__ void hier_store_unit(void* out, int u, int count,
 }
 
 // Push one unit (raw inputs or finals) as 1 H16 word or 3 F32 words.
-template <bool F32>
+template <bool F32, size_t kPlane>
 __device__ __forceinline__ void hier_push_unit(uint64_t* dst,
                                                const uint32_t (&b)[3],
                                                uint32_t tag) {
   if constexpr (F32) {
     hv_st(dst, pack_f1(b[0], tag));
-    hv_st(dst + kHierPlane, pack_f1(b[1], tag));
-    hv_st(dst + 2 * kHierPlane, pack_f1(b[2], tag));
+    hv_st(dst + kPlane, pack_f1(b[1], tag));
+    hv_st(dst + 2 * kPlane, pack_f1(b[2], tag));
   } else {
     hv_st(dst, pack_h3(b[0], b[1], b[2], tag));
   }
 }
 
-template <bool F32>
+template <bool F32, size_t kPlane>
 __device__ __forceinline__ bool hier_recv_unit(const uint64_t* src, uint32_t tag,
                                                uint32_t* abort_flag,
                                                uint32_t (&b)[3]) {
@@ -174,7 +181,7 @@ __device__ __forceinline__ bool hier_recv_unit(const uint64_t* src, uint32_t tag
   if constexpr (F32) {
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
-      ok = ok && hier_wait<true>(src + j * kHierPlane, tag, abort_flag, w);
+      ok = ok && hier_wait<true>(src + j * kPlane, tag, abort_flag, w);
       b[j] = static_cast<uint32_t>(w);
     }
   } else {
@@ -185,18 +192,20 @@ __device__ __forceinline__ bool hier_recv_unit(const uint64_t* src, uint32_t tag
   return ok;
 }
 
-template <int FMT>
+template <int FMT, bool BIG>
 __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel(
     HierTp4Args a) {
   constexpr bool kF32 = (FMT == kFmtF32);
   constexpr size_t kW2 = kF32 ? 3u : (FMT == kFmtH16Exact ? 2u : 1u);  // L2 planes
+  constexpr size_t kP = BIG ? kHierPlaneBig : kHierPlane;
+  constexpr size_t kSlot = 3u * kP;  // words per parity slot
 
   const uint32_t seq = hv_ld_u32(a.ctr + blockIdx.x);
   // Sticky abort: one pinned-host read per block, issued now, consumed at the end
   // (its latency overlaps the exchange).
   const uint32_t aborted0 = (threadIdx.x == 0) ? hv_ld_u32(a.abort_flag) : 0u;
   const uint32_t tag = seq + 1u;
-  const size_t base = static_cast<size_t>(seq & 1u) * kHierSlotWords;
+  const size_t base = static_cast<size_t>(seq & 1u) * kSlot;
   const int t = static_cast<int>(blockIdx.x) * kHierThreads + static_cast<int>(threadIdx.x);
   const int lane = t & 31;
   const int pg = t >> 5;
@@ -213,14 +222,14 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
 
   // L1 push: partner-owned raw inputs (or a tag refresh of an unused slot).
   if (has_prt || stamp) {
-    hier_push_unit<kF32>(a.l1_peer + base + static_cast<size_t>(u_prt), prt, tag);
+    hier_push_unit<kF32, kP>(a.l1_peer + base + static_cast<size_t>(u_prt), prt, tag);
   }
 
   bool ok = true;
   if (has_own) {
     // L1 receive + pair partial (FP32, commutative within the pair).
     uint32_t pr[3];
-    ok = hier_recv_unit<kF32>(a.l1_mine + base + static_cast<size_t>(u_own),
+    ok = hier_recv_unit<kF32, kP>(a.l1_mine + base + static_cast<size_t>(u_own),
                               tag, a.abort_flag, pr);
     float s[3];
 #pragma unroll
@@ -236,21 +245,21 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
       if (ok) {
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-          hv_st(x + j * kHierPlane, pack_f1(__float_as_uint(s[j]), tag));
+          hv_st(x + j * kP, pack_f1(__float_as_uint(s[j]), tag));
         }
       }
       uint32_t q[3] = {0u, 0u, 0u};
-      if (ok) ok = hier_recv_unit<true>(y, tag, a.abort_flag, q);
+      if (ok) ok = hier_recv_unit<true, kP>(y, tag, a.abort_flag, q);
 #pragma unroll
       for (int j = 0; j < 3; ++j) fin[j] = __float_as_uint(s[j] + __uint_as_float(q[j]));
     } else if constexpr (FMT == kFmtH16Exact) {
       if (ok) {
         hv_st(x, pack_h3(mine[0], mine[1], mine[2], tag));
-        hv_st(x + kHierPlane, pack_h3(pr[0], pr[1], pr[2], tag));
+        hv_st(x + kP, pack_h3(pr[0], pr[1], pr[2], tag));
       }
       uint32_t qa[3] = {0u, 0u, 0u}, qb[3] = {0u, 0u, 0u};
-      if (ok) ok = hier_recv_unit<false>(y, tag, a.abort_flag, qa);
-      if (ok) ok = hier_recv_unit<false>(y + kHierPlane, tag, a.abort_flag, qb);
+      if (ok) ok = hier_recv_unit<false, kP>(y, tag, a.abort_flag, qa);
+      if (ok) ok = hier_recv_unit<false, kP>(y + kP, tag, a.abort_flag, qb);
 #pragma unroll
       for (int j = 0; j < 3; ++j) fin[j] = f2h(s[j] + (h2f(qa[j]) + h2f(qb[j])));
     } else {
@@ -259,29 +268,29 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
       for (int j = 0; j < 3; ++j) p16[j] = f2h(s[j]);
       if (ok) hv_st(x, pack_h3(p16[0], p16[1], p16[2], tag));
       uint32_t q[3] = {0u, 0u, 0u};
-      if (ok) ok = hier_recv_unit<false>(y, tag, a.abort_flag, q);
+      if (ok) ok = hier_recv_unit<false, kP>(y, tag, a.abort_flag, q);
 #pragma unroll
       for (int j = 0; j < 3; ++j) fin[j] = f2h(h2f(p16[j]) + h2f(q[j]));
     }
     // L3: publish own finals locally and to the in-pair partner.
     if (ok) {
       hier_store_unit<kF32>(a.out, u_own, a.count, fin);
-      hier_push_unit<kF32>(a.l3_peer + base + static_cast<size_t>(u_own), fin, tag);
+      hier_push_unit<kF32, kP>(a.l3_peer + base + static_cast<size_t>(u_own), fin, tag);
     }
   } else if (stamp) {
     const uint32_t z[3] = {0u, 0u, 0u};
     uint64_t* x = a.l2_cross + base + static_cast<size_t>(u_own);
 #pragma unroll
     for (size_t j = 0; j < kW2; ++j) {
-      hv_st(x + j * kHierPlane, kF32 ? pack_f1(0u, tag) : pack_h3(0u, 0u, 0u, tag));
+      hv_st(x + j * kP, kF32 ? pack_f1(0u, tag) : pack_h3(0u, 0u, 0u, tag));
     }
-    hier_push_unit<kF32>(a.l3_peer + base + static_cast<size_t>(u_own), z, tag);
+    hier_push_unit<kF32, kP>(a.l3_peer + base + static_cast<size_t>(u_own), z, tag);
   }
 
   // L3 receive: finals of the partner-owned unit.
   if (has_prt && ok) {
     uint32_t o[3];
-    ok = hier_recv_unit<kF32>(a.l3_mine + base + static_cast<size_t>(u_prt), tag,
+    ok = hier_recv_unit<kF32, kP>(a.l3_mine + base + static_cast<size_t>(u_prt), tag,
                               a.abort_flag, o);
     if (ok) hier_store_unit<kF32>(a.out, u_prt, a.count, o);
   }
@@ -299,15 +308,19 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
 
 using HierKernel = void (*)(HierTp4Args);
 
-// HOST_L2 and P2P_L2 share one kernel: only the L2 pointers differ.
-HierKernel hier_pick(int fmt) {
+// HOST_L2 and P2P_L2 share one kernel: only the L2 pointers differ. `big`
+// selects the x4 instantiation (larger grid and inbox planes).
+HierKernel hier_pick(int fmt, bool big) {
   switch (fmt) {
     case kFmtH16:
-      return p2p_hier_tp4_allreduce_kernel<kFmtH16>;
+      return big ? p2p_hier_tp4_allreduce_kernel<kFmtH16, true>
+                 : p2p_hier_tp4_allreduce_kernel<kFmtH16, false>;
     case kFmtH16Exact:
-      return p2p_hier_tp4_allreduce_kernel<kFmtH16Exact>;
+      return big ? p2p_hier_tp4_allreduce_kernel<kFmtH16Exact, true>
+                 : p2p_hier_tp4_allreduce_kernel<kFmtH16Exact, false>;
     default:
-      return p2p_hier_tp4_allreduce_kernel<kFmtF32>;
+      return big ? p2p_hier_tp4_allreduce_kernel<kFmtF32, true>
+                 : p2p_hier_tp4_allreduce_kernel<kFmtF32, false>;
   }
 }
 
@@ -437,6 +450,7 @@ bool hier_probe_link(int wdev, int rdev, uint64_t* inbox, size_t slot, bool host
 }
 
 bool hier_alloc(HierTp4State& h, bool host_l2) {
+  const size_t inbox_bytes = h.plane == kHierPlane ? kHierInboxBytes : kHierInboxBytesBig;
   for (int r = 0; r < 4; ++r) {
     detail::ScopedDevice sd(h.dev[r]);
     if (sd.err != cudaSuccess) return false;
@@ -450,23 +464,24 @@ bool hier_alloc(HierTp4State& h, bool host_l2) {
       }
       return q;
     };
-    if ((p = dev_zero(kHierInboxBytes)) == nullptr) return false;
+    if ((p = dev_zero(inbox_bytes)) == nullptr) return false;
     h.l1[r] = static_cast<uint64_t*>(p);
-    if ((p = dev_zero(kHierInboxBytes)) == nullptr) return false;
+    if ((p = dev_zero(inbox_bytes)) == nullptr) return false;
     h.l3[r] = static_cast<uint64_t*>(p);
-    if ((p = dev_zero(sizeof(uint32_t) * kHierMaxBlocks * kHierClasses)) == nullptr) {
+    if ((p = dev_zero(sizeof(uint32_t) * static_cast<size_t>(h.max_blocks) * kHierClasses)) ==
+        nullptr) {
       return false;
     }
     h.ctr[r] = static_cast<uint32_t*>(p);
     if (host_l2) {
-      if (cudaHostAlloc(&p, kHierInboxBytes, cudaHostAllocMapped | cudaHostAllocPortable) !=
+      if (cudaHostAlloc(&p, inbox_bytes, cudaHostAllocMapped | cudaHostAllocPortable) !=
           cudaSuccess) {
         return false;
       }
-      std::memset(p, 0, kHierInboxBytes);
+      std::memset(p, 0, inbox_bytes);
       h.l2_host[r] = static_cast<uint64_t*>(p);
     } else {
-      if ((p = dev_zero(kHierInboxBytes)) == nullptr) return false;
+      if ((p = dev_zero(inbox_bytes)) == nullptr) return false;
       h.l2_vram[r] = static_cast<uint64_t*>(p);
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return false;
@@ -516,7 +531,7 @@ bool hier_build_args(HierTp4State& h, bool host_l2) {
     a.abort_flag = static_cast<uint32_t*>(dp);
     // Class c: its own inbox region and its own per-block counters.
     for (int c = 0; c < kHierClasses; ++c) {
-      const size_t off = static_cast<size_t>(c) * kHierClassWords;
+      const size_t off = static_cast<size_t>(c) * 2u * 3u * h.plane;  // kHierClassWords when off
       HierTp4Args& ac = h.args[r][c];
       ac = a;
       ac.l1_mine += off;
@@ -525,7 +540,7 @@ bool hier_build_args(HierTp4State& h, bool host_l2) {
       ac.l3_peer += off;
       ac.l2_mine += off;
       ac.l2_cross += off;
-      ac.ctr += static_cast<size_t>(c) * kHierMaxBlocks;
+      ac.ctr += static_cast<size_t>(c) * static_cast<size_t>(h.max_blocks);
     }
   }
   return true;
@@ -550,6 +565,9 @@ void HierTp4State::release() noexcept {
   abort_host = nullptr;
   mode = HierTp4Mode::OFF;
   multirow = false;
+  big = 1;
+  max_blocks = kHierMaxBlocks;
+  plane = kHierPlane;
 }
 
 void hier_tp4_setup(P2PGroup& g) {
@@ -614,6 +632,12 @@ void hier_tp4_setup(P2PGroup& g) {
       return;
     }
   }
+  const int32_t mrv = hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW"));
+  const int32_t bgv = hier_bigchunk_parse(std::getenv("ONECAT_HIER_BIGCHUNK"));
+  const int32_t big = (bgv > 1 && mrv == 1) ? bgv : 1;
+  h.big = big;
+  h.max_blocks = big == kHierBigMax ? kHierMaxBlocksBig : kHierMaxBlocks;
+  h.plane = big == kHierBigMax ? kHierPlaneBig : kHierPlane;
   if (!hier_alloc(h, host_l2) || !hier_build_args(h, host_l2)) {
     (void)cudaGetLastError();
     h.release();
@@ -650,8 +674,6 @@ void hier_tp4_setup(P2PGroup& g) {
                h.dev[rank_at[0]], h.dev[rank_at[1]], h.dev[rank_at[2]], h.dev[rank_at[3]],
                host_l2 ? "pinned host RAM" : "direct cross-switch P2P",
                h.exact ? "exact (one rounding)" : "FAST (FP16 partials)", kHierMaxBytes);
-  const char* mr = std::getenv("ONECAT_HIER_MULTIROW");
-  const int32_t mrv = hier_multirow_parse(mr);
   h.multirow = mrv == 1;
   if (mrv == 1) {
     std::fprintf(stderr,
@@ -664,6 +686,20 @@ void hier_tp4_setup(P2PGroup& g) {
                  "[1cat-comm] hierarchical TP4 AR multi-row chunking off (unknown "
                  "ONECAT_HIER_MULTIROW value); calls above %zu bytes flat\n",
                  kHierMaxBytes);
+  }
+  if (big > 1) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical TP4 AR BIGCHUNK x%d on: multi-row calls run as "
+                 "launches of <= %zu bytes (grid <= %d blocks, inbox %zu bytes per level)\n",
+                 big, kHierMaxBytes * static_cast<size_t>(big), h.max_blocks,
+                 h.plane == kHierPlane ? kHierInboxBytes : kHierInboxBytesBig);
+  } else if (bgv < 0) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical TP4 AR BIGCHUNK off (unknown ONECAT_HIER_BIGCHUNK "
+                 "value; x2 or x4)\n");
+  } else if (bgv > 1) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical TP4 AR BIGCHUNK off (needs ONECAT_HIER_MULTIROW=on)\n");
   }
 }
 
@@ -714,11 +750,14 @@ OnecatStatus hier_ar_launch(OnecatComm comm, const HierTp4State& h, const void* 
   a.in = send_buf;
   a.out = recv_buf;
   a.count = static_cast<int32_t>(count);
-  const int nunits = static_cast<int>((count + 2u) / 3u);
-  const int npairs = ((nunits + 31) / 32 + 1) / 2;
-  const int blocks = (npairs * 32 + kHierThreads - 1) / kHierThreads;
+  const int blocks = hier_ar_grid_blocks(count);
+  if (blocks > h.max_blocks) {
+    onecat::detail::set_last_error("hierarchical TP4 all-reduce: grid %d > %d blocks", blocks,
+                                   h.max_blocks);
+    return ONECAT_ERR_INTERNAL;
+  }
   const int fmt = (dtype == ONECAT_DTYPE_FP32) ? kFmtF32 : (h.exact ? kFmtH16Exact : kFmtH16);
-  const HierKernel k = hier_pick(fmt);
+  const HierKernel k = hier_pick(fmt, h.plane != kHierPlane);
   k<<<blocks, kHierThreads, 0, detail::unwrap_stream(stream)>>>(a);
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;
@@ -757,8 +796,9 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
   // From here on only OK or an error is returned (never UNSUPPORTED).
   const size_t total = count * esz;
   size_t chunk = 0;
-  const int32_t n = hier_chunk_plan(total, kHierMaxBytes, kHierArMultiRowMaxBytes,
-                                    kHierArMultiRowMaxChunks, &chunk);
+  const int32_t n = hier_bigchunk_plan(total, kHierMaxBytes, h.big, kHierArMultiRowMaxBytes,
+                                       kHierArMultiRowMaxChunks, &chunk);
+  if (n == 0) return ONECAT_ERR_INTERNAL;  // eligibility was checked above
   const auto* in = static_cast<const uint8_t*>(send_buf);
   auto* out = static_cast<uint8_t*>(recv_buf);
   for (int32_t i = 0; i < n; ++i) {
@@ -776,8 +816,26 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
 void preload_comm_hier_module() {
   cudaFuncAttributes attr{};
   for (int fmt = 0; fmt < 3; ++fmt) {
-    (void)cudaFuncGetAttributes(&attr, hier_pick(fmt));
+    (void)cudaFuncGetAttributes(&attr, hier_pick(fmt, false));
+    (void)cudaFuncGetAttributes(&attr, hier_pick(fmt, true));
   }
+}
+
+// Harness/test hook: launches counted by block 0 of class `cls` (0 = FP16,
+// 1 = FP32) on `comm`'s rank (device read; not for the hot path). -1 when off.
+long long hier_tp4_block0_calls(OnecatComm comm, int cls) {
+  if (!comm || !comm->p2p_group || cls < 0 || cls >= kHierClasses) return -1;
+  const HierTp4State& h = comm->p2p_group->hier;
+  if (h.mode == HierTp4Mode::OFF) return -1;
+  detail::ScopedDevice sd(comm->device_id);
+  uint32_t v = 0;
+  if (sd.err != cudaSuccess ||
+      cudaMemcpy(&v, h.ctr[comm->rank] + static_cast<size_t>(cls) * h.max_blocks, sizeof(v),
+                 cudaMemcpyDeviceToHost) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return -1;
+  }
+  return static_cast<long long>(v);
 }
 
 }  // namespace onecat::comm

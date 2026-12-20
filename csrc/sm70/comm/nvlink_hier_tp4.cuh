@@ -42,6 +42,15 @@ inline constexpr int32_t kHierClasses = 2;  // 0 = FP16 (exact or fast), 1 = FP3
 inline constexpr size_t kHierClassWords = 2u * kHierSlotWords;  // 2 parities
 inline constexpr size_t kHierInboxBytes =
     static_cast<size_t>(kHierClasses) * kHierClassWords * sizeof(uint64_t);  // 1.5 MiB
+// ONECAT_HIER_BIGCHUNK=x4 (nvlink_hier_chunk.cuh): multi-row launches of up to
+// 163,840 FP16 bytes need 107 blocks, so that setting uses a second kernel
+// instantiation with twice the grid and inbox planes (3 MiB per inbox). Off and
+// x2 keep the layout above unchanged (x2 needs at most 54 blocks).
+inline constexpr int32_t kHierMaxBlocksBig = 128;
+inline constexpr int32_t kHierCapUnitsBig = 2 * kHierMaxBlocksBig * kHierThreads;  // 32,768
+inline constexpr size_t kHierInboxBytesBig =
+    static_cast<size_t>(kHierClasses) * 2u * 3u * static_cast<size_t>(kHierCapUnitsBig) *
+    sizeof(uint64_t);  // 3 MiB
 
 enum class HierTp4Mode : int32_t { OFF = 0, HOST_L2 = 1, P2P_L2 = 2 };
 
@@ -67,13 +76,19 @@ struct HierTp4State {
   // ONECAT_HIER_MULTIROW=on: calls above kHierMaxBytes up to kHierArMultiRowMaxBytes
   // run as <= 4 back-to-back in-cap calls (nvlink_hier_chunk.cuh).
   bool multirow = false;
+  // ONECAT_HIER_BIGCHUNK factor (1 = off; 2 / 4 only together with multirow):
+  // the multi-row per-launch cap is big x kHierMaxBytes. max_blocks / plane are
+  // the grid limit and the inbox plane (words) of the kernel in use.
+  int32_t big = 1;
+  int32_t max_blocks = kHierMaxBlocks;
+  size_t plane = static_cast<size_t>(kHierCapUnits);
   int32_t pos[kMaxP2PRanks] = {};  // rank -> position (pos^1 partner, pos^2 cross)
   int32_t dev[4] = {};
   uint64_t* l1[4] = {};
   uint64_t* l3[4] = {};
   uint64_t* l2_vram[4] = {};
   uint64_t* l2_host[4] = {};
-  uint32_t* ctr[4] = {};  // kHierClasses x kHierMaxBlocks per rank
+  uint32_t* ctr[4] = {};  // kHierClasses x max_blocks per rank
   uint32_t* abort_host = nullptr;
   HierTp4Args args[4][kHierClasses] = {};
 
@@ -118,5 +133,10 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
                                  OnecatDtype dtype, OnecatStream stream);
 
 void preload_comm_hier_module();
+
+// Harness/test hook: launches counted by block 0 of class `cls` (0 = FP16,
+// 1 = FP32) on this rank; -1 when the path is off. Device read, never on the hot
+// path.
+long long hier_tp4_block0_calls(OnecatComm comm, int cls);
 
 }  // namespace onecat::comm

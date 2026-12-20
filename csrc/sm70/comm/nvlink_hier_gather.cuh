@@ -40,6 +40,11 @@ inline constexpr size_t kHgClassWords = 2u * kHgSlotWords;   // 2 parities
 inline constexpr size_t kHgInboxBytes =
     static_cast<size_t>(kHgClasses) * kHgClassWords * sizeof(uint64_t);  // 256 KiB
 
+// ONECAT_HIER_BIGCHUNK=x2 / x4 (nvlink_hier_chunk.cuh): multi-row launches of up
+// to 40,960 / 81,920 bytes per slice need 54 / 107 blocks, so those settings use
+// kernel instantiations with a 2x / 4x grid limit and inbox plane (512 KiB /
+// 1 MiB per inbox). Off keeps the layout above unchanged.
+
 enum class HierGatherMode : int32_t { OFF = 0, HOST_L2 = 1, P2P_L2 = 2 };
 
 // Per-rank kernel arguments (pointers valid in that rank's device context).
@@ -67,12 +72,16 @@ struct HierGatherState {
   // kHgMultiRowMaxSliceBytes run as <= 7 back-to-back in-cap calls on strided
   // sub-ranges of every slice (nvlink_hier_chunk.cuh).
   bool multirow = false;
+  // ONECAT_HIER_BIGCHUNK factor (1 = off; 2 / 4 only together with multirow):
+  // the multi-row per-launch cap is big x kHgMaxSliceBytes; the grid limit and
+  // inbox plane (words) are big x kHgMaxBlocks and big x kHgCapUnits.
+  int32_t big = 1;
   int32_t pos[kMaxP2PRanks] = {};  // rank -> position (pos^1 partner, pos^2 cross)
   int32_t dev[4] = {};
   uint64_t* a[4] = {};
   uint64_t* b_vram[4] = {};
   uint64_t* b_host[4] = {};
-  uint32_t* ctr[4] = {};  // kHgClasses x kHgMaxBlocks per rank
+  uint32_t* ctr[4] = {};  // kHgClasses x (big x kHgMaxBlocks) per rank
   uint32_t* abort_host = nullptr;
   HierGatherArgs args[4][kHgClasses] = {};
 

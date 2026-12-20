@@ -185,6 +185,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_prefill_comm.cu")
 endif()
 onecat_add_test_if_exists(test_hier_tp4_cap "tests/test_hier_tp4_cap")
 onecat_add_test_if_exists(test_hier_multirow_plan "tests/test_hier_multirow_plan")
+onecat_add_test_if_exists(test_hier_bigchunk_plan "tests/test_hier_bigchunk_plan")
 
 # Manual single-GPU lever-3 kernel test (auditor L3-2; not a CTest: it uses a GPU and runs only
 # under the lab GPU lock with the pre-flight; see lab-notes optb/prefill-comm/LEVER3-RUNLIST.md).

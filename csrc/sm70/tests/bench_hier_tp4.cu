@@ -46,6 +46,16 @@
 // env M4_BUSY_US=N: co-residency test. Next to every graph replay a 160 x 1024-thread
 //   kernel spins N us on a second stream of the same card (all SMs busy), so the
 //   all-reduce blocks must wait for SM slots; there must be no abort and no wrong data.
+// env M4_BUSY_POS=list: busy kernel only on the cards at these pair positions (e.g. "0,2"
+//   = one card of each pair, "0,1" = one pair only); default all four.
+// env ONECAT_HIER_BIGCHUNK=x2|x4 (with ONECAT_HIER_MULTIROW=on): passed through; multi-row
+//   calls then run as the BIGCHUNK launch plan. The route line counts the launches of
+//   each class (block-0 counters, want = the plan) and the re-stamp launches (counter
+//   values 0, 1 mod 16,384) in the warm-up + timed replays.
+// env M4_AB_OFF=1 (needs CHECK 1, INPLACE 0, ONECAT_HIER_BIGCHUNK set): a second comm
+//   group is created with ONECAT_HIER_BIGCHUNK unset (today's launch plan); every call
+//   runs again on it from the same input into a second buffer and the two outputs are
+//   compared bit for bit ("vs-off mismatch", must be 0, also under NEG 1).
 // exit: 0 ok, 4 mode not active, 5 wrong data, 6 timeout/abort, 7 negative
 //       control not detected, 9 new uncorrectable AER, 2 bad args, 3 CUDA/API error
 #include "onecat/comm.h"
@@ -56,6 +66,7 @@
 
 namespace onecat::comm {  // internal lib1cat_sm70 symbols (comm/nvlink_hier_tp4.cuh)
 bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept;
+long long hier_tp4_block0_calls(OnecatComm comm, int cls);
 OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf, void* recv_buf,
                                  size_t count, OnecatDtype dtype, OnecatStream stream);
 }  // namespace onecat::comm
@@ -171,6 +182,10 @@ __global__ void ts_k(u64* ts, const unsigned* ctr, int k) {
   ts[(*ctr + (unsigned)k) % kTsn] = t;
 }
 __global__ void inc_k(unsigned* c, int k) { *c += (unsigned)k; }
+__global__ void cmp_k(const void* a, const void* b, int n, int f32, u64* diff) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n && load_bits(f32, a, i) != load_bits(f32, b, i)) atomicAdd(diff, 1ull);
+}
 __global__ void busy_k(long long cycles, unsigned* sink) {
   const long long t0 = clock64();
   unsigned x = threadIdx.x;
@@ -203,6 +218,20 @@ static std::vector<long> aer_cor() {
   return v;
 }
 
+// M4_BUSY_POS: comma list of pair positions (0..3) that run the busy kernel; unset or
+// empty = all. Returns the list as printed.
+static std::string busy_positions(const char* v, const int32_t* hpos, int W, bool* on) {
+  const bool all = v == nullptr || v[0] == '\0';
+  bool pos_on[4] = {all, all, all, all};
+  for (const char* c = v; c && *c; ++c)
+    if (*c >= '0' && *c <= '3') pos_on[*c - '0'] = true;
+  std::string s;
+  for (int p = 0; p < 4; ++p)
+    if (pos_on[p]) s += (s.empty() ? "" : ",") + std::to_string(p);
+  for (int r = 0; r < W; ++r) on[r] = pos_on[hpos[r] & 3];
+  return s.empty() ? "none" : s;
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   if (argc < 7) {
@@ -227,6 +256,17 @@ int main(int argc, char** argv) {
   bool plan_ok = K > 0 && bytes > 0 && (bytes % 4 == 0 || dt == "rows");
   const bool multirow =
       onecat::comm::hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW")) == 1;
+  const int32_t bigv = onecat::comm::hier_bigchunk_parse(std::getenv("ONECAT_HIER_BIGCHUNK"));
+  const int32_t big = (multirow && bigv > 1) ? bigv : 1;
+  const bool ab_off = std::getenv("M4_AB_OFF") && std::atoi(std::getenv("M4_AB_OFF")) == 1;
+  // Hierarchical launches (block-0 counter steps) one call of b bytes makes.
+  auto launches = [&](long b) -> long {
+    if (b <= kCapBytes) return 1;
+    if (!multirow) return 0;
+    return onecat::comm::hier_bigchunk_plan((size_t)b, (size_t)kCapBytes, big,
+                                            onecat::comm::kHierArMultiRowMaxBytes,
+                                            onecat::comm::kHierArMultiRowMaxChunks, nullptr);
+  };
   // Payloads that take the hierarchical path: in-cap, or multi-row when enabled.
   auto hier_bytes = [&](long b) {
     return b <= kCapBytes ||
@@ -273,7 +313,8 @@ int main(int argc, char** argv) {
   }
   if (!plan_ok || iters <= 0 || neg < 0 || neg > 2 ||
       (base != "flat" && base != "auto" && base != "host" && base != "p2p" && !is_null) ||
-      (neg == 2 && (is_null || base == "flat"))) {
+      (neg == 2 && (is_null || base == "flat")) ||
+      (ab_off && (!check || inplace || big == 1 || is_null || base == "flat" || neg == 2))) {
     std::fprintf(stderr, "bad args\n");
     return 2;
   }
@@ -303,6 +344,23 @@ int main(int argc, char** argv) {
   uint32_t habort[W];
   for (int r = 0; r < W; ++r)
     OK(onecat_comm_hier_status(comm[r], &hmode[r], &hexact[r], &hpos[r], &habort[r]));
+  OnecatComm comm_off[W] = {};
+  if (ab_off) {  // same sessions, BIGCHUNK unset: today's launch plan
+    const std::string bc = std::getenv("ONECAT_HIER_BIGCHUNK");
+    unsetenv("ONECAT_HIER_BIGCHUNK");
+    OK(onecat_comm_create_local_p2p(sess, W, comm_off));
+    setenv("ONECAT_HIER_BIGCHUNK", bc.c_str(), 1);
+    for (int r = 0; r < W; ++r) {
+      int32_t m2, e2, p2;
+      uint32_t a2;
+      OK(onecat_comm_hier_status(comm_off[r], &m2, &e2, &p2, &a2));
+      if (m2 != hmode[r] || e2 != hexact[r] || p2 != hpos[r]) {
+        std::printf("A/B group differs on rank %d (mode %d/%d exact %d/%d pos %d/%d)\n", r,
+                    m2, hmode[r], e2, hexact[r], p2, hpos[r]);
+        return 4;
+      }
+    }
+  }
   const bool want_hier = !(base == "flat" || is_null);
   for (int r = 0; r < W; ++r) {
     if ((hmode[r] != 0) != want_hier || (want_hier && base == "host" && hmode[r] != 1) ||
@@ -364,6 +422,7 @@ int main(int argc, char** argv) {
     long f16c = 0, f32c = 0, e16 = 0, e32 = 0;
     for (int k = 0; k < K; ++k) (pf32[k] ? f32c : f16c)++, (pf32[k] ? e32 : e16) += pn[k];
     std::printf("# multirow=%d\n", multirow ? 1 : 0);
+    std::printf("# bigchunk=%d ab_off=%d\n", big, ab_off ? 1 : 0);
     std::printf("# mode=%s hier_mode=%d exact=%d pairs=(%d,%d)+(%d,%d) dtype=%s n=%d K=%d inplace=%d"
                 " | plan per graph: %ld FP16 calls (%ld elems), %ld FP32 calls (%ld elems), max %d B\n",
                 mode.c_str(), hmode[0], hexact[0], q.a0, q.a1, q.b0, q.b1, dt.c_str(), n, K,
@@ -433,11 +492,15 @@ int main(int argc, char** argv) {
   }
 
   const long busy_us = std::getenv("M4_BUSY_US") ? std::atol(std::getenv("M4_BUSY_US")) : 0;
-  if (busy_us > 0) std::printf("# co-residency: %ld us busy kernel (160 x 1024 threads) per replay\n", busy_us);
+  bool busy_on[W];
+  const std::string busy_pos = busy_positions(std::getenv("M4_BUSY_POS"), hpos, W, busy_on);
+  if (busy_us > 0)
+    std::printf("# co-residency: %ld us busy kernel (160 x 1024 threads) per replay on positions %s\n",
+                busy_us, busy_pos.c_str());
   struct Rank {
     cudaStream_t st, st2;
     OnecatStream ost;
-    void *in, *out;
+    void *in, *out, *out2;
     unsigned* ctr;
     u64 *bad, *hash, *ts;
     cudaGraphExec_t g;
@@ -451,9 +514,11 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&x.in, (size_t)nmax_bytes));
     x.out = x.in;
     if (!inplace || !check) CK(cudaMalloc(&x.out, (size_t)nmax_bytes));
+    x.out2 = nullptr;
+    if (ab_off) CK(cudaMalloc(&x.out2, (size_t)nmax_bytes));
     CK(cudaMalloc(&x.ctr, 8)); CK(cudaMemset(x.ctr, 0, 4));
     CK(cudaStreamCreateWithFlags(&x.st2, cudaStreamNonBlocking));
-    CK(cudaMalloc(&x.bad, 8)); CK(cudaMemset(x.bad, 0, 8));
+    CK(cudaMalloc(&x.bad, 16)); CK(cudaMemset(x.bad, 0, 16));  // [1] = A/B mismatches
     CK(cudaMalloc(&x.hash, (size_t)kRing * 8)); CK(cudaMemset(x.hash, 0, (size_t)kRing * 8));
     CK(cudaMalloc(&x.ts, (size_t)kTsn * 8)); CK(cudaMemset(x.ts, 0, (size_t)kTsn * 8));
     if (!check) gen_k<<<(nb16 + 255) / 256, 256, 0, x.st>>>(x.in, nb16, 0, r, x.ctr, 0, 0, x.hash);
@@ -466,6 +531,11 @@ int main(int argc, char** argv) {
         OK(onecat_comm_all_reduce(comm[r], x.in, x.out, (size_t)kn,
                                   kf ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, x.ost));
       if (check) check_k<<<gb, 256, 0, x.st>>>(x.out, kn, kf, x.ctr, k, pq[k], x.bad, x.hash);
+      if (ab_off) {
+        OK(onecat_comm_all_reduce(comm_off[r], x.in, x.out2, (size_t)kn,
+                                  kf ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, x.ost));
+        cmp_k<<<gb, 256, 0, x.st>>>(x.out, x.out2, kn, kf, x.bad + 1);
+      }
       else ts_k<<<1, 1, 0, x.st>>>(x.ts, x.ctr, k);
     }
     inc_k<<<1, 1, 0, x.st>>>(x.ctr, K);
@@ -474,6 +544,9 @@ int main(int argc, char** argv) {
     CK(cudaGraphInstantiate(&x.g, gr, 0));
     CK(cudaGraphDestroy(gr));
   }
+  long long c0[W][2];
+  for (int r = 0; r < W; ++r)
+    for (int cls = 0; cls < 2; ++cls) c0[r][cls] = onecat::comm::hier_tp4_block0_calls(comm[r], cls);
 
   const long replays = (iters + K - 1) / K;
   const int chunk = (int)std::max(1L, std::min(replays, 2000L / K));
@@ -501,11 +574,11 @@ int main(int argc, char** argv) {
       for (long rp = 0; rp < replays; rp += chunk) {
         const long qn = std::min<long>(chunk, replays - rp);
         for (long j = 0; j < qn; ++j) {
-          if (busy_us > 0) busy_k<<<160, 1024, 0, x.st2>>>(busy_us * 1380LL, x.ctr + 1);
+          if (busy_us > 0 && busy_on[r]) busy_k<<<160, 1024, 0, x.st2>>>(busy_us * 1380LL, x.ctr + 1);
           CK(cudaGraphLaunch(x.g, x.st));
         }
         CK(cudaStreamSynchronize(x.st));
-        if (busy_us > 0) CK(cudaStreamSynchronize(x.st2));
+        if (busy_us > 0 && busy_on[r]) CK(cudaStreamSynchronize(x.st2));
         const long s_lo = (rp + 1) * K, s_hi = (rp + 1 + qn) * K;  // calls in this chunk
         const int lk = (int)((s_hi - 1) % K), ln = pn[lk], lf = pf32[lk];
         if (check) {
@@ -563,13 +636,14 @@ int main(int argc, char** argv) {
   const double el = std::chrono::duration<double>(t1 - t0).count();
   const long calls = done.load() * K;
 
-  u64 bad = 0;
+  u64 bad = 0, bad_ab = 0;
   double mean = 0, p50 = 0, p99 = 0, mx = 0;
   for (int r = 0; r < W; ++r) {
     CK(cudaSetDevice(onecat_session_device_id(sess[r])));
-    u64 b = 0;
-    CK(cudaMemcpy(&b, R[r].bad, 8, cudaMemcpyDeviceToHost));
-    bad += b;
+    u64 b[2] = {0, 0};
+    CK(cudaMemcpy(b, R[r].bad, 16, cudaMemcpyDeviceToHost));
+    bad += b[0];
+    bad_ab += b[1];
     if (!check && (done.load() + 1) * K <= kTsn) {
       const size_t tot = (size_t)(done.load() + 1) * K;
       std::vector<u64> t(tot);
@@ -591,26 +665,52 @@ int main(int argc, char** argv) {
       }
     }
   }
+  // Route check: block-0 counters advance once per hierarchical launch of that class.
+  long route_bad = 0;
+  if (want_hier) {
+    long exp16 = 0, exp32 = 0;
+    for (int k = 0; k < K; ++k) (pf32[k] ? exp32 : exp16) += launches((long)pn[k] * (pf32[k] ? 4 : 2));
+    const long reps = done.load() + 1;  // + warm-up replay
+    for (int r = 0; r < W; ++r) {
+      const long long g16 = onecat::comm::hier_tp4_block0_calls(comm[r], 0) - c0[r][0];
+      const long long g32 = onecat::comm::hier_tp4_block0_calls(comm[r], 1) - c0[r][1];
+      route_bad += (g16 != exp16 * reps) + (g32 != exp32 * reps);
+      if (r == 0)
+        std::printf("  route: hier launches rank0 f16 %lld (want %ld) f32 %lld (want %ld) | "
+                    "re-stamp launches f16 %lld f32 %lld | bigchunk x%d\n",
+                    g16, exp16 * reps, g32, exp32 * reps,
+                    onecat::comm::hier_restamp_count(c0[r][0], c0[r][0] + g16),
+                    onecat::comm::hier_restamp_count(c0[r][1], c0[r][1] + g32), big);
+    }
+  }
   uint32_t aborted = 0;
   for (int r = 0; r < W; ++r) {
     int32_t a, b, c;
     uint32_t ab = 0;
     OK(onecat_comm_hier_status(comm[r], &a, &b, &c, &ab));
     aborted |= ab;
+    if (ab_off) {
+      OK(onecat_comm_hier_status(comm_off[r], &a, &b, &c, &ab));
+      aborted |= ab;
+    }
   }
   std::printf(
       "%-9s %s %6ld B: %s mean %.2f p50 %.2f p99 %.2f max %.1f us | wall/call %.2f us | calls %ld | "
-      "wrong %llu | hash-mismatch %ld | cpu-ref %ld wrong in %ld checks%s%s%s\n",
+      "wrong %llu | hash-mismatch %ld | cpu-ref %ld wrong in %ld checks | vs-off mismatch %llu%s | "
+      "route %s%s%s%s\n",
       mode.c_str(), dt.c_str(), bytes, check ? "(check run, no timer)" : "in-graph",
       mean, p50, p99, mx, calls ? el * 1e6 / (double)calls : 0.0, calls, bad, hash_bad, cpu_bad,
-      cpu_checked, aborted ? " ABORTED(spin timeout)" : "",
+      cpu_checked, bad_ab, ab_off ? "" : " (n/a)",
+      want_hier ? (route_bad ? "WRONG" : "ok") : "n/a", aborted ? " ABORTED(spin timeout)" : "",
       stop.load() == 9 ? " STOPPED(new uncorrectable AER)" : "",
       neg ? " (negative control: wrong must be > 0)" : "");
   const long unc = aer_report();
   for (int r = 0; r < W; ++r) onecat_comm_destroy(comm[r]);
+  if (ab_off)
+    for (int r = 0; r < W; ++r) onecat_comm_destroy(comm_off[r]);
   if (unc || stop.load() == 9) { std::printf("ABORT: new uncorrectable PCIe error\n"); return 9; }
   if (aborted) return 6;
   if (stop.load() != 0 && stop.load() != 1) return 6;
-  if (neg) return bad ? 0 : 7;
-  return (bad || hash_bad || cpu_bad) ? 5 : 0;
+  if (neg) return (bad && !bad_ab && !route_bad) ? 0 : 7;
+  return (bad || hash_bad || cpu_bad || bad_ab || route_bad) ? 5 : 0;
 }
