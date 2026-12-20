@@ -17,6 +17,19 @@ use std::path::Path;
 use anyhow::{Result, bail, ensure};
 use onecat_weights::{OnecwFile, WeightArena};
 
+/// Prefill shadows of the other DCP shards (lever 3 `ONECAT_PREFILL_LOCALKV`, W13 #5 `ONECAT_PREFILL_LOCALIDX`):
+/// with DCP 1 (this switch, or TP 1) every rank already holds the whole KV and index keys and the prefill
+/// attention has no DCP collective, so there is nothing to shadow: logged, not refused.
+pub(super) fn shadow_wanted(requested: bool, dcp_size: usize, rank: usize, env: &str) -> bool {
+    if requested && dcp_size == 1 {
+        tracing::info!(
+            rank,
+            "{env}=1 ignored with dcp_size 1 (whole KV on every rank, no shadow)"
+        );
+    }
+    requested && dcp_size != 1
+}
+
 /// Opens the EXL3 source (`weights::open_exl3_source`) and returns it with the W18 switch state
 /// (`dcp_size` 1 at TP > 1), after the switch line and topology check (`check_load`).
 pub(super) fn open_source(

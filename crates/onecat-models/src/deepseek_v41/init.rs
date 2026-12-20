@@ -62,8 +62,7 @@ impl DeepseekV41Rank {
         // Diagnostic captures (ONECAT_DSV41_*_DUMP_*) are eager only: refuse the load if one is armed
         // with CUDA graphs on, or if a value does not parse (auditor CHECKPOINT-6 1.1).
         super::diag_capture::check_at_load(plan.enable_cudagraph, rank)?;
-        // W18 per-layer probe (ONECAT_DSV41_PROBE_DIR): eager only, refused with graphs on.
-        super::layer_probe::check_at_load(plan.enable_cudagraph, rank)?;
+        super::layer_probe::check_at_load(plan.enable_cudagraph, rank)?; // W18 probe: eager only
         super::engram_peer::maybe_start_engram_peer_server();
         // W9 router-id log (ONECAT_DSV41_ROUTE_LOG_DIR): eager only, refused with graphs on.
         super::route_log::check_at_load(plan.enable_cudagraph, rank, tp_size)?;
