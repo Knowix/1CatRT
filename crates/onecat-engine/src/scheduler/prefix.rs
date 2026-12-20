@@ -772,6 +772,7 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Result<AdmittedPrefixPlan> {
+        self.prompt_skip_forget(seq_id);
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
 

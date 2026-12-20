@@ -304,3 +304,82 @@ fn d1_save_guard_refuses_an_injected_target() {
     assert!(!injected_target_saves(Some(KEEP)).contains(&(1, 4_992)));
     assert!(injected_target_saves(None).contains(&(1, 4_992)));
 }
+
+/// CHECKPOINT-16 F1: a sequence admitted again under an id that still has a D1 bound (a preempted
+/// request) starts from a clean bound. A 6,000-row prompt skips up to row 3,072, so its own bound is
+/// 5,740 and the replay save at 5,984 is allowed; the stale bound 40,000 must not refuse it.
+#[test]
+fn f1_readmitted_sequence_drops_its_old_bound() {
+    let mut sched = hybrid_sched(Some(KEEP));
+    sched.prompt_skip_exact_from.insert(1, 40_000);
+    let (req, _rx) = make_req(1, 6_000);
+    sched.enqueue(req);
+    let (marked, saves) = drive(&mut sched, |s| s.running.is_empty() && s.waiting.is_empty());
+    assert_eq!(marked.last(), Some(&3_072), "skipped chunks: {marked:?}");
+    assert!(
+        saves.contains(&(1, 5_984)),
+        "replay save refused: {saves:?}"
+    );
+}
+
+/// CHECKPOINT-16 F2: the Prefill Lane plans targets and saves without the D1 guard, so the skip is off
+/// whenever the lane is enabled.
+#[test]
+fn f2_prefill_lane_turns_the_skip_off() {
+    let plan = onecat_plan::PrefillLanePlan::resolve(80, 7, 0, 8 << 30, 4, true, 8, true);
+    let sched = plain_sched(Some(KEEP)).with_prefill_lane(plan);
+    assert!(
+        sched.prefill_lane_enabled(),
+        "the lane plan must be enabled"
+    );
+    assert!(!sched.prompt_skip_enabled());
+    assert!(plain_sched(Some(KEEP)).prompt_skip_enabled());
+}
+
+/// CHECKPOINT-16 F3: an explicit keep below 2,668 is clamped like the env value.
+#[test]
+fn f3_explicit_keep_is_clamped() {
+    assert_eq!(plain_sched(Some(16)).prompt_skip_keep, Some(KEEP));
+    assert_eq!(plain_sched(Some(KEEP + 1)).prompt_skip_keep, Some(KEEP + 1));
+    assert_eq!(plain_sched(None).prompt_skip_keep, None);
+}
+
+/// The GPU test G shape (CHECKPOINT-16): A = 7,588 rows; B = A[..3000] + 2,000 other rows, admitted
+/// while A is at row 1,024; C = A[..3000] + 200 other rows after both finished. Returns every state save
+/// and C's first prefill row (the cached prefix).
+fn g_scenario(keep: Option<usize>) -> (Vec<(u64, usize)>, usize) {
+    let mut sched = hybrid_sched(keep);
+    let (a, _ra) = make_req(1, 7_588);
+    let (mut b, _rb) = make_req(2, 5_000);
+    let (mut c, _rc) = make_req(3, 3_200);
+    b.prompt_tokens[..3_000].copy_from_slice(&a.prompt_tokens[..3_000]);
+    c.prompt_tokens[..3_000].copy_from_slice(&a.prompt_tokens[..3_000]);
+    assert_ne!(b.prompt_tokens[3_000], a.prompt_tokens[3_000]);
+    assert_ne!(c.prompt_tokens[3_000], a.prompt_tokens[3_000]);
+    sched.enqueue(a);
+    let (_, mut saves) = drive(&mut sched, |s| processed(s, 1) >= Some(1_024));
+    sched.enqueue(b);
+    saves.extend(drive(&mut sched, |s| s.running.is_empty() && s.waiting.is_empty()).1);
+    sched.enqueue(c);
+    let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+        panic!("expected C's first prefill step");
+    };
+    assert_eq!(step.input.num_seqs, 1);
+    (saves, step.input.positions[0] as usize)
+}
+
+#[test]
+fn g_shape_reuses_the_split_in_both_arms() {
+    let (on, c_on) = g_scenario(Some(KEEP));
+    let (off, c_off) = g_scenario(None);
+    assert_eq!((c_on, c_off), (2_992, 2_992), "C's cached prefix");
+    assert!(
+        !on.contains(&(1, 2_992)),
+        "ON: A must not save the split: {on:?}"
+    );
+    assert!(on.contains(&(2, 2_992)), "ON: B saves the split: {on:?}");
+    assert!(
+        off.contains(&(1, 2_992)) || off.contains(&(2, 2_992)),
+        "OFF: {off:?}"
+    );
+}
