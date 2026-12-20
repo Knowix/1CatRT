@@ -22,6 +22,7 @@ use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
 use super::sampler::SamplerBuffers;
+use super::spec_extra_capture::capture_extra_verify_widths;
 use super::types::{
     OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
 };
@@ -349,7 +350,7 @@ pub(super) fn capture_decode_bucket_lockstep(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_mtp_phase(
+pub(super) fn capture_mtp_phase(
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,
     graph_barrier: &Barrier,
@@ -489,6 +490,9 @@ pub(super) fn capture_mtp_bucket_lockstep(
             );
         }
         return Ok(false);
+    }
+    if k == max_k {
+        capture_extra_verify_widths(ctx, runner, graph_cache, b, k, stream)?;
     }
     Ok(true)
 }

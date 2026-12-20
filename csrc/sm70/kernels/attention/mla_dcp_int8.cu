@@ -932,6 +932,82 @@ OnecatStatus launch_mla_dcp_hmma_p2p_out(
 // C ABI Exports
 // ============================================================================
 
+// ============================================================================
+// 4b. Pair-first DCP merge (ONECAT_DSV41_DCP_PAIRFIRST): two shard partials ->
+//     one pair partial (FP16 O, FP32 LSE) in the same slot layout, no sink and
+//     no RoPE (the final combine adds both). Same arithmetic as the combine
+//     kernel restricted to two shards: m = max(la, lb), w = exp(l - m),
+//     O = fp16((wa*Oa + wb*Ob) / (wa + wb)), L = m + log(wa + wb); empty shards
+//     (lse <= -1e20) weigh 0, two empty shards give O = 0, L = -1e30.
+//     A slot is [num_tokens, H, 512] FP16 O then [num_tokens, H] FP32 LSE at
+//     +lse_offset_bytes. Up to two groups (blockIdx.z); `o` may alias `b`.
+// ============================================================================
+
+struct MlaDcpPairMergeGroups {
+  const uint8_t* a[2];
+  const uint8_t* b[2];
+  uint8_t* o[2];
+};
+
+__global__ __launch_bounds__(64, 8) void mla_dcp_pair_merge_kernel(
+    MlaDcpPairMergeGroups g, int64_t lse_offset_bytes, int32_t num_tokens,
+    int32_t num_q_heads) {
+  constexpr int D = 512;
+  __shared__ float s_wa, s_wb, s_inv;
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t h = static_cast<int32_t>(blockIdx.y);
+  const int grp = static_cast<int>(blockIdx.z);
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tok >= num_tokens || h >= num_q_heads) return;
+  const uint8_t* A = g.a[grp];
+  const uint8_t* B = g.b[grp];
+  uint8_t* O = g.o[grp];
+  const size_t th = static_cast<size_t>(tok) * num_q_heads + h;
+  if (tid == 0) {
+    const float la = reinterpret_cast<const float*>(A + lse_offset_bytes)[th];
+    const float lb = reinterpret_cast<const float*>(B + lse_offset_bytes)[th];
+    const bool ea = la > -1e20f, eb = lb > -1e20f;
+    float m = -1e30f;
+    if (ea) m = fmaxf(m, la);
+    if (eb) m = fmaxf(m, lb);
+    const float wa = ea ? expf(la - m) : 0.0f;
+    const float wb = eb ? expf(lb - m) : 0.0f;
+    const float z = wa + wb;
+    s_wa = wa;
+    s_wb = wb;
+    s_inv = (z > 0.0f) ? (1.0f / z) : 0.0f;
+    // Written after both LSE words were read (o may alias b).
+    reinterpret_cast<float*>(O + lse_offset_bytes)[th] = (z > 0.0f) ? (m + logf(z)) : -1e30f;
+  }
+  __syncthreads();
+  const int d = tid * 8;
+  const float w[2] = {s_wa, s_wb};
+  const uint8_t* src[2] = {A, B};
+  float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+  for (int s = 0; s < 2; ++s) {
+    if (w[s] == 0.0f) continue;
+    const uint4 v = *reinterpret_cast<const uint4*>(
+        reinterpret_cast<const __half*>(src[s]) + th * D + d);
+    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&v.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&v.y));
+    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&v.z));
+    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&v.w));
+    acc[0] = fmaf(w[s], f0.x, acc[0]); acc[1] = fmaf(w[s], f0.y, acc[1]);
+    acc[2] = fmaf(w[s], f1.x, acc[2]); acc[3] = fmaf(w[s], f1.y, acc[3]);
+    acc[4] = fmaf(w[s], f2.x, acc[4]); acc[5] = fmaf(w[s], f2.y, acc[5]);
+    acc[6] = fmaf(w[s], f3.x, acc[6]); acc[7] = fmaf(w[s], f3.y, acc[7]);
+  }
+  const float inv = s_inv;
+  const half2 h0 = __floats2half2_rn(acc[0] * inv, acc[1] * inv);
+  const half2 h1 = __floats2half2_rn(acc[2] * inv, acc[3] * inv);
+  const half2 h2 = __floats2half2_rn(acc[4] * inv, acc[5] * inv);
+  const half2 h3 = __floats2half2_rn(acc[6] * inv, acc[7] * inv);
+  *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(O) + th * D + d) = make_uint4(
+      *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+      *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+}
+
 extern "C" {
 
 OnecatStatus onecat_attn_mla_ring_prep_fp16(const OnecatMlaRingPrepDesc* desc,
@@ -1159,6 +1235,40 @@ OnecatStatus onecat_attn_mla_dcp_combine_invrope(const OnecatMlaDcpCombineDesc* 
       desc->peer_stride_bytes, desc->num_tokens, desc->num_q_heads, desc->num_shards,
       desc->max_position, desc->group2_layout, grp_stride, desc->out_token_offset);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_combine_invrope");
+}
+
+OnecatStatus onecat_attn_mla_dcp_pair_merge(const void* a0, const void* b0, void* o0,
+                                            const void* a1, const void* b1, void* o1,
+                                            int64_t lse_offset_bytes, int32_t num_tokens,
+                                            int32_t num_q_heads, int32_t groups,
+                                            OnecatStream stream) {
+  if (num_tokens <= 0) return ONECAT_OK;
+  if (groups < 1 || groups > 2 || !a0 || !b0 || !o0 ||
+      (groups == 2 && (!a1 || !b1 || !o1)) || num_q_heads <= 0 || lse_offset_bytes <= 0 ||
+      lse_offset_bytes < static_cast<int64_t>(num_tokens) * num_q_heads * 512 * 2 ||
+      ((reinterpret_cast<uintptr_t>(a0) | reinterpret_cast<uintptr_t>(b0) |
+        reinterpret_cast<uintptr_t>(o0)) & 15u) != 0u ||
+      (groups == 2 && ((reinterpret_cast<uintptr_t>(a1) | reinterpret_cast<uintptr_t>(b1) |
+                        reinterpret_cast<uintptr_t>(o1)) & 15u) != 0u) ||
+      (lse_offset_bytes & 3) != 0) {
+    onecat::detail::set_last_error("onecat_attn_mla_dcp_pair_merge: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess)
+    return onecat::detail::check_cuda(dev_guard.err, "onecat_attn_mla_dcp_pair_merge");
+  MlaDcpPairMergeGroups g{};
+  g.a[0] = static_cast<const uint8_t*>(a0);
+  g.b[0] = static_cast<const uint8_t*>(b0);
+  g.o[0] = static_cast<uint8_t*>(o0);
+  g.a[1] = static_cast<const uint8_t*>(groups == 2 ? a1 : a0);
+  g.b[1] = static_cast<const uint8_t*>(groups == 2 ? b1 : b0);
+  g.o[1] = static_cast<uint8_t*>(groups == 2 ? o1 : o0);
+  const dim3 grid(static_cast<unsigned int>(num_tokens), static_cast<unsigned int>(num_q_heads),
+                  static_cast<unsigned int>(groups));
+  mla_dcp_pair_merge_kernel<<<grid, 64, 0, onecat::detail::unwrap_stream(stream)>>>(
+      g, lse_offset_bytes, num_tokens, num_q_heads);
+  return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_pair_merge");
 }
 
 }  // extern "C"
