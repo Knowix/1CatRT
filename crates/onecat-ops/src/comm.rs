@@ -306,6 +306,7 @@ pub fn all_reduce(
     dtype: OnecatDtype,
     stream: OnecatStream,
 ) -> Result<()> {
+    crate::comm_list::note("all_reduce", Some(dtype), count);
     check(unsafe {
         ffi::onecat_comm_all_reduce(
             comm.raw(),
@@ -327,6 +328,7 @@ pub fn broadcast(
     root_rank: i32,
     stream: OnecatStream,
 ) -> Result<()> {
+    crate::comm_list::note("broadcast", None, nbytes);
     check(unsafe {
         ffi::onecat_comm_broadcast(comm.raw(), buf.as_mut_ptr(), nbytes, root_rank, stream)
     })?;
@@ -342,6 +344,7 @@ pub fn all_gather(
     dtype: OnecatDtype,
     stream: OnecatStream,
 ) -> Result<()> {
+    crate::comm_list::note("all_gather", Some(dtype), send_count);
     check(unsafe {
         ffi::onecat_comm_all_gather(
             comm.raw(),
@@ -364,6 +367,7 @@ pub fn all_to_all(
     dtype: OnecatDtype,
     stream: OnecatStream,
 ) -> Result<()> {
+    crate::comm_list::note("all_to_all", Some(dtype), slice_count);
     check(unsafe {
         ffi::onecat_comm_all_to_all(
             comm.raw(),

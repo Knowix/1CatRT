@@ -13,6 +13,7 @@
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+use onecat_ops::comm_list as ops_comm_list;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, OnecatStream, Session};
 use tracing::{debug, info, warn};
@@ -23,6 +24,15 @@ use super::DeepseekV41Rank;
 use super::localkv_plan::{Geometry, Plan, StepView, plan_step};
 use super::overlap_plan::{OV_CHUNK_ROWS, OVERLAP_ENV, OvRefusal, OvStep, OverlapMode, plan};
 use super::types::DSV41_IMAGE_TOKEN_ID;
+
+/// Diagnostic, default off: rank 0 logs the collectives (op, dtype, calls / elements) of every 420 / 512-row
+/// one-sequence prefill chunk, split or not (CHECKPOINT-17: "the collectives list logged" in OV-1b).
+const LIST_ENV: &str = "ONECAT_PREFILL_OVERLAP_LIST";
+static LIST: OnceLock<bool> = OnceLock::new();
+
+fn list_on() -> bool {
+    *LIST.get_or_init(|| std::env::var(LIST_ENV).is_ok_and(|v| v.trim() == "1"))
+}
 
 static MODE: OnceLock<std::result::Result<OverlapMode, String>> = OnceLock::new();
 
@@ -266,8 +276,17 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
         let n_layers = self.layers.len();
-        let Some(p) = self.ov.pending.take() else {
-            return self.forward_prepared_layer_range(
+        let pending = self.ov.pending.take();
+        let list = list_on()
+            && self.rank == 0
+            && dims.num_seqs == 1
+            && dims.max_q_len == dims.num_tokens
+            && OV_CHUNK_ROWS.contains(&(dims.num_tokens as usize));
+        if list {
+            ops_comm_list::arm();
+        }
+        let out = match &pending {
+            None => self.forward_prepared_layer_range(
                 sess,
                 comm,
                 dims,
@@ -278,11 +297,22 @@ impl DeepseekV41Rank {
                 true,
                 cancel,
                 stream,
-            );
+            ),
+            Some(p) => self.ov_run_split(sess, comm, p, logit_token_indices, cancel, stream),
         };
-        let out = self.ov_run_split(sess, comm, &p, logit_token_indices, cancel, stream);
         self.ov.plan_rows = 0;
         self.ov.row_offset = 0;
+        if list {
+            let l = ops_comm_list::take();
+            info!(
+                rank = self.rank,
+                chunk = dims.num_tokens,
+                split = pending.as_ref().map_or(0, |p| p.split),
+                calls = l.len(),
+                "prefill overlap comm list: {}",
+                ops_comm_list::summary_text(&l)
+            );
+        }
         out
     }
 

@@ -7,6 +7,7 @@
 
 pub mod attention;
 pub mod comm;
+pub mod comm_list;
 pub mod engram_late;
 pub mod host;
 pub mod linear;
