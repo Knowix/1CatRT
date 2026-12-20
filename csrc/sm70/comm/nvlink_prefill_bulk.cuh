@@ -72,6 +72,24 @@ enum class PcMode : int32_t { OFF = 0, HOST = 1, PAIR = 2 };
 enum PcOp : int32_t { kPcAllGather = 0, kPcAllToAll = 1, kPcAllReduceF32 = 2, kPcAllReduceF16 = 3 };
 enum PcLink : int32_t { kPcLinkPair = 0, kPcLinkCross = 1 };
 
+// Protocol section (also seen by PC_PROTOCOL_ONLY users: CTest, bench_prefill_comm).
+// Op mask of ONECAT_PREFILL_COMM_OPS: all_gather, all_to_all, fp16 all_reduce,
+// fp32 all_reduce.
+// "ar" = both all_reduce bits (kPcOpAr), "ar16" / "ar32" one of them.
+inline constexpr uint32_t kPcOpAg = 1u, kPcOpA2a = 2u, kPcOpAr16 = 4u, kPcOpAr32 = 8u;
+inline constexpr uint32_t kPcOpAr = kPcOpAr16 | kPcOpAr32;
+inline constexpr uint32_t kPcOpAll = kPcOpAg | kPcOpA2a | kPcOpAr;
+
+// Mask bit of a PcOp (0 for an unknown op): used by the all_reduce hook and the
+// harness route rule.
+inline constexpr uint32_t pc_op_bit(int op) noexcept {
+  return op == kPcAllGather ? kPcOpAg
+         : op == kPcAllToAll ? kPcOpA2a
+         : op == kPcAllReduceF16 ? kPcOpAr16
+         : op == kPcAllReduceF32 ? kPcOpAr32
+                                  : 0u;
+}
+
 // Per-rank kernel arguments (pointers valid in that rank's device context).
 struct PcArgs {
   const void* in;
@@ -374,8 +392,6 @@ PC_HD void pc_run_block(C& c, const PcArgs& a, int b) {
 
 namespace onecat::comm {
 
-inline constexpr uint32_t kPcOpAg = 1u, kPcOpA2a = 2u, kPcOpAr = 4u;
-
 struct PrefillCommState {
   PcMode mode = PcMode::OFF;
   size_t piece = kPcPieceDefault;
@@ -406,7 +422,8 @@ struct P2PGroup;
 
 // Init only: ONECAT_PREFILL_COMM = off (default) | host | pair,
 // ONECAT_PREFILL_COMM_PIECE = 16384 | 32768 (default) | 65536 | 131072,
-// ONECAT_PREFILL_COMM_OPS = comma list of ag, a2a, ar (default all),
+// ONECAT_PREFILL_COMM_OPS = comma list of ag, a2a, ar, ar16, ar32 (default all;
+//   ar = ar16 + ar32),
 // ONECAT_PREFILL_COMM_SLOTS = pieces per round, 2..64, power of two,
 //   slots x piece <= 1 MiB (default 1 MiB / piece): the in-flight window,
 // ONECAT_PREFILL_COMM_MAX_BYTES = largest slice / tensor taken (65536..64 MiB,

@@ -457,9 +457,19 @@ int main() {
   EXPECT(!prefill_comm_fits(kPcAllReduceF32, (kPcMaxCallBytes / 4) + 1, 4), "ar above max");
   uint32_t ops = 0;
   size_t piece = 0;
-  EXPECT(pc_parse_ops("", &ops) && ops == 7u, "ops default");
-  EXPECT(pc_parse_ops("ag,ar", &ops) && ops == 5u, "ops list");
+  // bits: ag 1, a2a 2, ar16 4, ar32 8; "ar" = ar16 + ar32;
+  // empty = all (the unchanged default: every op)
+  EXPECT(pc_parse_ops("", &ops) && ops == 15u, "ops default");
+  EXPECT(pc_parse_ops("ag,ar", &ops) && ops == 13u, "ops list");
+  EXPECT(pc_parse_ops("ag,a2a,ar", &ops) && ops == 15u, "ops all named = default");
+  EXPECT(pc_parse_ops("ar16", &ops) && ops == 4u, "ops ar16 only");
+  EXPECT(pc_parse_ops("ar32", &ops) && ops == 8u, "ops ar32 only");
+  EXPECT(pc_parse_ops("ag,a2a,ar32", &ops) && ops == 11u, "ops hybrid H1");
+  EXPECT(pc_parse_ops("ar16,ar32", &ops) && ops == 12u, "ops ar16 + ar32 = ar");
+  EXPECT(pc_parse_ops("ag,a2a", &ops) && ops == 3u, "ops hybrid H0");
   EXPECT(!pc_parse_ops("ag,xx", &ops), "ops bad");
+  EXPECT(!pc_parse_ops("ar64", &ops) && !pc_parse_ops("AR32", &ops), "ops bad all_reduce token");
+  EXPECT(!pc_parse_ops(",", &ops), "ops empty list item only");
   EXPECT(pc_parse_piece("", &piece) && piece == kPcPieceDefault, "piece default");
   EXPECT(pc_parse_piece("131072", &piece) && piece == 131072u, "piece max");
   EXPECT(!pc_parse_piece("262144", &piece) && !pc_parse_piece("20000", &piece), "piece bad");

@@ -447,7 +447,7 @@ void PrefillCommState::release() noexcept {
 
 bool pc_parse_ops(const std::string& s, uint32_t* ops) noexcept {
   if (s.empty()) {
-    *ops = kPcOpAg | kPcOpA2a | kPcOpAr;
+    *ops = kPcOpAll;
     return true;
   }
   uint32_t m = 0;
@@ -462,6 +462,10 @@ bool pc_parse_ops(const std::string& s, uint32_t* ops) noexcept {
       m |= kPcOpA2a;
     } else if (t == "ar") {
       m |= kPcOpAr;
+    } else if (t == "ar16") {
+      m |= kPcOpAr16;
+    } else if (t == "ar32") {
+      m |= kPcOpAr32;
     } else if (!t.empty()) {
       return false;
     }
@@ -525,7 +529,7 @@ void prefill_comm_setup(P2PGroup& g) {
   uint32_t ops = 0;
   size_t piece = 0;
   if (!pc_parse_ops(pc_env("ONECAT_PREFILL_COMM_OPS"), &ops)) {
-    say("bad ONECAT_PREFILL_COMM_OPS (comma list of ag, a2a, ar)");
+    say("bad ONECAT_PREFILL_COMM_OPS (comma list of ag, a2a, ar, ar16, ar32)");
     return;
   }
   if (!pc_parse_piece(pc_env("ONECAT_PREFILL_COMM_PIECE"), &piece)) {
@@ -596,7 +600,13 @@ void prefill_comm_setup(P2PGroup& g) {
   std::string ol;
   if (h.ops & kPcOpAg) ol += "ag,";
   if (h.ops & kPcOpA2a) ol += "a2a,";
-  if (h.ops & kPcOpAr) ol += "ar,";
+  if ((h.ops & kPcOpAr) == kPcOpAr) {
+    ol += "ar,";  // both dtypes: today's default line, unchanged
+  } else if (h.ops & kPcOpAr16) {
+    ol += "ar16,";
+  } else if (h.ops & kPcOpAr32) {
+    ol += "ar32,";
+  }
   if (!ol.empty()) ol.pop_back();
   int32_t rank_at[4] = {};
   for (int r = 0; r < 4; ++r) rank_at[h.pos[r]] = r;
@@ -657,7 +667,7 @@ OnecatStatus prefill_bulk_all_reduce(OnecatComm comm, const void* send, void* re
   const int op = dtype == ONECAT_DTYPE_FP16 ? kPcAllReduceF16
                  : dtype == ONECAT_DTYPE_FP32 ? kPcAllReduceF32
                                               : -1;
-  if (op < 0 || !pc_active(comm, kPcOpAr) ||
+  if (op < 0 || !pc_active(comm, pc_op_bit(op)) ||
       !prefill_comm_fits(op, count, op == kPcAllReduceF16 ? 2u : 4u) ||
       count * pc_elem_bytes(op) > pc_max_bytes(comm)) {
     return ONECAT_ERR_UNSUPPORTED;
