@@ -7121,6 +7121,25 @@ unsafe extern "C" {
         num_rows: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_engram_late_wait_copy(
+        arm: *mut i64,
+        ring: *const u8,
+        slot_bytes: i64,
+        num_slots: i64,
+        ready: *const u64,
+        consumed: *mut u64,
+        err: *mut u32,
+        dst: *mut u8,
+        timeout_ns: i64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_host_mapped_alloc(
+        bytes: usize,
+        out_host: *mut *mut c_void,
+        out_dev: *mut *mut c_void,
+    ) -> OnecatStatus;
+    pub fn onecat_host_mapped_free(host: *mut c_void) -> OnecatStatus;
+    pub fn onecat_stream_is_capturing(stream: OnecatStream, out: *mut i32) -> OnecatStatus;
     pub fn onecat_ngram_embed_gate_fp32(
         desc: *const OnecatNgramGateDesc,
         stream: OnecatStream,

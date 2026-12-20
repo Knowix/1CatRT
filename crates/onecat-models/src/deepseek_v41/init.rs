@@ -21,6 +21,7 @@ use crate::blocks::{
 use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
 use super::dspark_reserve::dspark_kv_reserve;
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
+use super::engram_late::EngramLateRank;
 use super::exl3_dense::for_each_exl3_dense_fp16;
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_PRUNE_MIN_COMP,
@@ -978,6 +979,7 @@ impl DeepseekV41Rank {
             lm_head,
             step_io,
             layers,
+            engram_late: EngramLateRank::init(sess, rank, tp_size, hostgap, &engram_channels)?,
             engram_channels,
             window_rope_cache,
             compressed_rope_cache,

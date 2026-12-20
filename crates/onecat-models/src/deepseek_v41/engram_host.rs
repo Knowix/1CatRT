@@ -13,6 +13,7 @@ use tracing::info;
 
 use crate::StepInput;
 
+use super::engram_late::{LateArm, LateRing};
 use super::engram_io::{
     EngramPreadPool, EngramRowRamCache, EngramRows, engram_cache_bits, engram_paths,
     fill_engram_rows_cached, open_engram_rows,
@@ -91,6 +92,8 @@ impl EngramDmaRing {
 pub(super) enum EngramPayload {
     Pinned { buf: Arc<PinnedBuf<u8>>, len: usize },
     Heap(Arc<Vec<u8>>),
+    /// `ONECAT_DSV41_ENGRAM_LATE=1`: the rows are in the late ring; nothing to upload.
+    Late,
 }
 
 impl EngramPayload {
@@ -99,6 +102,7 @@ impl EngramPayload {
         match self {
             EngramPayload::Pinned { buf, len } => &buf.as_slice()[..*len],
             EngramPayload::Heap(v) => v.as_slice(),
+            EngramPayload::Late => &[],
         }
     }
 }
@@ -114,6 +118,7 @@ pub(super) type EngramTicket = Arc<(Mutex<EngramTicketState>, Condvar)>;
 struct PendingEngramTicket {
     seen_ranks_mask: u8,
     ticket: EngramTicket,
+    late: Option<LateArm>,
 }
 
 struct EngramChannelCache {
@@ -147,6 +152,7 @@ pub(super) struct SharedEngramHost {
     ram_cache: Arc<Mutex<EngramRowRamCache>>,
     ram_pool: Arc<EngramRamPool>,
     cache: Mutex<EngramChannelCache>,
+    late: Mutex<Option<Arc<LateRing>>>, // ONECAT_DSV41_ENGRAM_LATE=1 (engram_late.rs)
 }
 
 /// Ranks of one engine share a host. Dropping the last rank releases the
@@ -268,6 +274,7 @@ pub(super) fn load_shared_engram_host(
             cache_bits,
         ))),
         ram_pool,
+        late: Mutex::new(None),
     });
     hosts.push(Arc::downgrade(&host));
     Ok(host)
@@ -330,6 +337,31 @@ impl SharedEngramHost {
         padded_tokens: usize,
         async_bg: bool,
     ) -> Result<EngramTicket> {
+        Ok(self.start_fetch(rank, tp_size, input, padded_tokens, async_bg, false)?.0)
+    }
+
+    /// The channel's late ring (created by the first rank that asks).
+    pub(super) fn enable_late(&self, tp_size: usize) -> Result<Arc<LateRing>> {
+        let mut g = self.late.lock().map_err(|_| anyhow::anyhow!("late ring mutex"))?;
+        if let Some(r) = g.as_ref() {
+            return Ok(Arc::clone(r));
+        }
+        let r = Arc::new(LateRing::new(self.codec.row_bytes(), tp_size, true)?);
+        *g = Some(Arc::clone(&r));
+        Ok(r)
+    }
+
+    /// `late`: the step's rows go to a late ring slot when it fits (returned arm, same for every
+    /// rank of the step); otherwise, and with `late` off, to the ticket's payload as before.
+    pub(super) fn start_fetch(
+        &self,
+        rank: usize,
+        tp_size: usize,
+        input: &StepInput,
+        padded_tokens: usize,
+        async_bg: bool,
+        late: bool,
+    ) -> Result<(EngramTicket, Option<LateArm>)> {
         ensure!(
             (1..=8).contains(&tp_size) && rank < tp_size,
             "invalid Engram TP rank/size: rank={rank}, tp_size={tp_size}"
@@ -452,8 +484,13 @@ impl SharedEngramHost {
             }
 
             let total_bytes = total_tokens * DSV41_ENGRAM_HEADS * self.codec.row_bytes();
+            let ring = late.then(|| self.late.lock().ok().and_then(|g| g.clone())).flatten();
+            let late_arm = ring.as_ref().and_then(|r| r.assign(seq + 1, total_bytes));
             let pinned_slot =
-                if !guard.pinned_slots.is_empty() && total_bytes <= guard.pinned_slots[0].len() {
+                if late_arm.is_none()
+                    && !guard.pinned_slots.is_empty()
+                    && total_bytes <= guard.pinned_slots[0].len()
+                {
                     let n_slots = guard.pinned_slots.len();
                     let chosen = (0..n_slots).find_map(|off| {
                         let slot_idx = (guard.next_pinned_slot + off) % n_slots;
@@ -478,7 +515,19 @@ impl SharedEngramHost {
             let ticket_c = Arc::clone(&ticket);
 
             let run_fill = move || {
-                let res = if let Some(pbuf) = pinned_slot {
+                let res = if let (Some(arm), Some(ring)) = (late_arm, ring) {
+                    ring.fill(arm, |dst| {
+                        fill_engram_rows_cached(
+                            &pread_pool,
+                            &ram_cache,
+                            &ram_pool,
+                            &rows_c,
+                            &row_ids,
+                            dst,
+                        )
+                    })
+                    .map(|()| EngramPayload::Late)
+                } else if let Some(pbuf) = pinned_slot {
                     // Rotating 4-slot pinned ring guarantees disjoint slot ownership.
                     let dst = pbuf.as_host_mut_ptr().write_slice::<u8>(total_bytes);
                     fill_engram_rows_cached(
@@ -524,6 +573,7 @@ impl SharedEngramHost {
             guard.pending.push_back(PendingEngramTicket {
                 seen_ranks_mask: 0,
                 ticket,
+                late: late_arm,
             });
         }
 
@@ -537,7 +587,7 @@ impl SharedEngramHost {
             "Engram rank {rank} already consumed step seq {seq}"
         );
         entry.seen_ranks_mask |= rank_bit;
-        let out = Arc::clone(&entry.ticket);
+        let out = (Arc::clone(&entry.ticket), entry.late);
         guard.rank_seq[rank] = seq + 1;
         while guard
             .pending
@@ -696,6 +746,10 @@ fn upload_engram_payload(
     dma_ring: &EngramDmaRing,
     stream: OnecatStream,
 ) -> Result<()> {
+    ensure!(
+        !matches!(payload, EngramPayload::Late),
+        "Engram late rows have no host upload"
+    );
     d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
     if matches!(payload, EngramPayload::Pinned { .. }) {
         dma_ring.record_pinned(payload, stream)?;

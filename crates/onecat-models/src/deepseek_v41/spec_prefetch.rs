@@ -59,11 +59,12 @@ impl DeepseekV41Rank {
         k1: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        if !self.spec_engram_prefetch_on() {
+        if !self.spec_engram_prefetch_on() && self.engram_late.is_none() {
             self.vram_rt.before_step(step.num_tokens);
             return self.prepare_verify_replay(sess, step, bucket, k1, stream);
         }
-        self.prepare_engram_rows(step, bucket * k1, true, stream)?;
+        // ONECAT_DSV41_ENGRAM_LATE=1: the verify graph waits for its rows at layer 1 (engram_late.rs).
+        self.engram_rows_start(step, bucket * k1, stream)?;
         self.vram_rt.before_step(step.num_tokens);
         self.step_image_runs.clear();
         self.reset_c2_slots(&step.reset_state_slots, stream)?;

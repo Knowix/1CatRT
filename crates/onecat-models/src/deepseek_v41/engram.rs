@@ -300,6 +300,7 @@ impl DeepseekV41Rank {
         async_bg: bool,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.engram_late_check()?;
         for channel in &self.engram_channels {
             // Reclaim finished pinned DMA buffers before acquiring the next step's pinned slot.
             channel.dma_ring.drain_ready()?;
@@ -376,6 +377,8 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         }
+        // ONECAT_DSV41_ENGRAM_LATE=1: graphs captured now wait for the step's late rows here.
+        self.engram_late_wait(engram.channel, stream)?;
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
         engram_decode_rows(
             engram,

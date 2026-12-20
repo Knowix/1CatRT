@@ -95,6 +95,7 @@ fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
             next_pinned_slot: 0,
             pinned_slots: Vec::new(),
         }),
+        late: Mutex::new(None),
     };
     (host, TempFileGuard(path))
 }
@@ -253,4 +254,51 @@ fn warm_rows_fill_the_ram_cache_only() {
     let guard = host.cache.lock().unwrap();
     assert!(guard.pending.is_empty());
     assert_eq!(guard.rank_seq, [0u64; 8]);
+}
+
+/// Waits until the ticket left `Pending`; panics on a fetch error.
+fn wait_ticket(ticket: &EngramTicket) {
+    let (mu, cv) = &**ticket;
+    let mut st = mu.lock().unwrap();
+    while matches!(&*st, EngramTicketState::Pending) {
+        st = cv.wait(st).unwrap();
+    }
+    if let EngramTicketState::Err(e) = &*st {
+        panic!("unexpected Engram ticket error: {e}");
+    }
+}
+
+/// ONECAT_DSV41_ENGRAM_LATE=1: every rank of a step gets the same arm, and the late slot holds the
+/// bytes the ticket's payload holds without the flag (11 steps: the 8 slots are reused).
+#[test]
+fn late_rows_are_the_ticket_rows_and_ranks_share_one_arm() {
+    let tp = 4;
+    let (base, _g0) = make_synthetic_host("late_base");
+    let (late, _g1) = make_synthetic_host("late_ring");
+    let ring = Arc::new(LateRing::new(late.codec.row_bytes(), tp, false).unwrap());
+    *late.late.lock().unwrap() = Some(Arc::clone(&ring));
+    for (i, tok) in [3, 5, 7, 9, 11, 2, 4, 6, 8, 10, 12].into_iter().enumerate() {
+        let step = make_single_token_step(tok, i as i32, 1);
+        let want = read_ticket_bytes(&base.start_fetch_for_step(0, 1, &step, 2, false).unwrap());
+        let mut arms = Vec::new();
+        for r in 0..tp {
+            let (ticket, arm) = late.start_fetch(r, tp, &step, 2, true, true).unwrap();
+            wait_ticket(&ticket);
+            arms.push(arm.expect("late arm"));
+        }
+        assert!(arms.iter().all(|a| *a == arms[0]), "{arms:?}");
+        assert_eq!((arms[0].seq, arms[0].slot), (i as u64 + 1, i % 8));
+        assert_eq!(arms[0].bytes, want.len());
+        for r in 0..tp {
+            assert_eq!(ring.gpu_consume(r, arms[0]).as_deref(), Some(&want[..]), "step {i}");
+        }
+    }
+    // Too big for a slot (65 tokens): no arm, the rows come with the ticket as before.
+    let step = make_single_token_step(13, 11, 1);
+    let want = read_ticket_bytes(&base.start_fetch_for_step(0, 1, &step, 65, false).unwrap());
+    for r in 0..tp {
+        let (ticket, arm) = late.start_fetch(r, tp, &step, 65, false, true).unwrap();
+        assert!(arm.is_none());
+        assert_eq!(read_ticket_bytes(&ticket), want);
+    }
 }
