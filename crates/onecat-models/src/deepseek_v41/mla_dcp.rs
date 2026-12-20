@@ -748,28 +748,17 @@ impl DeepseekV41Rank {
                 stream,
             )?;
 
-            let (out_partials, lse_partials, combine_stride) = if use_dcp {
-                let tp_comm = require_comm(comm, "DCP MLA O+LSE all_to_all")?;
-                ops_comm::all_to_all(
-                    tp_comm,
-                    DevicePtr::from_buf(&self.d_dcp_o_lse_send),
-                    DeviceMutPtr::from_buf(&self.d_dcp_o_lse_recv),
+            let (out_partials, lse_partials, combine_stride, num_shards) = self
+                .dcp_exchange_o_lse(
+                    comm,
+                    use_dcp,
+                    active_dcp,
+                    active_rank,
+                    rows,
+                    o_slice_bytes,
                     slot_bytes,
-                    OnecatDtype::ONECAT_DTYPE_UINT8,
                     stream,
                 )?;
-                (
-                    DevicePtr::from_buf(&self.d_dcp_o_lse_recv),
-                    DevicePtr::from_buf_offset(&self.d_dcp_o_lse_recv, o_slice_bytes),
-                    slot_bytes as i64,
-                )
-            } else {
-                (
-                    DevicePtr::from_buf(&self.d_dcp_o_lse_send),
-                    DevicePtr::from_buf_offset(&self.d_dcp_o_lse_send, o_slice_bytes),
-                    slot_bytes as i64,
-                )
-            };
 
             ops_mla::attn_mla_dcp_combine_invrope(
                 &OnecatMlaDcpCombineDesc {
@@ -783,7 +772,7 @@ impl DeepseekV41Rank {
                     num_tokens: rows as i32,
                     num_q_heads: self.local_q_heads,
                     head_dim: self.head_dim,
-                    num_shards: active_dcp as i32,
+                    num_shards,
                     max_position: self.max_rope_pos,
                     group2_layout,
                     out_group_stride_tokens: num_tokens,

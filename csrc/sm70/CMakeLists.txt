@@ -142,6 +142,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_gather.cu")
   target_link_libraries(bench_hier_gather PRIVATE 1cat_sm70 CUDA::cudart pthread m)
 endif()
 
+# Manual 4-GPU pair-first DCP O+LSE exchange harness (rungs P1-P3; not a CTest: needs four
+# PCIe-switch V100s, the lab GPU lock and the GATE 3 watcher).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_pf.cu")
+  add_executable(bench_hier_pf "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_pf.cu")
+  target_include_directories(bench_hier_pf PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_hier_pf PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(bench_hier_pf PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_hier_pf PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
 # Manual 4-GPU hierarchical TP4 AllReduce harness (not a CTest: needs four
 # PCIe-switch V100s, the lab GPU lock and AER watch; see its header).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_tp4.cu")
@@ -185,6 +197,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_prefill_comm.cu")
 endif()
 onecat_add_test_if_exists(test_hier_tp4_cap "tests/test_hier_tp4_cap")
 onecat_add_test_if_exists(test_hier_multirow_plan "tests/test_hier_multirow_plan")
+onecat_add_test_if_exists(test_hier_pf_plan "tests/test_hier_pf_plan")
 
 # Manual single-GPU lever-3 kernel test (auditor L3-2; not a CTest: it uses a GPU and runs only
 # under the lab GPU lock with the pre-flight; see lab-notes optb/prefill-comm/LEVER3-RUNLIST.md).

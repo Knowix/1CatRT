@@ -6559,6 +6559,21 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_hier_pf_exchange(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_bytes: usize,
+        stride_bytes: usize,
+        cross: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_hier_pf_peers(
+        comm: OnecatComm,
+        out_q: *mut i32,
+        out_x: *mut i32,
+        out_y: *mut i32,
+    ) -> OnecatStatus;
     pub fn onecat_comm_pair_exchange(
         comm: OnecatComm,
         send_buf: *const c_void,
@@ -7577,6 +7592,19 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_dcp_combine_invrope(
         desc: *const OnecatMlaDcpCombineDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_mla_dcp_pair_merge(
+        a0: *const c_void,
+        b0: *const c_void,
+        o0: *mut c_void,
+        a1: *const c_void,
+        b1: *const c_void,
+        o1: *mut c_void,
+        lse_offset_bytes: i64,
+        num_tokens: i32,
+        num_q_heads: i32,
+        groups: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_dcp_token_sparse_mqa(

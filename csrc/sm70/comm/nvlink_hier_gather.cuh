@@ -31,14 +31,19 @@ inline constexpr int32_t kHgCapUnits = kHgMaxBlocks * kHgThreads;  // 4,096 unit
 // per card per call stay <= 40,960 payload bytes (all_to_all sends two slices
 // across), inside the M1 / M4 40 KiB envelope. Larger calls go flat.
 inline constexpr size_t kHgMaxSliceBytes = 20480;
-// Two classes (0 = all_gather, 1 = all_to_all), each with its own inbox
-// region and per-block counters. Per class: 2 parities x 2 planes x units.
-inline constexpr int32_t kHgClasses = 2;
+// Four classes, each with its own inbox region and per-block counters (per
+// class: 2 parities x 2 planes x units): 0 = all_gather, 1 = all_to_all,
+// 2 = pair-first DCP O+LSE in-pair hop, 3 = pair-first DCP O+LSE cross hop
+// (ONECAT_DSV41_DCP_PAIRFIRST). Classes 2 and 3 each talk to one peer only,
+// so each needs its own counters to keep the per-block lockstep.
+inline constexpr int32_t kHgClasses = 4;
+inline constexpr int32_t kHgClassPfPair = 2;
+inline constexpr int32_t kHgClassPfCross = 3;
 inline constexpr size_t kHgPlaneWords = static_cast<size_t>(kHgCapUnits);
 inline constexpr size_t kHgSlotWords = 2u * kHgPlaneWords;   // 2 planes
 inline constexpr size_t kHgClassWords = 2u * kHgSlotWords;   // 2 parities
 inline constexpr size_t kHgInboxBytes =
-    static_cast<size_t>(kHgClasses) * kHgClassWords * sizeof(uint64_t);  // 256 KiB
+    static_cast<size_t>(kHgClasses) * kHgClassWords * sizeof(uint64_t);  // 512 KiB
 
 enum class HierGatherMode : int32_t { OFF = 0, HOST_L2 = 1, P2P_L2 = 2 };
 
@@ -114,6 +119,24 @@ OnecatStatus hier_tp4_all_gather(OnecatComm comm, const void* send_buf, void* re
                                  size_t slice_bytes, OnecatStream stream);
 OnecatStatus hier_tp4_all_to_all(OnecatComm comm, const void* send_buf, void* recv_buf,
                                  size_t slice_bytes, OnecatStream stream);
+
+// Pair-first DCP O+LSE hops (one peer per call, same slots / tags / abort word /
+// re-stamp rule as the gather; classes 2 and 3). Slices are `slice_bytes` long
+// and `stride_bytes` apart (the full slot; chunks of <= kHgMaxSliceBytes up to
+// kHgMultiRowMaxSliceBytes, every launch inside the M4 per-launch limits:
+// in-pair 2 planes, cross 1 plane).
+//   in-pair (cross == false): sends my slices for rank_q and rank_y (slots
+//     rank_q / rank_y of send_buf) to the in-pair partner; receives the
+//     partner's slices for me and for rank_x into slots 0 and 1 of recv_buf.
+//   cross (cross == true): sends slot 0 of send_buf to the cross partner and
+//     receives the cross partner's slot 0 into slot 0 of recv_buf.
+// Bytes only (never combined). UNSUPPORTED (no error set) when the gather path
+// is off or the call does not fit; ABORTED as for the gather.
+OnecatStatus hier_pf_exchange(OnecatComm comm, const void* send_buf, void* recv_buf,
+                              size_t slice_bytes, size_t stride_bytes, bool cross,
+                              OnecatStream stream);
+// Ranks of the in-pair partner, cross partner and diagonal; UNSUPPORTED when off.
+OnecatStatus hier_pf_peers(OnecatComm comm, int32_t* q, int32_t* x, int32_t* y);
 
 void preload_comm_hier_gather_module();
 

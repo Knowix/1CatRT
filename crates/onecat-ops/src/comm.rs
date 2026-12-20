@@ -377,6 +377,49 @@ pub fn all_to_all(
     Ok(())
 }
 
+/// Pair-first DCP O+LSE hop on the switch-aware gather path (see
+/// `onecat_comm_hier_pf_exchange`). `Ok(false)` = not taken (path off or call not
+/// eligible, nothing launched): the caller keeps its all_to_all path.
+#[inline]
+pub fn hier_pf_exchange(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    recv_buf: DeviceMutPtr,
+    slice_bytes: usize,
+    stride_bytes: usize,
+    cross: bool,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe {
+        ffi::onecat_comm_hier_pf_exchange(
+            comm.raw(),
+            send_buf.as_ptr(),
+            recv_buf.as_mut_ptr(),
+            slice_bytes,
+            stride_bytes,
+            i32::from(cross),
+            stream,
+        )
+    };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
+}
+
+/// `(in-pair partner, cross partner, diagonal)` ranks for the pair-first hops;
+/// `None` when the switch-aware gather path is off.
+pub fn hier_pf_peers(comm: &Comm) -> Result<Option<(i32, i32, i32)>> {
+    let (mut q, mut x, mut y) = (-1i32, -1i32, -1i32);
+    let st = unsafe { ffi::onecat_comm_hier_pf_peers(comm.raw(), &mut q, &mut x, &mut y) };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(None);
+    }
+    check(st)?;
+    Ok(Some((q, x, y)))
+}
+
 #[inline]
 pub fn pair_exchange(
     comm: &Comm,
