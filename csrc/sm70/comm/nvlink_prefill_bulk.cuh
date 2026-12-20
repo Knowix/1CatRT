@@ -374,7 +374,12 @@ PC_HD void pc_run_block(C& c, const PcArgs& a, int b) {
 
 namespace onecat::comm {
 
-inline constexpr uint32_t kPcOpAg = 1u, kPcOpA2a = 2u, kPcOpAr = 4u;
+// Op mask of ONECAT_PREFILL_COMM_OPS: all_gather, all_to_all, fp16 all_reduce,
+// fp32 all_reduce.
+// "ar" = both all_reduce bits (kPcOpAr), "ar16" / "ar32" one of them.
+inline constexpr uint32_t kPcOpAg = 1u, kPcOpA2a = 2u, kPcOpAr16 = 4u, kPcOpAr32 = 8u;
+inline constexpr uint32_t kPcOpAr = kPcOpAr16 | kPcOpAr32;
+inline constexpr uint32_t kPcOpAll = kPcOpAg | kPcOpA2a | kPcOpAr;
 
 struct PrefillCommState {
   PcMode mode = PcMode::OFF;
@@ -406,7 +411,8 @@ struct P2PGroup;
 
 // Init only: ONECAT_PREFILL_COMM = off (default) | host | pair,
 // ONECAT_PREFILL_COMM_PIECE = 16384 | 32768 (default) | 65536 | 131072,
-// ONECAT_PREFILL_COMM_OPS = comma list of ag, a2a, ar (default all),
+// ONECAT_PREFILL_COMM_OPS = comma list of ag, a2a, ar, ar16, ar32 (default all;
+//   ar = ar16 + ar32),
 // ONECAT_PREFILL_COMM_SLOTS = pieces per round, 2..64, power of two,
 //   slots x piece <= 1 MiB (default 1 MiB / piece): the in-flight window,
 // ONECAT_PREFILL_COMM_MAX_BYTES = largest slice / tensor taken (65536..64 MiB,
@@ -414,6 +420,15 @@ struct P2PGroup;
 // ONECAT_HIER_TP4_DENY (M1 deny list) turns it off. Never fails the group.
 void prefill_comm_setup(P2PGroup& g);
 bool pc_parse_ops(const std::string& s, uint32_t* ops) noexcept;
+// Mask bit of a PcOp (0 for an unknown op): used by the all_reduce hook and the
+// harness route rule.
+inline constexpr uint32_t pc_op_bit(int op) noexcept {
+  return op == kPcAllGather ? kPcOpAg
+         : op == kPcAllToAll ? kPcOpA2a
+         : op == kPcAllReduceF16 ? kPcOpAr16
+         : op == kPcAllReduceF32 ? kPcOpAr32
+                                  : 0u;
+}
 bool pc_parse_piece(const std::string& s, size_t* piece) noexcept;
 bool pc_parse_slots(const std::string& s, size_t piece, int32_t* slots) noexcept;
 bool pc_parse_max_bytes(const std::string& s, size_t* max_bytes) noexcept;

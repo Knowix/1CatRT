@@ -222,7 +222,10 @@ static OnecatStatus run_call(OnecatComm c, const Call& k, const void* in, void* 
       return onecat_comm_all_reduce(c, in, out, (size_t)k.n, ONECAT_DTYPE_FP16, st);
   }
 }
-static bool bulk_route(const Call& c, size_t max_bytes) {
+// A call takes the bulk path when its op is in the ONECAT_PREFILL_COMM_OPS mask
+// and it fits the size rule.
+static bool bulk_route(const Call& c, size_t max_bytes, uint32_t ops) {
+  if ((onecat::comm::pc_op_bit(c.op) & ops) == 0u) return false;
   const size_t eb = c.op == kPcAllReduceF16 ? 2 : c.op == kPcAllReduceF32 ? 4 : 1;
   const size_t bytes = c.op == kPcAllGather || c.op == kPcAllToAll ? (size_t)c.n : (size_t)c.n * eb;
   return onecat::comm::prefill_comm_fits(c.op, (uint64_t)c.n, eb) && bytes <= max_bytes;
@@ -326,6 +329,11 @@ int main(int argc, char** argv) {
   const int piece = pe && *pe ? std::atoi(pe) : (int)onecat::comm::kPcPieceDefault;
   const int slots = se && *se ? std::atoi(se) : (int)(onecat::comm::kPcRoundBytes / (size_t)piece);
   const size_t max_bytes = me && *me ? (size_t)std::atoll(me) : onecat::comm::kPcMaxCallBytes;
+  // Same parser as the library; a bad list turns the library off (rc 4 below),
+  // so the mask does not matter then.
+  const char* oe = std::getenv("ONECAT_PREFILL_COMM_OPS");
+  uint32_t ops = onecat::comm::kPcOpAll;
+  if (oe && *oe && !onecat::comm::pc_parse_ops(oe, &ops)) ops = 0u;
 
   const long unc0 = aer_unc();
   const std::vector<long> cor0 = aer_cor();
@@ -359,7 +367,8 @@ int main(int argc, char** argv) {
     bool fit_ok = true;
     for (const Call& c : plan) {
       const bool want = c.op == kPcAllGather || c.op == kPcAllToAll ? c.n >= 65536 : c.n > 131072;
-      fit_ok = fit_ok && bulk_route(c, onecat::comm::kPcMaxCallBytes) == want;
+      fit_ok = fit_ok &&
+               bulk_route(c, onecat::comm::kPcMaxCallBytes, onecat::comm::kPcOpAll) == want;
     }
     fit_ok = fit_ok && !onecat::comm::prefill_comm_fits(kPcAllGather, (64ull << 20) + 1, 1) &&
              !onecat::comm::prefill_comm_fits(kPcAllReduceF32, (16ull << 20) + 1, 4) &&
@@ -379,10 +388,11 @@ int main(int argc, char** argv) {
     if (!fit_ok || !st_ok) return 5;
   }
   long n_bulk = 0;
-  for (const Call& c : plan) n_bulk += bulk && bulk_route(c, max_bytes);
+  for (const Call& c : plan) n_bulk += bulk && bulk_route(c, max_bytes, ops);
   std::printf("# mode=%s piece=%d slots=%d max_bytes=%zu kind=%s K=%d (bulk-routed %ld) inplace=%d "
-              "check=%d neg=%d\n",
-              mode.c_str(), piece, slots, max_bytes, kind.c_str(), K, n_bulk, inplace, check, neg);
+              "check=%d neg=%d ops=0x%x\n",
+              mode.c_str(), piece, slots, max_bytes, kind.c_str(), K, n_bulk, inplace, check, neg,
+              ops);
 
   if (neg == 2) {  // ---- timeout / sticky-abort test (no graphs) ----
     const Call c{kPcAllGather, 3 * 65536, 0, 0};
@@ -622,7 +632,8 @@ int main(int argc, char** argv) {
   if (bulk) {
     long long want = 0;
     for (const Call& c : plan)
-      if (bulk_route(c, max_bytes)) want += onecat::comm::pc_rounds(c.op, (uint64_t)c.n, piece, slots);
+      if (bulk_route(c, max_bytes, ops))
+        want += onecat::comm::pc_rounds(c.op, (uint64_t)c.n, piece, slots);
     want *= done.load() + 1;
     for (int r = 0; r < W; ++r) {
       const long long got = onecat::comm::prefill_bulk_block0_rounds(comm[r]) - rounds0[r];
