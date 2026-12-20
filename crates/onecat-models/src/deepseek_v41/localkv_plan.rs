@@ -19,6 +19,9 @@ pub(super) const LOCALKV_ENV: &str = "ONECAT_PREFILL_LOCALKV";
 /// `ONECAT_PREFILL_LOCALKV_MIB` shadow buffer size per rank (default 102 MiB).
 pub(super) const LOCALKV_MIB_ENV: &str = "ONECAT_PREFILL_LOCALKV_MIB";
 pub(super) const LOCALKV_DEFAULT_MIB: usize = 102;
+/// `ONECAT_PREFILL_LOCALKV_GROUP` (lever 3.1, default off): pieces of >= 16 rows run one 16-head launch
+/// per shard straight into the recv slots instead of the 64-head launch on zero-padded Q + slot copies.
+pub(super) const LOCALKV_GROUP_ENV: &str = "ONECAT_PREFILL_LOCALKV_GROUP";
 /// Diagnostic (auditor L3-3): layers whose local-KV attention also runs today's path and compares.
 pub(super) const LOCALKV_VERIFY_ENV: &str = "ONECAT_DSV41_L3_VERIFY_LAYERS";
 /// Steps with `max_q_len <= 16` write the window ring directly (decode / verify path): never local KV.
