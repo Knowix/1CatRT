@@ -11,7 +11,8 @@
 //   - a skipped chunk runs Layers 0..19 and only the compressor of Layer 20 (no window, no ring
 //     commit), nothing above.
 // Checks: last-row logits (Layer 39 output), the decode window of every layer, DSpark context rows
-// (inputs of Layers 37..39 for `[n-129, n)`, `spec_draft_attn` reads `[anchor-128, anchor)`), every
+// (inputs of Layers 37..39 for `[n-128, n)`: the first draft round reads `[anchor-128, anchor)` with anchor = the
+// KV length n, `dspark_exl3.rs` `base_kv_lens`, kernel `mla_dspark_engram.cu`; auditor CHECKPOINT-14 section 2), every
 // compressed row, and every state checkpoint snapshot (rings + DSpark rows at the target).
 
 use super::prompt_skip::{
@@ -24,7 +25,7 @@ const LAYERS: usize = 40;
 const CUT: usize = DSV41_PROMPT_SKIP_CUT_LAYER;
 const W: usize = DSV41_SLIDING_WINDOW as usize;
 const RING: usize = DSV41_WIN_RING_LEN as usize;
-const DSPARK_BACK: usize = 129;
+const DSPARK_BACK: usize = 128;
 
 #[derive(Debug, Default, Clone, PartialEq)]
 struct Failures {
@@ -242,16 +243,17 @@ fn min_keep_is_exact() {
     let n = 3_000;
     let (f, _) = simulate(n, 0, 1, DSV41_PROMPT_SKIP_MIN_KEEP_ROWS, &[]);
     assert!(f.ok(), "{f:?}");
-    // One row less: the oldest DSpark context row (n - 129, input of Layer 39) goes stale first.
+    // One row less (2,540): the last-row logits and the oldest DSpark context row (n - 128) go stale
+    // together; the decode rings still hold (CHECKPOINT-14 section 2 table).
     let (f, _) = simulate(n, 0, 1, DSV41_PROMPT_SKIP_MIN_KEEP_ROWS - 1, &[]);
     assert!(
-        !f.logits && f.decode_ring.is_empty() && f.comp_rows == 0,
+        f.logits && f.decode_ring.is_empty() && f.comp_rows == 0,
         "{f:?}"
     );
     assert_eq!(f.dspark_rows, 1, "{f:?}");
-    // Two rows less: the last-row logits break too (bound without DSpark = 2,541).
+    // Two rows less (2,539): the decode rings break too.
     let (f, _) = simulate(n, 0, 1, DSV41_PROMPT_SKIP_MIN_KEEP_ROWS - 2, &[]);
-    assert!(f.logits, "{f:?}");
+    assert!(f.logits && !f.decode_ring.is_empty(), "{f:?}");
 }
 
 #[test]

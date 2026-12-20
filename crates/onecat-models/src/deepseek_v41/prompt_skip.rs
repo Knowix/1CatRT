@@ -28,8 +28,9 @@ use crate::{GraphCaptureDims, StepInput};
 pub const DSV41_PROMPT_SKIP_CUT_LAYER: usize = 20;
 /// Rows at the prompt end that always run every layer (Maya's `yoco_keep`; 126 rows above the bound).
 pub const DSV41_PROMPT_SKIP_KEEP_ROWS: usize = 2_668;
-/// Exact lower bound from the dependency cone (`prompt_skip_tests.rs`); the default keeps a margin.
-pub const DSV41_PROMPT_SKIP_MIN_KEEP_ROWS: usize = 2_542;
+/// Exact lower bound from the dependency cone (`prompt_skip_tests.rs`, auditor CHECKPOINT-14 section 2):
+/// last-row logits and the DSpark rows `[n-128, n)`. Not a setting: the enforced keep is 2,668.
+pub const DSV41_PROMPT_SKIP_MIN_KEEP_ROWS: usize = 2_541;
 const _: () = assert!(DSV41_PROMPT_SKIP_KEEP_ROWS >= DSV41_PROMPT_SKIP_MIN_KEEP_ROWS);
 /// Decode (q_len 1) and verify (q_len <= 16) steps never skip.
 const PROMPT_SKIP_MIN_Q_LEN: i32 = 17;
