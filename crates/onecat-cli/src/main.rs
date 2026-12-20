@@ -3,6 +3,7 @@
 
 mod audit_ptx;
 mod bench;
+mod bench_greedy_diag;
 mod bench_report;
 mod cache_cmd;
 mod cli_args;
@@ -265,6 +266,8 @@ async fn main() -> Result<()> {
             seed,
             prefix_mode,
             spec_gpu_timing,
+            greedy_repeats,
+            greedy_logprobs,
             scheduler,
         } => {
             let sched_policy = scheduler.into_policy_config()?;
@@ -371,6 +374,7 @@ async fn main() -> Result<()> {
                     bench_sampling,
                     prefix_mode,
                     spec_gpu_timing,
+                    greedy_diag: (greedy_repeats, greedy_logprobs),
                     scheduler_policy: sched_policy,
                 },
             )
