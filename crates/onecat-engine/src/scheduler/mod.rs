@@ -1094,6 +1094,7 @@ impl ContinuousScheduler {
                 self.promote_prefix_leader_followers(seq_id);
                 break;
             };
+            prompt_skip::log_snapshot_restore(seq_id, plan.cached_tokens, plan.pending_gdn_restore);
             let mtp_slot = if self.mtp_steps > 0 && !Self::supports_spec_request(&req) {
                 -1
             } else {

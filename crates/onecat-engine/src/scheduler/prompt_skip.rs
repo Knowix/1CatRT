@@ -95,3 +95,16 @@ pub(super) fn prompt_skip_target_allowed(
         _ => true,
     }
 }
+
+/// CHECKPOINT-20: names the sequence on every planned recurrent-state snapshot save, so a test can tell which
+/// request saved the snapshot a later request restores. One line per save; no effect on scheduling.
+pub(super) fn log_snapshot_save(seq_id: u64, rows: usize, slot: i32) {
+    tracing::info!(seq_id, rows, slot, "W16 snapshot save planned");
+}
+
+/// CHECKPOINT-20: names the sequence and the restored row count on every admission that restores a snapshot.
+pub(super) fn log_snapshot_restore(seq_id: u64, cached_tokens: usize, restore: Option<(i32, u64)>) {
+    if let Some((slot, _)) = restore {
+        tracing::info!(seq_id, rows = cached_tokens, slot, "W16 snapshot restore");
+    }
+}
