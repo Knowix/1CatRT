@@ -5,7 +5,7 @@
 // AER snapshots (lab-notes/optb/prefill-comm/SAFETY-RUN.md). MODE pair is a P2P run:
 // it needs the auditor's go (checkpoint 8, section 2, condition 5) first.
 //
-// usage: bench_prefill_comm MODE KIND N ITERS CHECK NEG [INPLACE] [MAXSEC]
+// usage: bench_prefill_comm MODE KIND N ITERS CHECK NEG [INPLACE] [MAXSEC] [BUSY]
 //   MODE  flat | host | pair  (flat: bulk path off, flat collectives only)
 //   KIND  ag | a2a : every call all_gather / all_to_all, N bytes per slice
 //         ar32 | ar16 : every call all_reduce FP32 / FP16, N elements
@@ -20,6 +20,9 @@
 //         mix    : random op and size, slices 64 KiB..N bytes, all_reduce up to N/4
 //                  elements (odd sizes and offsets included)
 //         cap    : size rule and routing: calls just below and above each limit
+//         ovx    : W13 OV-2 option 3 (flat only, timing only): flat all_reduce FP16 / FP32
+//                  at the 512-row chunk (512 x 5,120) and the 256-row micro-batch
+//                  (256 x 5,120) sizes, two of each per graph after one lead call
 //   ITERS total calls (rounded up to whole graphs)
 //   CHECK 1 = fresh inputs every call; all_gather / all_to_all: every output byte
 //             checked against the generator; every op: the same call run again on the
@@ -35,11 +38,18 @@
 //             every rank must return ONECAT_ERR_ABORTED
 //   INPLACE 1 = all_gather in place (send = recv + rank * S), all_reduce in place
 //   MAXSEC stop after this many seconds of replay (0 = run all ITERS)
+//   BUSY  none | gemm | mem (given: the comm stream is created high-priority). gemm / mem:
+//         every rank runs a busy load on a default-priority stream beside the comm graph
+//         replays: gemm = onecat_gemm_fp16 m 256 n 6,144 k 5,120 FP32 accumulate (the dense
+//         tensor-core work of a 256-row micro-batch), mem = a 1 GiB read stream (the weight
+//         reads of a micro-batch's MoE). The load is first timed alone for ~1 s, then beside
+//         the comm replays; both per-launch times are reported (busy slowdown).
 // exit: 0 ok, 4 mode not active, 5 wrong data or route, 6 timeout/abort, 7 negative
 //       control not detected, 9 new uncorrectable AER, 2 bad args, 3 CUDA/API error
 #define PC_PROTOCOL_ONLY 1
 #include "comm/nvlink_prefill_bulk.cuh"
 #include "onecat/comm.h"
+#include "onecat/ops_gemm.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 #include "runtime/internal.hpp"
@@ -186,6 +196,20 @@ __global__ void ts_k(u64* ts, const unsigned* ctr, int k) {
   ts[(*ctr + (unsigned)k) % kTsn] = t;
 }
 __global__ void inc_k(unsigned* c, int k) { *c += (unsigned)k; }
+// Busy loads (BUSY gemm / mem).
+__global__ void busy_mem_k(const float4* p, long per_block, float* sink) {
+  const float4* q = p + (long)blockIdx.x * per_block;
+  float acc = 0.f;
+  for (long i = threadIdx.x; i < per_block; i += blockDim.x) {
+    const float4 v = __ldg(q + i);
+    acc += v.x + v.y + v.z + v.w;
+  }
+  if (acc == 1234.5f) sink[0] = acc;  // keeps the loads; never true for the fill below
+}
+__global__ void busy_fill_k(__half* p, long n) {
+  for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x)
+    p[i] = __float2half((float)(mix32((uint32_t)i) & 1023u) * (1.0f / 1024.0f) - 0.5f);
+}
 
 // ---- AER watch (the 12 GPU-path devices of the M1 gate plus 00:03.2 / 0c:00.0) ----
 static std::vector<std::string> g_bdf = {
@@ -247,6 +271,9 @@ int main(int argc, char** argv) {
   const int neg = std::atoi(argv[6]);
   const int inplace = argc > 7 ? std::atoi(argv[7]) : 0;
   const double maxsec = argc > 8 ? std::atof(argv[8]) : 0.0;
+  const std::string busy = argc > 9 ? argv[9] : "";
+  const bool hi_prio = !busy.empty();
+  const bool busy_on = busy == "gemm" || busy == "mem";
   const bool bulk = mode == "host" || mode == "pair";
 
   std::vector<std::string> labels;
@@ -311,9 +338,21 @@ int main(int argc, char** argv) {
     plan.push_back({kPcAllReduceF32, 131073, 0, lab("ar32 131073 bulk")});
     plan.push_back({kPcAllReduceF16, 131072, 0, lab("ar16 131072 flat")});
     plan.push_back({kPcAllReduceF16, 131073, 0, lab("ar16 131073 bulk")});
+  } else if (kind == "ovx") {
+    const int L_lead = lab("lead ar16 256x5120");
+    const int L[4] = {lab("ar16 512x5120"), lab("ar32 512x5120"), lab("ar16 256x5120"),
+                      lab("ar32 256x5120")};
+    plan.push_back({kPcAllReduceF16, 256L * 5120, 0, L_lead});
+    for (int rep = 0; rep < 2; ++rep)
+      for (int j = 0; j < 4; ++j)
+        plan.push_back({j % 2 ? kPcAllReduceF32 : kPcAllReduceF16, (j < 2 ? 512L : 256L) * 5120, 0,
+                        L[j]});
+    plan_ok = mode == "flat" && check == 0;
   } else {
     plan_ok = false;
   }
+  if (!busy.empty() && !busy_on && busy != "none") plan_ok = false;
+  if (busy_on && (check || mode != "flat")) plan_ok = false;
   const int K = (int)plan.size();
   if (!plan_ok || iters <= 0 || neg < 0 || neg > 2 || (neg && !check && neg != 2) ||
       (neg == 2 && !bulk)) {
@@ -468,7 +507,7 @@ int main(int argc, char** argv) {
   for (int r = 0; r < W; ++r) {
     CK(cudaSetDevice(onecat_session_device_id(sess[r])));
     Rank& x = R[r];
-    OK(onecat_stream_create(sess[r], 0, &x.ost));
+    OK(onecat_stream_create(sess[r], hi_prio ? 1 : 0, &x.ost));
     x.st = reinterpret_cast<OnecatStreamImpl*>(x.ost)->stream;
     CK(cudaMalloc(&x.out, (size_t)(max_out + max_in)));
     x.in = x.out + max_out;
@@ -532,6 +571,99 @@ int main(int argc, char** argv) {
   }
   for (int r = 0; r < W; ++r) rounds0[r] = onecat::comm::prefill_bulk_block0_rounds(comm[r]);
 
+  // ---- BUSY load: buffers, one default-priority stream per rank ----
+  const int BM = 256, BN = 6144, BK = 5120;
+  const long mem_blocks = 8192, mem_per_block = 8192;  // float4s: 8192 x 128 KiB = 1 GiB
+  struct BusyRank {
+    OnecatStream ost;
+    cudaStream_t st;
+    __half *a, *b, *c;
+    float4* mem;
+    float* sink;
+    cudaEvent_t e0, e1;
+    int per_batch;
+    std::vector<double> alone, beside;  // ms per launch, one entry per batch
+  } BR[W];
+  std::atomic<int> comm_state(0);  // 0 not started, 1 replaying, 2 done
+  std::atomic<int> busy_ready(0);
+  auto busy_batch = [&](int r) -> double {
+    BusyRank& b = BR[r];
+    CK(cudaEventRecord(b.e0, b.st));
+    for (int i = 0; i < b.per_batch; ++i) {
+      if (busy == "gemm") {
+        OnecatGemmFp16Desc d{};
+        d.a = b.a; d.b = b.b; d.c = b.c; d.m = BM; d.n = BN; d.k = BK;
+        d.alpha = 1.f; d.beta = 0.f; d.out_fp32 = false; d.accumulate_fp32 = true;
+        OK(onecat_gemm_fp16(sess[r], &d, b.ost));
+      } else {
+        busy_mem_k<<<(unsigned)mem_blocks, 256, 0, b.st>>>(b.mem, mem_per_block, b.sink);
+      }
+    }
+    CK(cudaEventRecord(b.e1, b.st));
+    CK(cudaEventSynchronize(b.e1));
+    float ms = 0.f;
+    CK(cudaEventElapsedTime(&ms, b.e0, b.e1));
+    return (double)ms / b.per_batch;
+  };
+  std::vector<std::thread> bth;
+  if (busy_on) {
+    for (int r = 0; r < W; ++r) {
+      CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+      BusyRank& b = BR[r];
+      OK(onecat_stream_create(sess[r], 0, &b.ost));
+      b.st = reinterpret_cast<OnecatStreamImpl*>(b.ost)->stream;
+      b.a = b.b = b.c = nullptr;
+      b.mem = nullptr;
+      CK(cudaMalloc(&b.sink, 16));
+      CK(cudaEventCreate(&b.e0));
+      CK(cudaEventCreate(&b.e1));
+      if (busy == "gemm") {
+        CK(cudaMalloc(&b.a, (size_t)BM * BK * 2));
+        CK(cudaMalloc(&b.b, (size_t)BN * BK * 2));
+        CK(cudaMalloc(&b.c, (size_t)BM * BN * 2));
+        busy_fill_k<<<160, 256, 0, b.st>>>(b.a, (long)BM * BK);
+        busy_fill_k<<<160, 256, 0, b.st>>>(b.b, (long)BN * BK);
+      } else {
+        CK(cudaMalloc(&b.mem, (size_t)mem_blocks * mem_per_block * 16));
+        busy_fill_k<<<160, 256, 0, b.st>>>(reinterpret_cast<__half*>(b.mem),
+                                           mem_blocks * mem_per_block * 8);
+      }
+      CK(cudaStreamSynchronize(b.st));
+    }
+    // Alone: all ranks at once, ~1 s, batches of ~25 ms after a 2-launch calibration.
+    for (int r = 0; r < W; ++r) {
+      bth.emplace_back([&, r] {
+        CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+        BusyRank& b = BR[r];
+        b.per_batch = 2;
+        (void)busy_batch(r);  // warm-up (first GEMM call picks its algo)
+        const double cal = busy_batch(r);
+        b.per_batch = std::max(1, (int)(25.0 / std::max(cal, 1e-3)));
+        const auto a = std::chrono::steady_clock::now();
+        while (std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count() < 1.0)
+          b.alone.push_back(busy_batch(r));
+      });
+    }
+    for (auto& t : bth) t.join();
+    bth.clear();
+    // Beside: runs until the comm replays are done; only batches that start while the
+    // replays run and end before they stop count.
+    for (int r = 0; r < W; ++r) {
+      bth.emplace_back([&, r] {
+        CK(cudaSetDevice(onecat_session_device_id(sess[r])));
+        BusyRank& b = BR[r];
+        (void)busy_batch(r);
+        busy_ready++;
+        while (comm_state.load() != 2) {
+          const int s0 = comm_state.load();
+          const double v = busy_batch(r);
+          if (s0 == 1 && comm_state.load() == 1) b.beside.push_back(v);
+        }
+      });
+    }
+    while (busy_ready.load() < W) std::this_thread::yield();
+  }
+
   const long replays = (iters + K - 1) / K;
   const int chunk = (int)std::max(1L, std::min(replays, 400L / K));
   std::atomic<int> arrived(0), stop(0);
@@ -553,7 +685,10 @@ int main(int argc, char** argv) {
       CK(cudaGraphLaunch(x.g, x.st));  // warm-up replay
       CK(cudaStreamSynchronize(x.st));
       barrier(gen);
-      if (r == 0) t0 = std::chrono::steady_clock::now();
+      if (r == 0) {
+        t0 = std::chrono::steady_clock::now();
+        comm_state = 1;
+      }
       for (long rp = 0; rp < replays; rp += chunk) {
         const long qn = std::min<long>(chunk, replays - rp);
         for (long j = 0; j < qn; ++j) CK(cudaGraphLaunch(x.g, x.st));
@@ -597,6 +732,8 @@ int main(int argc, char** argv) {
     });
   }
   for (auto& t : th) t.join();
+  comm_state = 2;
+  for (auto& t : bth) t.join();
   const double el = std::chrono::duration<double>(t1 - t0).count();
   const long calls = done.load() * K;
 
@@ -672,6 +809,32 @@ int main(int argc, char** argv) {
     std::printf("  time graph (K-1 calls) mean %.2f ms p50 %.2f ms min %.2f max %.2f ms over %zu replays\n",
                 s / per_graph.size() / 1e3, per_graph[per_graph.size() / 2] / 1e3, per_graph.front() / 1e3,
                 per_graph.back() / 1e3, per_graph.size());
+    // Share of the replay wall time spent inside the stamped calls (comm duty).
+    std::printf("  comm duty %.3f (stamped call time / replay wall time)\n",
+                el > 0 ? s / 1e6 / el : 0.0);
+  }
+  if (busy_on) {
+    auto med = [](std::vector<double> v) {
+      if (v.empty()) return 0.0;
+      std::sort(v.begin(), v.end());
+      return v[v.size() / 2];
+    };
+    std::vector<double> all_a, all_b;
+    double worst = 0;
+    for (int r = 0; r < W; ++r) {
+      const double a = med(BR[r].alone), b = med(BR[r].beside);
+      std::printf("  busy %s rank %d: alone p50 %.4f ms/launch (%zu batches of %d) | beside comm "
+                  "p50 %.4f ms/launch (%zu batches) | x%.3f\n",
+                  busy.c_str(), r, a, BR[r].alone.size(), BR[r].per_batch, b, BR[r].beside.size(),
+                  a > 0 ? b / a : 0.0);
+      all_a.insert(all_a.end(), BR[r].alone.begin(), BR[r].alone.end());
+      all_b.insert(all_b.end(), BR[r].beside.begin(), BR[r].beside.end());
+      if (a > 0) worst = std::max(worst, b / a);
+    }
+    const double a = med(all_a), b = med(all_b);
+    std::printf("busy %s all ranks: alone p50 %.4f ms | beside p50 %.4f ms | slowdown x%.3f (worst "
+                "rank x%.3f)\n",
+                busy.c_str(), a, b, a > 0 ? b / a : 0.0, worst);
   }
   std::printf("%-4s %-6s %9ld: %s wall/graph %.3f ms | calls %ld | wrong %llu | vs-flat mismatch %llu%s | "
               "cpu-ref %ld wrong in %ld checks | route %s%s%s%s\n",
