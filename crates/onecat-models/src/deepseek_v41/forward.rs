@@ -453,7 +453,7 @@ impl ModelRunner for DeepseekV41Rank {
         self.spec_phase_no_gap();
         match self.spec_map_step(input)? {
             Some(mapped) => self.spec_prepare_step(&mapped, stream),
-            None => self.prepare_step_phys(input, stream),
+            None => self.ov_prepare_step(input, stream),
         }
     }
 
@@ -559,19 +559,7 @@ impl ModelRunner for DeepseekV41Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
-        let num_layers = self.layers.len();
-        let out = self.forward_prepared_layer_range(
-            sess,
-            comm,
-            dims,
-            logit_token_indices,
-            0,
-            num_layers,
-            true,
-            true,
-            cancel,
-            stream,
-        )?;
+        let out = self.ov_forward(sess, comm, dims, logit_token_indices, cancel, stream)?;
         self.spec_after_forward(sess, comm, &out, stream)?;
         Ok(out)
     }

@@ -13,8 +13,7 @@
 // indexer top-k variants at <= 80) stay equal because both MBs have >= 128 rows.
 // This file holds the pure planning logic (no GPU) and the per-row dispatch record the CPU test compares.
 
-// The micro-batch driver (OV-1b) that calls `plan` lands in the next commit of this branch.
-#![cfg_attr(not(test), allow(dead_code))]
+// The driver that calls `plan` is `overlap.rs` (OV-1b serial split).
 
 use anyhow::{Result, bail};
 
@@ -148,6 +147,7 @@ pub(super) fn plan(step: &OvStep<'_>) -> std::result::Result<OverlapPlan, OvRefu
     Ok(OverlapPlan { chunk_rows: n, mbs })
 }
 
+#[cfg(test)] // the CPU dispatch-record test
 /// DCP attention launch family of a piece (`onecat_attn_mla_dcp_int8` / lever 3.1 one-group launch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AttnFamily {
@@ -157,6 +157,7 @@ pub(super) enum AttnFamily {
     SplitK(u8),
 }
 
+#[cfg(test)]
 pub(super) fn attn_family(piece_rows: usize, dcp: usize) -> AttnFamily {
     let base = piece_rows * dcp;
     if base < 64 {
@@ -172,6 +173,7 @@ pub(super) fn attn_family(piece_rows: usize, dcp: usize) -> AttnFamily {
     }
 }
 
+#[cfg(test)] // the CPU dispatch-record test
 /// Every row-count-dependent choice one row of a chunk meets (CHECKPOINT-17: "the per-row dispatch
 /// record"). `launch_rows` = rows of the layer launch (chunk or MB), `plan_rows` = dispatch rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +188,7 @@ pub(super) struct RowDispatch {
     pub idx_topk_small: bool,
 }
 
+#[cfg(test)]
 pub(super) fn row_dispatch(launch_rows: usize, plan_rows: usize, piece: usize) -> RowDispatch {
     let dispatch = launch_rows.max(plan_rows);
     RowDispatch {
@@ -200,6 +203,7 @@ pub(super) fn row_dispatch(launch_rows: usize, plan_rows: usize, piece: usize) -
     }
 }
 
+#[cfg(test)] // the CPU dispatch-record test
 /// Per-row records of a chunk of `n` rows: unsplit, or split by `plan` (MB launches, chunk plan rows).
 pub(super) fn chunk_records(n: usize, plan: Option<&OverlapPlan>) -> Vec<RowDispatch> {
     let mut out = Vec::with_capacity(n);

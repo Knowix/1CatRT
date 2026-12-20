@@ -42,6 +42,7 @@ mod mla_proj;
 mod moe;
 mod moe_dump;
 mod moe_exl3;
+mod overlap;
 mod overlap_plan;
 mod pd_kv;
 mod pp_io;
@@ -277,11 +278,8 @@ pub struct DeepseekV41Rank {
     ev_shared_done: Event,
     /// `ONECAT_DSV41_DENSE_GEMV=x` state (partials + tile counters per lane); `None` = default kernels.
     dense_gemv_x: Option<dense_gemv::DenseGemvX>,
-    /// W13 OV-1: dispatch rows of the current row range (`0` = its own rows, today's default): dense
-    /// GEMMs (`dense_gemv::dispatch_m`) and the indexer layout. Set only by the micro-batch driver.
-    gemm_plan_rows: i32,
-    /// W13 OV-1: first chunk row of the current micro-batch (`0` = unsplit), for the attention piece grid.
-    plan_row_offset: usize,
+    /// W13 OV-1 micro-batch state: plan rows / chunk row offset of the running sub-step, pending split.
+    ov: overlap::OvState,
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,

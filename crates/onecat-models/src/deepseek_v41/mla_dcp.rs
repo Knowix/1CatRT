@@ -144,7 +144,7 @@ impl DeepseekV41Rank {
         let row_ws_bytes =
             q_ag_row + w_ag_row + scores_row + blk_max_row + pairs_loc_row + pairs_ag_row;
         // Layout decisions follow the chunk rows for a micro-batch (W13 OV-1 N2); `plan` = `total` otherwise.
-        let plan = total.max(self.gemm_plan_rows.max(0) as usize);
+        let plan = total.max(self.ov.plan_rows.max(0) as usize);
         let ws_cap_rows = if plan > self.idx_score_chunk_rows && row_ws_bytes > 0 {
             let max_cap = if emit_blk_max && dcp > 1 { 1024 } else { plan };
             (self.d_workspace.len().saturating_sub(2048) / row_ws_bytes).min(max_cap)

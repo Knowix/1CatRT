@@ -47,8 +47,8 @@ pub(super) struct LocalKv {
     shadow_sc: Vec<DeviceBuffer>, // per comp cache slot: [cap_blocks + 1, comp_bs, 8] FP32
     pub(super) d_table: Option<DeviceBuffer>, // [max_blocks_per_seq_cap] INT32 remapped row
     h_table: Vec<i32>,
-    track: Option<Track>,
-    pending: Option<StepPlan>,
+    pub(super) track: Option<Track>,
+    pub(super) pending: Option<StepPlan>,
     pub(super) active: Option<StepPlan>,
     last_fallback: Option<&'static str>,
     used_steps: u64,
@@ -467,7 +467,7 @@ impl DeepseekV41Rank {
         let mut row_start = 0usize;
         while row_start < total {
             // Chunk piece grid (W13 OV-1 N1): a micro-batch cuts at the chunk's 240-row boundaries.
-            let rows = piece_rows(self.plan_row_offset + row_start, total - row_start);
+            let rows = piece_rows(self.ov.row_offset + row_start, total - row_start);
             let o_slice_bytes = rows * q_row_bytes;
             let lse_slice_bytes = rows * lse_row_bytes;
             let slot_bytes = (o_slice_bytes + lse_slice_bytes).next_multiple_of(16);

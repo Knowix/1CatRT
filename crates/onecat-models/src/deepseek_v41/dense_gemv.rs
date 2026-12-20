@@ -131,23 +131,23 @@ impl<'a> GemvXCall<'a> {
 
 impl DeepseekV41Rank {
     /// Rows the dense GEMM dispatch decides on for an `m`-row call: `m`, or the planned step rows
-    /// of the current micro-batch (W13 OV-1, `gemm_plan_rows`), so its paths match the full step.
+    /// of the current micro-batch (W13 OV-1, `ov.plan_rows`), so its paths match the full step.
     #[inline]
     pub(super) fn dispatch_m(&self, m: i32) -> i32 {
-        m.max(self.gemm_plan_rows)
+        m.max(self.ov.plan_rows)
     }
 
     /// `plan_m` for an `m`-row kernel descriptor: the planned rows, or `0` (no plan) when unset.
     #[inline]
     pub(super) fn plan_m_for(&self, m: i32) -> i32 {
-        if self.gemm_plan_rows > m {
-            self.gemm_plan_rows
+        if self.ov.plan_rows > m {
+            self.ov.plan_rows
         } else {
             0
         }
     }
 
-    /// `linear_forward_fast` with the current row plan (`gemm_plan_rows`; `0` = plain forward).
+    /// `linear_forward_fast` with the current row plan (`ov.plan_rows`; `0` = plain forward).
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(super) fn lin_fwd(
