@@ -27,9 +27,8 @@ use super::localkv_plan::{
     LOCALKV_VERIFY_ENV, Plan, StepView, Track, fnv1a, kv_full_ctx_slots, parse_layer_list,
     plan_step, remap_fits_below_dummy, shadow_cap_blocks, shadow_slot_bytes, slot_diffs,
 };
-use super::types::{
-    DSV41_DCP_CHUNK_ROWS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
-};
+use super::overlap_plan::piece_rows;
+use super::types::{DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer};
 
 pub(super) struct StepPlan {
     next: Track,
@@ -467,7 +466,8 @@ impl DeepseekV41Rank {
         let total = num_tokens as usize;
         let mut row_start = 0usize;
         while row_start < total {
-            let rows = (total - row_start).min(DSV41_DCP_CHUNK_ROWS);
+            // Chunk piece grid (W13 OV-1 N1): a micro-batch cuts at the chunk's 240-row boundaries.
+            let rows = piece_rows(self.plan_row_offset + row_start, total - row_start);
             let o_slice_bytes = rows * q_row_bytes;
             let lse_slice_bytes = rows * lse_row_bytes;
             let slot_bytes = (o_slice_bytes + lse_slice_bytes).next_multiple_of(16);

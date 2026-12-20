@@ -143,8 +143,10 @@ impl DeepseekV41Rank {
         let pairs_ag_row = if dcp > 1 { dcp * pair_k * 8 } else { 0 };
         let row_ws_bytes =
             q_ag_row + w_ag_row + scores_row + blk_max_row + pairs_loc_row + pairs_ag_row;
-        let ws_cap_rows = if total > self.idx_score_chunk_rows && row_ws_bytes > 0 {
-            let max_cap = if emit_blk_max && dcp > 1 { 1024 } else { total };
+        // Layout decisions follow the chunk rows for a micro-batch (W13 OV-1 N2); `plan` = `total` otherwise.
+        let plan = total.max(self.gemm_plan_rows.max(0) as usize);
+        let ws_cap_rows = if plan > self.idx_score_chunk_rows && row_ws_bytes > 0 {
+            let max_cap = if emit_blk_max && dcp > 1 { 1024 } else { plan };
             (self.d_workspace.len().saturating_sub(2048) / row_ws_bytes).min(max_cap)
         } else {
             0
@@ -169,7 +171,7 @@ impl DeepseekV41Rank {
         let use_packed_qw = dcp > 1
             && ws_layout.is_none()
             && total > 0
-            && total <= chunk
+            && plan <= chunk
             && idx_q_row.is_multiple_of(16)
             && (total * idx_qw_row).is_multiple_of(16)
             && total * idx_qw_row <= self.d_idx_q.len()
