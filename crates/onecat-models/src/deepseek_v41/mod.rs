@@ -44,6 +44,7 @@ mod moe_dump;
 mod moe_exl3;
 mod pd_kv;
 mod pp_io;
+pub mod prompt_skip;
 mod route_log;
 mod spec;
 mod spec_graph;
@@ -77,6 +78,8 @@ mod exl3_gpu_check;
 #[cfg(test)]
 mod localkv_tests;
 #[cfg(test)]
+mod prompt_skip_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::{Arc, Mutex};
@@ -89,6 +92,7 @@ use onecat_weights::WeightArena;
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
+pub use prompt_skip::{DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_skippable, prompt_skip_keep_rows};
 pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
     PipelineStageConfig,
@@ -235,13 +239,14 @@ pub struct DeepseekV41Rank {
     idx_topk_flags: i32, // OnecatMlaTopkLocalDesc::flags (ONECAT_DSV41_DETERMINISTIC_TOPK=1 -> DETERMINISTIC)
     engram_late: Option<engram_late::EngramLateRank>, // ONECAT_DSV41_ENGRAM_LATE=1
     hostgap: bool, // ONECAT_DSV41_HOSTGAP=1: Engram fetch hidden behind GPU work (same rows, same stream order)
-    d_idx_pairs_local: DeviceBuffer, // [idx_score_chunk_rows, 2048] UINT64
-    d_idx_pairs_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, 2048] UINT64
-    d_idx_topk: DeviceBuffer, // [max_tokens, 512] INT32
-    d_cand_blocks: DeviceBuffer, // [max_tokens, 2048] INT32 (Stage 2/3 Layer-20 pruning)
-    d_dcp_q_ag: DeviceBuffer, // [dcp_size, dcp_chunk_rows, local_q_heads * 512] FP16
-    d_dcp_o_lse_send: DeviceBuffer, // [dcp_size * dcp_slot_bytes]
-    d_dcp_o_lse_recv: DeviceBuffer, // [dcp_size * dcp_size * dcp_slot_bytes]
+    prompt_skip: prompt_skip::PromptSkip, // ONECAT_DSV41_PROMPT_SKIP=1: W16 long-prompt skip (off by default)
+    d_idx_pairs_local: DeviceBuffer,      // [idx_score_chunk_rows, 2048] UINT64
+    d_idx_pairs_ag: DeviceBuffer,         // [dcp_size, idx_score_chunk_rows, 2048] UINT64
+    d_idx_topk: DeviceBuffer,             // [max_tokens, 512] INT32
+    d_cand_blocks: DeviceBuffer,          // [max_tokens, 2048] INT32 (Stage 2/3 Layer-20 pruning)
+    d_dcp_q_ag: DeviceBuffer,             // [dcp_size, dcp_chunk_rows, local_q_heads * 512] FP16
+    d_dcp_o_lse_send: DeviceBuffer,       // [dcp_size * dcp_slot_bytes]
+    d_dcp_o_lse_recv: DeviceBuffer,       // [dcp_size * dcp_size * dcp_slot_bytes]
     localkv: localkv::LocalKv, // W13 lever 3 prefill shadow (ONECAT_PREFILL_LOCALKV, default off)
     localidx: localidx::LocalIdx, // W13 #5 index-key shadow (ONECAT_PREFILL_LOCALIDX, default off)
     d_router_logits: DeviceBuffer, // [max_tokens, 384] FP32
