@@ -259,6 +259,7 @@ pub(super) fn bind_stage_layers(
 ) -> Result<BoundStageLayers> {
     let mut layers = Vec::with_capacity(end_layer - start_layer);
     let mut owned_bias_vl: Vec<DeviceBuffer> = Vec::new();
+    let mut nodcp_key_width = 0usize; // W18: index-key width of the last layer with its own `wk`
     let sf_fallback = if !model_dir.as_os_str().is_empty() && model_dir.is_dir() {
         SafetensorsSource::open(model_dir).ok()
     } else {
@@ -357,13 +358,17 @@ pub(super) fn bind_stage_layers(
                         "{wp_name}: {} columns, hidden size {hidden_size}",
                         full.cols
                     );
-                    let wk_rows = wk.as_ref().map_or(0, |w| w.out_features() as usize);
+                    // Layers 24/28/32/36 reuse an earlier layer's index keys and carry no `wk`.
+                    nodcp_key_width = super::nodcp::indexer_key_width(
+                        wk.as_ref().map(|w| w.out_features() as usize),
+                        nodcp_key_width,
+                    );
                     super::nodcp::check_full_indexer(
                         l,
                         full.rows,
                         arena_heads * tp_size,
                         idx_wqb.out_features() as usize,
-                        wk_rows,
+                        nodcp_key_width,
                     )?;
                     let buf = sess.alloc_buffer(full.bytes.len())?;
                     buf.copy_from_host_slice(&full.bytes, stream)?;

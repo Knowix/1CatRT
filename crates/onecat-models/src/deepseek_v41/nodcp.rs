@@ -157,6 +157,13 @@ pub(super) fn read_full_rows_from_pack(pack_dir: &Path, name: &str, tp: usize) -
     concat_rank_rows(name, &shards)
 }
 
+/// Index-key width for the whole-indexer guard: the layer's own `wk` output rows, else the width of
+/// the last layer that had a `wk` (layers 24/28/32/36 reuse earlier index keys and carry none; 0
+/// when no earlier layer had one, which `check_full_indexer` refuses).
+pub(super) fn indexer_key_width(own_wk_rows: Option<usize>, last_seen: usize) -> usize {
+    own_wk_rows.unwrap_or(last_seen)
+}
+
 /// Load-time guard: under DCP 1 at TP > 1 the indexer must be whole on this rank, i.e. the
 /// `weights_proj` rows equal the index heads (`expect_heads`) and `wq_b` has `heads * idx_dim`
 /// output rows, `idx_dim` being the index-key width (`wk` output rows).
@@ -182,6 +189,19 @@ pub(super) fn check_full_indexer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_width_carries_over_to_layers_without_wk() {
+        // layers 2..20 have wk (128 rows); 24/28/32/36 reuse earlier keys (no wk): 32 heads x 128 = 4096
+        let mut w = 0;
+        for own in [Some(128), Some(128), None, None] {
+            w = indexer_key_width(own, w);
+            assert!(check_full_indexer(24, 32, 32, 4096, w).is_ok());
+        }
+        // first indexer layer without wk: refused, never a silent 0-width guard pass
+        assert_eq!(indexer_key_width(None, 0), 0);
+        assert!(check_full_indexer(24, 32, 32, 4096, 0).is_err());
+    }
 
     fn shard(rows: i64, cols: i64, fill: u8) -> (String, Vec<i64>, Vec<u8>) {
         (
