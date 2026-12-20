@@ -12,6 +12,7 @@ mod loop_guard;
 mod pd_handoff;
 mod policy;
 pub(crate) mod prefix;
+mod prompt_skip;
 mod spec_cost;
 mod vision_prefix;
 
@@ -247,6 +248,8 @@ pub struct ContinuousScheduler {
     pub(super) free_mtp_slots: VecDeque<i32>,
     pub(super) max_concurrency: usize,
     pub(super) prefill_chunk: usize,
+    /// W16 long-prompt skip: rows kept through every layer (`ONECAT_DSV41_PROMPT_SKIP=1`), else `None`.
+    pub(super) prompt_skip_keep: Option<usize>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -317,6 +320,7 @@ impl ContinuousScheduler {
             free_mtp_slots,
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
+            prompt_skip_keep: onecat_models::deepseek_v41::prompt_skip_keep_rows(),
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
@@ -1302,3 +1306,7 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+
+#[cfg(test)]
+#[path = "prompt_skip_tests.rs"]
+mod prompt_skip_tests;

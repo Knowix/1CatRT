@@ -47,6 +47,7 @@ impl ContinuousScheduler {
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
         let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
+        let mut skip_upper = self.prompt_skip_enabled(); // W16: every chunk must qualify
         if hold_tails {
             let any_parked = self.running.iter().any(|s| {
                 s.is_prefilling()
@@ -93,6 +94,7 @@ impl ContinuousScheduler {
             };
 
             let end = start + chunk;
+            skip_upper &= self.prompt_chunk_skips(idx, start, end);
             let produces_output = end == prompt_len;
             let generated_prefix = if produces_output && self.running[idx].req.token_mask.is_some()
             {
@@ -258,6 +260,7 @@ impl ContinuousScheduler {
                 max_q_len,
                 max_kv_len,
                 is_pure_decode: false,
+                prompt_skip_upper: skip_upper,
                 mtp_shifted_tokens,
                 mtp_seq_slots,
                 mtp_produces_output,
@@ -498,6 +501,7 @@ impl ContinuousScheduler {
                 max_q_len,
                 max_kv_len,
                 is_pure_decode: false,
+                prompt_skip_upper: false,
                 mtp_shifted_tokens,
                 mtp_seq_slots,
                 mtp_produces_output,
@@ -755,6 +759,7 @@ impl ContinuousScheduler {
                 max_q_len: 1,
                 max_kv_len,
                 is_pure_decode: true,
+                prompt_skip_upper: false,
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),
