@@ -262,6 +262,9 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
             }
+            if self.prompt_skip_kv_only(sess, layer, dims, stream)? {
+                break; // W16 skip step: Layer 20 wrote KV + index keys, 21..39 not needed
+            }
 
             // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----
             let fuse_ll_ar_mhc = self.can_fuse_ll_ar_mhc(comm, num_tokens);
@@ -442,7 +445,7 @@ impl DeepseekV41Rank {
         let async_engram = input.num_tokens > 32 || self.hostgap;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
         self.localkv_prepare(input, stream)?;
-        self.step_io.upload_step(input, |s| s, stream)
+        self.upload_step_noting_skip(input, stream)
     }
 }
 
@@ -571,7 +574,7 @@ impl ModelRunner for DeepseekV41Rank {
             0,
             num_layers,
             true,
-            true,
+            !self.prompt_skip_active(&dims), // W16: a skip step has no egress (no logits rows)
             cancel,
             stream,
         )?;

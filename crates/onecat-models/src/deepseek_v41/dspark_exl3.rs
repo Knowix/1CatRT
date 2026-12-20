@@ -410,6 +410,14 @@ impl DeepseekV41Rank {
         if self.dspark.is_none() || self.spec.is_none() {
             return Ok(());
         }
+        // W16 skip step: Layers 37..39 do not run, so capture and commit nothing (stale rows otherwise).
+        if self.prompt_skip_active(&mapped.forward_dims()) {
+            self.dspark_clear_aux_capture();
+            if let Some(s) = self.spec.as_mut() {
+                s.pending_prefill_ctx = None;
+            }
+            return Ok(());
+        }
         let ctx = self.dspark_prepare_prefill_aux(mapped, stream)?;
         if let Some(s) = self.spec.as_mut() {
             s.pending_prefill_ctx = (!ctx.0.is_empty()).then_some(ctx);

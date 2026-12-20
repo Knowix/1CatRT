@@ -383,6 +383,7 @@ pub fn build_verify_step(
         max_q_len: k1 as i32,
         max_kv_len,
         is_pure_decode: false,
+        prompt_skip_upper: false,
         mtp_shifted_tokens: Vec::new(),
         mtp_seq_slots: round.mtp_seq_slots.clone(),
         mtp_produces_output: Vec::new(),
