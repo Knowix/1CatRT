@@ -5,6 +5,15 @@
 // before its prompt end and no state checkpoint target falls in `(start, end + keep)`. The chunking is
 // not changed, so the cut is always on a chunk boundary. The model makes the final call (DeepSeek-V4.1
 // only; every other model ignores the hint). Switch: `ONECAT_DSV41_PROMPT_SKIP=1`, single PP stage only.
+//
+// D1 guard (auditor CHECKPOINT-14 section 4): a request admitted later can add a shared-prefix split
+// target to a sequence that is still prefilling. A target below rows that were already skipped would
+// snapshot a stale state of Layers 21..39. Every skip-qualified chunk records, per sequence,
+// `exact_from = end + keep` (the first row at which a snapshot is exact again); split detection never adds
+// a target below it and `maybe_plan_gdn_save` refuses (and logs) any save below it. Recording happens for
+// every qualifying chunk, also in steps that end up unmarked, so the guard can only refuse more.
+
+use std::collections::HashMap;
 
 use onecat_models::deepseek_v41::prompt_chunk_skippable;
 
@@ -23,17 +32,56 @@ impl ContinuousScheduler {
     }
 
     /// Whether chunk `[start, end)` of running sequence `idx` qualifies (see `prompt_chunk_skippable`).
-    pub(super) fn prompt_chunk_skips(&self, idx: usize, start: usize, end: usize) -> bool {
-        let Some(keep) = self.prompt_skip_keep else {
+    /// A qualifying chunk raises the sequence's D1 `exact_from` to `end + keep`.
+    pub(super) fn prompt_chunk_skips(&mut self, idx: usize, start: usize, end: usize) -> bool {
+        let Some(keep) = self.prompt_skip_keep.filter(|_| self.prompt_skip_enabled()) else {
             return false;
         };
         let seq = &self.running[idx];
-        prompt_chunk_skippable(
+        let ok = prompt_chunk_skippable(
             start,
             end,
             seq.req.prompt_tokens.len(),
             keep,
             &seq.checkpoint_targets,
-        )
+        );
+        if ok {
+            let seq_id = seq.req.id;
+            let running = &self.running;
+            let map = &mut self.prompt_skip_exact_from;
+            map.retain(|id, _| running.iter().any(|s| s.req.id == *id));
+            let from = map.entry(seq_id).or_insert(0);
+            *from = (*from).max(end + keep);
+        }
+        ok
+    }
+
+    /// D1 save-time guard: `false` (logged) when a state snapshot of running sequence `seq_idx` at
+    /// `end_len` would lie below its `exact_from`.
+    pub(super) fn prompt_skip_save_allowed(&self, seq_idx: usize, end_len: usize) -> bool {
+        let seq_id = self.running[seq_idx].req.id;
+        prompt_skip_target_allowed(&self.prompt_skip_exact_from, seq_id, end_len, "state save")
+    }
+}
+
+/// `false` (with one warning) when `target` lies below the `exact_from` recorded for `seq_id`.
+pub(super) fn prompt_skip_target_allowed(
+    exact_from: &HashMap<u64, usize>,
+    seq_id: u64,
+    target: usize,
+    what: &str,
+) -> bool {
+    match exact_from.get(&seq_id) {
+        Some(&from) if target < from => {
+            tracing::warn!(
+                seq_id,
+                target,
+                exact_from = from,
+                what,
+                "W16 D1 guard: refused below the first exact row after a long-prompt skip"
+            );
+            false
+        }
+        _ => true,
     }
 }

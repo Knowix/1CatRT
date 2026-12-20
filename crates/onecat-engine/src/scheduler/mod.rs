@@ -250,6 +250,9 @@ pub struct ContinuousScheduler {
     pub(super) prefill_chunk: usize,
     /// W16 long-prompt skip: rows kept through every layer (`ONECAT_DSV41_PROMPT_SKIP=1`), else `None`.
     pub(super) prompt_skip_keep: Option<usize>,
+    /// W16 D1 guard: per running sequence id, the first row at which a state snapshot is exact again after
+    /// a long-prompt skip (end of its last skip-qualified chunk + keep). Saves and split targets below it are refused.
+    pub(super) prompt_skip_exact_from: HashMap<u64, usize>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -321,6 +324,7 @@ impl ContinuousScheduler {
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
             prompt_skip_keep: onecat_models::deepseek_v41::prompt_skip_keep_rows(),
+            prompt_skip_exact_from: HashMap::new(),
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
