@@ -20,6 +20,7 @@ use crate::blocks::{
 
 use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
 use super::dspark_reserve::dspark_kv_reserve;
+use super::engram_full::alloc_engram_full;
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::exl3_dense::for_each_exl3_dense_fp16;
 use super::types::{
@@ -551,6 +552,11 @@ impl DeepseekV41Rank {
         } else {
             sess.alloc_buffer(0)?
         };
+        let any_peers = layers
+            .iter()
+            .any(|l| l.engram.as_ref().is_some_and(|e| !e.peers.is_empty()));
+        let d_engram_full =
+            alloc_engram_full(sess, any_peers, tp_size, max_step_tokens, engram_local_cols)?;
         let d_engram_gathered = if has_stage_engram && tp_size > 1 {
             sess.alloc_buffer(tp_size * engram_gather_chunk_rows * engram_local_cols * 2)?
         } else {
@@ -1043,6 +1049,7 @@ impl DeepseekV41Rank {
             d_engram_emb,
             d_engram_local,
             d_engram_gathered,
+            d_engram_full,
             d_pp_recv,
             d_pp_send,
             d_pp_recv_ring,
