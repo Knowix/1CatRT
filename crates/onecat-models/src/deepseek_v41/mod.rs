@@ -40,6 +40,7 @@ mod mla_proj;
 mod moe;
 mod moe_dump;
 mod moe_exl3;
+mod nodcp;
 mod pd_kv;
 mod pp_io;
 mod route_log;

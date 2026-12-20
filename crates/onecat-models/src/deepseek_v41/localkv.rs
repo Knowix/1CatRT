@@ -70,7 +70,16 @@ impl LocalKv {
         max_blocks_per_seq_cap: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
-        let on = std::env::var(LOCALKV_ENV).is_ok_and(|v| v.trim() == "1");
+        let requested = std::env::var(LOCALKV_ENV).is_ok_and(|v| v.trim() == "1");
+        // DCP 1 (W18 ONECAT_DSV41_NODCP=1, or TP 1): every rank already holds the whole KV and the
+        // prefill attention has no DCP collective, so there is nothing to shadow: logged, not refused.
+        if requested && dcp_size == 1 {
+            info!(
+                rank,
+                "{LOCALKV_ENV}=1 ignored with dcp_size 1 (whole KV on every rank, no shadow)"
+            );
+        }
+        let on = requested && dcp_size != 1;
         let mib = match std::env::var(LOCALKV_MIB_ENV) {
             Ok(v) => match v.trim().parse::<usize>() {
                 Ok(m) if m > 0 => m,

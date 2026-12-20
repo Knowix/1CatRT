@@ -88,6 +88,41 @@ fn kv_floor_covers_one_context() {
     assert!(usable_kv_blocks_for(floor - BPB as u64, BPB, DCP) < 1_024);
 }
 
+/// W18 no-DCP: the same pool bytes hold a quarter of the tokens (whole KV per rank), and the floor
+/// (`kv_floor_for(ring_pooled || nodcp, ..)`) reserves one full replicated MAX_CONTEXT.
+/// Anchor: limiting rank 1 at MAX_CONTEXT 262,144 (perf/steps/FC-1, LEVER3-RUNLIST.md): 14,967
+/// physical blocks, usable_blocks 59,864 at dcp 4, i.e. avail_for_kv in [14,967, 14,968) x 27,200 B.
+#[test]
+fn nodcp_pool_and_floor_at_262k() {
+    let avail = 14_967 * BPB as u64;
+    assert_eq!(
+        usable_kv_blocks_for(avail, BPB, DCP),
+        59_864,
+        "measured dcp-4 pool"
+    );
+    let nodcp_blocks = usable_kv_blocks_for(avail, BPB, 1);
+    assert_eq!(nodcp_blocks, 14_966);
+    assert_eq!(nodcp_blocks * BLOCK, 239_456, "tokens per rank without DCP");
+    assert!(
+        nodcp_blocks * BLOCK < 262_144,
+        "today's pool holds no full 262K context"
+    );
+    assert_eq!(
+        (nodcp_blocks * BLOCK) / 3,
+        79_818,
+        "3 slots fit only up to ~79.8K"
+    );
+    // One full 262,144 context, whole KV: 16,385 physical blocks (incl. dummy) = 425.03 MiB per rank.
+    let floor = kv_floor_bytes(262_144, BLOCK, 1, BPB);
+    assert_eq!(floor, 16_385 * BPB as u64);
+    assert_eq!(floor, 445_672_000);
+    assert!(usable_kv_blocks_for(floor, BPB, 1) * BLOCK >= 262_144);
+    // vs the DCP-4 floor of the same context: 4,097 x 27,200 B = 106.3 MiB.
+    assert_eq!(kv_floor_bytes(262_144, BLOCK, DCP, BPB), 4_097 * BPB as u64);
+    // Missing bytes for one full context vs today's pool: 1,418 blocks = 38.57 MB = 36.8 MiB.
+    assert_eq!(floor - avail, 1_418 * BPB as u64);
+}
+
 #[test]
 fn g5_rank1_failure_reproduced_by_the_old_sizing() {
     let old = size(mib(3036.2), g5_rank1_headroom(), false, 16_384);

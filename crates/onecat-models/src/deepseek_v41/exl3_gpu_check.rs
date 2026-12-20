@@ -88,6 +88,7 @@ fn exl3_integ_layer_dump() -> Result<()> {
             4,
             rank,
             stream,
+            |_| false,
             |c| !DENSE.contains(&c),
             |prefix, rows, cols, buf| {
                 let mut h = vec![0u16; rows * cols];

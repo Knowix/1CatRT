@@ -211,6 +211,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_dcp_localkv.cu")
   target_link_libraries(test_mla_dcp_localkv PRIVATE 1cat_sm70 CUDA::cudart pthread m)
 endif()
 
+# Manual single-GPU W18 no-DCP attention accuracy/timing test (not a CTest: GPU, lab lock + pre-flight;
+# see lab-notes optb/w18-nodcp/PROPOSAL.md step G1).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_nodcp.cu")
+  add_executable(test_mla_nodcp "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_nodcp.cu")
+  target_include_directories(test_mla_nodcp PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(test_mla_nodcp PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(test_mla_nodcp PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(test_mla_nodcp PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 find_program(ONECAT_BIN

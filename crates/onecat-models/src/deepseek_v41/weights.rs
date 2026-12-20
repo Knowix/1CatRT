@@ -252,6 +252,7 @@ pub(super) fn bind_stage_layers(
     moe_inter_local: i32,
     engram_channels: &[EngramChannel],
     exl3_src: Option<&Exl3Source>,
+    nodcp_pack_dir: Option<&Path>,
     comp_cache_ratios: &mut Vec<i32>,
     kv_source_to_slot: &mut Vec<(usize, usize)>,
     stream: OnecatStream,
@@ -344,18 +345,44 @@ pub(super) fn bind_stage_layers(
 
         let indexer = if dsv41_is_index_source(l) {
             if let Some(idx_wqb) = dense.resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b")) {
-                let (wp_meta, wp_ptr) =
-                    arena.get(&format!("{lp}.attn.indexer.weights_proj.weight"))?;
-                local_idx_heads = wp_meta.shape.first().copied().unwrap_or(8) as i32;
-                idx_dim = (idx_wqb.out_features() / local_idx_heads.max(1)).max(1);
+                let wp_name = format!("{lp}.attn.indexer.weights_proj.weight");
+                let (wp_meta, wp_ptr) = arena.get(&wp_name)?;
+                let arena_heads = wp_meta.shape.first().copied().unwrap_or(8) as usize;
                 let wk = dense.resolve_opt(arena, &format!("{lp}.attn.indexer.wk"));
+                // W18 (ONECAT_DSV41_NODCP=1, DCP 1 at TP > 1): all index heads on every rank.
+                let weights_proj = if let Some(pack_dir) = nodcp_pack_dir {
+                    let full = super::nodcp::read_full_rows_from_pack(pack_dir, &wp_name, tp_size)?;
+                    anyhow::ensure!(
+                        full.cols == hidden_size as usize,
+                        "{wp_name}: {} columns, hidden size {hidden_size}",
+                        full.cols
+                    );
+                    let wk_rows = wk.as_ref().map_or(0, |w| w.out_features() as usize);
+                    super::nodcp::check_full_indexer(
+                        l,
+                        full.rows,
+                        arena_heads * tp_size,
+                        idx_wqb.out_features() as usize,
+                        wk_rows,
+                    )?;
+                    let buf = sess.alloc_buffer(full.bytes.len())?;
+                    buf.copy_from_host_slice(&full.bytes, stream)?;
+                    let p = DevicePtr::from_buf(&buf);
+                    owned_bias_vl.push(buf);
+                    local_idx_heads = full.rows as i32;
+                    p
+                } else {
+                    local_idx_heads = arena_heads as i32;
+                    DevicePtr::from_raw(wp_ptr)
+                };
+                idx_dim = (idx_wqb.out_features() / local_idx_heads.max(1)).max(1);
                 let k_norm = arena
                     .get_opt(&format!("{lp}.attn.indexer.k_norm.weight"))
                     .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
                 let idx_slot = comp_cache_slot.unwrap_or(0);
                 Some(MlaIndexerWeights {
                     wq_b: idx_wqb,
-                    weights_proj: DevicePtr::from_raw(wp_ptr),
+                    weights_proj,
                     wk,
                     k_norm,
                     idx_cache_slot: idx_slot,
