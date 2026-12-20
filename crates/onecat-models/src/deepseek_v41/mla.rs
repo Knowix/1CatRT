@@ -26,7 +26,7 @@ use super::types::{
 
 impl DeepseekV41Rank {
     #[allow(clippy::too_many_arguments)]
-    fn run_mla_compressor(
+    pub(super) fn run_mla_compressor(
         &self,
         sess: &Session,
         layer: &DeepseekV41Layer,

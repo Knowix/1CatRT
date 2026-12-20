@@ -165,6 +165,7 @@ fn run_stage_verify6_and_dspark_bench(stage_name: &str, stage: usize, dspark: bo
                         max_q_len: 6,
                         max_kv_len: 1030,
                         is_pure_decode: false,
+                        prompt_skip_upper: false,
                         mtp_shifted_tokens: Vec::new(),
                         mtp_seq_slots: Vec::new(),
                         mtp_produces_output: Vec::new(),
