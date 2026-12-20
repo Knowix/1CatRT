@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use anyhow::{Context, Result, bail, ensure};
+use onecat_ops::engram_late::{LateArm, LateRing};
 use onecat_ops::{DeviceBuffer, OnecatStream, PinnedBuf};
 use onecat_plan::model_config::ModelSources;
 use onecat_weights::{SafetensorsSource, WeightSource};
@@ -13,11 +14,11 @@ use tracing::info;
 
 use crate::StepInput;
 
-use super::engram_late::{LateArm, LateRing};
 use super::engram_io::{
     EngramPreadPool, EngramRowRamCache, EngramRows, engram_cache_bits, engram_paths,
     fill_engram_rows_cached, open_engram_rows,
 };
+use super::engram_late::new_late_ring;
 use super::engram_peer::EngramRamPool;
 use super::types::{
     DSV41_ENGRAM_HEADS, DSV41_ENGRAM_PAD_TOKEN_ID, DSV41_ENGRAM_PREAD_THREADS,
@@ -346,7 +347,7 @@ impl SharedEngramHost {
         if let Some(r) = g.as_ref() {
             return Ok(Arc::clone(r));
         }
-        let r = Arc::new(LateRing::new(self.codec.row_bytes(), tp_size, true)?);
+        let r = Arc::new(new_late_ring(self.codec.row_bytes(), tp_size, true)?);
         *g = Some(Arc::clone(&r));
         Ok(r)
     }

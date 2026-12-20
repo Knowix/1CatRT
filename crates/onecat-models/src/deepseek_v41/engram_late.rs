@@ -21,15 +21,12 @@
 // Bit-identical by construction: the kernel copies the bytes the H2D copy would have copied, on the
 // same stream, before the same consumer kernel.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use onecat_ops::engram_late::{
-    EngramLateWaitArgs, HostMapped, engram_late_wait_copy, stream_is_capturing,
+    LATE_ARM_WORDS, LateArm, LateRing, engram_late_wait_copy, stream_is_capturing,
 };
 use onecat_ops::mem::{event_record, memcpy_h2d_slice_async};
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, Event, OnecatStream, PinnedBuf, Session};
@@ -43,13 +40,13 @@ use super::{DeepseekV41Rank, EngramChannel};
 
 pub const ENV_ENGRAM_LATE: &str = "ONECAT_DSV41_ENGRAM_LATE";
 
-pub(super) const LATE_SLOTS: usize = 8;
-pub(super) const LATE_MAX_TOKENS: usize = 64;
-pub(super) const LATE_ERR_BIT: u64 = 1 << 63;
-const LATE_MAX_RANKS: usize = 8;
+/// Ring slots per channel; a slot holds the rows of up to `LATE_MAX_TOKENS` tokens.
+const LATE_SLOTS: usize = 8;
+const LATE_MAX_TOKENS: usize = 64;
+/// Fill-side wait for a slot and GPU-side wait for its rows.
 const LATE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Staged arm records per channel (a staging entry is reused once its H2D copy ran).
 const ARM_STAGES: usize = 8;
-const ARM_WORDS: usize = 4;
 
 /// `None`, empty, `0` or `off` = off; `1` or `on` = on.
 pub fn parse_engram_late(v: Option<&str>) -> Result<bool> {
@@ -60,214 +57,10 @@ pub fn parse_engram_late(v: Option<&str>) -> Result<bool> {
     }
 }
 
-/// Ring memory: host-mapped (engine) or a zeroed heap block (CPU tests). Host and device
-/// addresses are equal in both (`HostMapped` checks unified addressing).
-enum LateMem {
-    Mapped(HostMapped),
-    Heap(NonNull<u8>, Layout),
-}
-
-// SAFETY: plain bytes; access ordering is the ring protocol (atomics on the words).
-unsafe impl Send for LateMem {}
-unsafe impl Sync for LateMem {}
-
-impl LateMem {
-    fn new(bytes: usize, mapped: bool) -> Result<Self> {
-        if mapped {
-            return Ok(Self::Mapped(HostMapped::new(bytes)?));
-        }
-        let layout = Layout::from_size_align(bytes.max(1), 4096)?;
-        let p = NonNull::new(unsafe { alloc_zeroed(layout) })
-            .ok_or_else(|| anyhow::anyhow!("late ring heap alloc failed"))?;
-        Ok(Self::Heap(p, layout))
-    }
-
-    #[inline]
-    fn ptr(&self) -> *mut u8 {
-        match self {
-            Self::Mapped(m) => m.host_ptr(),
-            Self::Heap(p, _) => p.as_ptr(),
-        }
-    }
-}
-
-impl Drop for LateMem {
-    fn drop(&mut self) {
-        if let Self::Heap(p, layout) = self {
-            unsafe { dealloc(p.as_ptr(), *layout) };
-        }
-    }
-}
-
-/// One use of a ring slot: the rows of step `seq` (`bytes` long) in `slot`; `prev` is the seq
-/// of the slot's previous use (0: none), which every rank must have consumed before the refill.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct LateArm {
-    pub(super) seq: u64,
-    pub(super) slot: usize,
-    pub(super) bytes: usize,
-    pub(super) prev: u64,
-}
-
-impl LateArm {
-    #[inline]
-    fn record(self) -> [i64; ARM_WORDS] {
-        [self.seq as i64, self.slot as i64, self.bytes as i64, 0]
-    }
-}
-
-/// The host-mapped slot ring of one Engram channel, shared by its TP ranks. Words (u64):
-/// `ready[S]`, then `consumed[R][S]`, then `err[R]` (the kernel writes the low 32 bits).
-pub(super) struct LateRing {
-    slots: LateMem,
-    words: LateMem,
-    slot_bytes: usize,
-    tp_size: usize,
-    assign: Mutex<(usize, [u64; LATE_SLOTS])>,
-}
-
-impl LateRing {
-    pub(super) fn new(row_bytes: usize, tp_size: usize, mapped: bool) -> Result<Self> {
-        ensure!(
-            (1..=LATE_MAX_RANKS).contains(&tp_size),
-            "late ring: tp_size {tp_size}"
-        );
-        let slot_bytes = (LATE_MAX_TOKENS * DSV41_ENGRAM_HEADS * row_bytes).next_multiple_of(16);
-        let words = LATE_SLOTS * (1 + LATE_MAX_RANKS) + LATE_MAX_RANKS;
-        Ok(Self {
-            slots: LateMem::new(LATE_SLOTS * slot_bytes, mapped)?,
-            words: LateMem::new(words * 8, mapped)?,
-            slot_bytes,
-            tp_size,
-            assign: Mutex::new((0, [0; LATE_SLOTS])),
-        })
-    }
-
-    #[inline]
-    fn word(&self, i: usize) -> &AtomicU64 {
-        debug_assert!(i < LATE_SLOTS * (1 + LATE_MAX_RANKS) + LATE_MAX_RANKS);
-        // SAFETY: in bounds, 8-byte aligned (page-aligned base), lives as long as `self`.
-        unsafe { &*self.words.ptr().cast::<AtomicU64>().add(i) }
-    }
-
-    #[inline]
-    fn consumed_idx(rank: usize, slot: usize) -> usize {
-        LATE_SLOTS + rank * LATE_SLOTS + slot
-    }
-
-    #[inline]
-    fn err_idx(rank: usize) -> usize {
-        LATE_SLOTS * (1 + LATE_MAX_RANKS) + rank
-    }
-
-    /// Next slot (round robin) for step `seq` (>= 1), or `None` when `bytes` does not fit.
-    /// Called once per step, by the rank that creates the step's ticket.
-    pub(super) fn assign(&self, seq: u64, bytes: usize) -> Option<LateArm> {
-        if seq == 0 || bytes == 0 || bytes > self.slot_bytes || !bytes.is_multiple_of(16) {
-            return None;
-        }
-        let mut g = self.assign.lock().ok()?;
-        let slot = g.0;
-        g.0 = (slot + 1) % LATE_SLOTS;
-        let prev = std::mem::replace(&mut g.1[slot], seq);
-        Some(LateArm {
-            seq,
-            slot,
-            bytes,
-            prev,
-        })
-    }
-
-    /// Waits (fill thread, no lock held) until every rank consumed the slot's previous use.
-    fn wait_free(&self, arm: LateArm) -> Result<()> {
-        if arm.prev == 0 {
-            return Ok(());
-        }
-        let deadline = Instant::now() + LATE_TIMEOUT;
-        for r in 0..self.tp_size {
-            let w = self.word(Self::consumed_idx(r, arm.slot));
-            let mut spins = 0u32;
-            while w.load(Ordering::Acquire) < arm.prev {
-                ensure!(
-                    Instant::now() < deadline,
-                    "Engram late slot {} not consumed by rank {r} (seq {})",
-                    arm.slot,
-                    arm.prev
-                );
-                spins += 1;
-                if spins < 256 {
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::sleep(Duration::from_micros(20));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Fill thread: waits for the slot, lets `fill` write the step's `arm.bytes`, publishes.
-    /// A failed wait or fill publishes the error bit (the kernels then copy nothing).
-    pub(super) fn fill(
-        &self,
-        arm: LateArm,
-        fill: impl FnOnce(&mut [u8]) -> Result<()>,
-    ) -> Result<()> {
-        let res = self.wait_free(arm).and_then(|()| {
-            // SAFETY: `assign` hands each (slot, seq) to one ticket, whose single fill runs here
-            // after every rank's kernel finished reading the slot's previous use.
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.slots.ptr().add(arm.slot * self.slot_bytes),
-                    arm.bytes,
-                )
-            };
-            fill(dst)
-        });
-        fence(Ordering::Release);
-        let word = if res.is_ok() { arm.seq } else { arm.seq | LATE_ERR_BIT };
-        self.word(arm.slot).store(word, Ordering::Release);
-        res
-    }
-
-    fn wait_args(&self, rank: usize, arm_dev: DeviceMutPtr) -> EngramLateWaitArgs {
-        let w = self.words.ptr();
-        EngramLateWaitArgs {
-            arm: arm_dev,
-            ring: self.slots.ptr(),
-            slot_bytes: self.slot_bytes as i64,
-            num_slots: LATE_SLOTS as i64,
-            ready: w.cast::<u64>(),
-            consumed: unsafe { w.cast::<u64>().add(Self::consumed_idx(rank, 0)) },
-            err: unsafe { w.cast::<u64>().add(Self::err_idx(rank)).cast::<u32>() },
-            timeout_ns: LATE_TIMEOUT.as_nanos() as i64,
-        }
-    }
-
-    /// Takes (and clears) the error code the rank's kernel left: 0 = none.
-    pub(super) fn take_err(&self, rank: usize) -> u32 {
-        // SAFETY: low half of the rank's aligned error word; the kernel writes it as a u32.
-        let w = unsafe { &*self.word(Self::err_idx(rank)).as_ptr().cast::<AtomicU32>() };
-        w.swap(0, Ordering::AcqRel)
-    }
-
-    #[cfg(test)]
-    pub(super) fn ready_word(&self, slot: usize) -> u64 {
-        self.word(slot).load(Ordering::Acquire)
-    }
-
-    /// Test stand-in for the kernel: reads the published slot and marks it consumed.
-    #[cfg(test)]
-    pub(super) fn gpu_consume(&self, rank: usize, arm: LateArm) -> Option<Vec<u8>> {
-        if self.ready_word(arm.slot) != arm.seq {
-            return None;
-        }
-        let off = arm.slot * self.slot_bytes;
-        let out = unsafe { std::slice::from_raw_parts(self.slots.ptr().add(off), arm.bytes) };
-        let out = out.to_vec();
-        self.word(Self::consumed_idx(rank, arm.slot))
-            .store(arm.seq, Ordering::Release);
-        Some(out)
-    }
+/// The late ring of one Engram channel (`mapped = false`: heap memory, CPU tests).
+pub(super) fn new_late_ring(row_bytes: usize, tp_size: usize, mapped: bool) -> Result<LateRing> {
+    let slot_bytes = LATE_MAX_TOKENS * DSV41_ENGRAM_HEADS * row_bytes;
+    LateRing::new(slot_bytes, LATE_SLOTS, tp_size, LATE_TIMEOUT, mapped)
 }
 
 struct LateChan {
@@ -282,15 +75,15 @@ struct LateChan {
 
 impl LateChan {
     /// Stream-ordered H2D of the arm record; a staging entry is reused only after its copy ran.
-    fn write_arm(&mut self, rec: [i64; ARM_WORDS], stream: OnecatStream) -> Result<()> {
+    fn write_arm(&mut self, rec: [i64; LATE_ARM_WORDS], stream: OnecatStream) -> Result<()> {
         let i = self.next;
         self.next = (i + 1) % ARM_STAGES;
         if self.used[i] {
             self.done[i].sync()?;
         }
-        let at = i * ARM_WORDS;
-        self.stage.as_mut_slice()[at..at + ARM_WORDS].copy_from_slice(&rec);
-        let src = &self.stage.as_slice()[at..at + ARM_WORDS];
+        let at = i * LATE_ARM_WORDS;
+        self.stage.as_mut_slice()[at..at + LATE_ARM_WORDS].copy_from_slice(&rec);
+        let src = &self.stage.as_slice()[at..at + LATE_ARM_WORDS];
         memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&self.arm_dev), src, stream)?;
         event_record(&self.done[i], stream)?;
         self.used[i] = true;
@@ -324,8 +117,8 @@ impl EngramLateRank {
         for ch in channels {
             chans.push(LateChan {
                 ring: ch.host.enable_late(tp_size)?,
-                arm_dev: sess.alloc_zeroed(ARM_WORDS * 8, stream)?,
-                stage: PinnedBuf::filled(ARM_STAGES * ARM_WORDS, 0i64)?,
+                arm_dev: sess.alloc_zeroed(LATE_ARM_WORDS * 8, stream)?,
+                stage: PinnedBuf::filled(ARM_STAGES * LATE_ARM_WORDS, 0i64)?,
                 done: (0..ARM_STAGES)
                     .map(|_| Event::new(sess, false))
                     .collect::<Result<_, _>>()?,
@@ -386,7 +179,7 @@ impl DeepseekV41Rank {
                 ensure!(a.bytes <= channel.raw.len(), "Engram late rows exceed channel.raw");
             }
             *pending = arm.is_none().then(|| Arc::clone(&ticket));
-            lc.write_arm(arm.map_or([0; ARM_WORDS], LateArm::record), stream)?;
+            lc.write_arm(arm.map_or([0; LATE_ARM_WORDS], LateArm::record), stream)?;
             lc.last = Some(ticket);
         }
         Ok(())
@@ -401,9 +194,9 @@ impl DeepseekV41Rank {
             return Ok(());
         }
         let lc = &late.chans[ch];
-        let args = lc
-            .ring
-            .wait_args(self.rank, DeviceMutPtr::from_buf(&lc.arm_dev));
+        let arm_dev = DeviceMutPtr::from_buf(&lc.arm_dev);
+        let timeout_ns = LATE_TIMEOUT.as_nanos() as i64;
+        let args = lc.ring.wait_args(self.rank, arm_dev, timeout_ns);
         engram_late_wait_copy(
             &args,
             DeviceMutPtr::from_buf(&self.engram_channels[ch].raw),
@@ -418,8 +211,28 @@ impl DeepseekV41Rank {
 }
 
 #[cfg(test)]
-#[path = "engram_late_tests.rs"]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_is_off_by_default_and_strict() {
+        for v in [None, Some(""), Some("0"), Some(" off ")] {
+            assert!(!parse_engram_late(v).unwrap(), "{v:?}");
+        }
+        for v in [Some("1"), Some(" on")] {
+            assert!(parse_engram_late(v).unwrap(), "{v:?}");
+        }
+        assert!(parse_engram_late(Some("yes")).is_err());
+    }
+
+    #[test]
+    fn a_slot_holds_the_largest_late_step() {
+        let ring = new_late_ring(176, 4, false).unwrap();
+        assert_eq!(ring.slot_bytes(), 64 * 24 * 176);
+        assert!(ring.assign(1, 64 * 24 * 176).is_some());
+        assert!(ring.assign(2, 65 * 24 * 176).is_none(), "65 tokens: H2D path");
+    }
+}
 
 #[cfg(test)]
 #[path = "engram_late_gpu_check.rs"]

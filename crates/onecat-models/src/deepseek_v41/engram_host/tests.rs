@@ -275,7 +275,7 @@ fn late_rows_are_the_ticket_rows_and_ranks_share_one_arm() {
     let tp = 4;
     let (base, _g0) = make_synthetic_host("late_base");
     let (late, _g1) = make_synthetic_host("late_ring");
-    let ring = Arc::new(LateRing::new(late.codec.row_bytes(), tp, false).unwrap());
+    let ring = Arc::new(new_late_ring(late.codec.row_bytes(), tp, false).unwrap());
     *late.late.lock().unwrap() = Some(Arc::clone(&ring));
     for (i, tok) in [3, 5, 7, 9, 11, 2, 4, 6, 8, 10, 12].into_iter().enumerate() {
         let step = make_single_token_step(tok, i as i32, 1);
@@ -290,7 +290,7 @@ fn late_rows_are_the_ticket_rows_and_ranks_share_one_arm() {
         assert_eq!((arms[0].seq, arms[0].slot), (i as u64 + 1, i % 8));
         assert_eq!(arms[0].bytes, want.len());
         for r in 0..tp {
-            assert_eq!(ring.gpu_consume(r, arms[0]).as_deref(), Some(&want[..]), "step {i}");
+            assert_eq!(ring.host_consume(r, arms[0]).as_deref(), Some(&want[..]), "step {i}");
         }
     }
     // Too big for a slot (65 tokens): no arm, the rows come with the ticket as before.

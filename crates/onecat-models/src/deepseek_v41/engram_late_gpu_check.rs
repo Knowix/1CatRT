@@ -15,7 +15,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use onecat_ops::engram_late::{engram_late_wait_copy, stream_is_capturing};
+use onecat_ops::engram_late::{LATE_ARM_WORDS, engram_late_wait_copy, stream_is_capturing};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceMutPtr, GraphCache, PinnedBuf, Session};
 
@@ -44,14 +44,15 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
     };
     let sess = Session::new(dev)?;
     let stream = sess.compute_stream();
-    let ring = Arc::new(LateRing::new(ROW_BYTES, 1, true)?);
+    let ring = Arc::new(new_late_ring(ROW_BYTES, 1, true)?);
     let max_bytes = 8 * DSV41_ENGRAM_HEADS * ROW_BYTES;
     let dst = sess.alloc_zeroed(LATE_MAX_TOKENS * DSV41_ENGRAM_HEADS * ROW_BYTES, stream)?;
     let refb = sess.alloc_zeroed(max_bytes, stream)?;
-    let arm_dev = sess.alloc_zeroed(ARM_WORDS * 8, stream)?;
-    let mut arm_host = PinnedBuf::<i64>::filled(ARM_WORDS, 0)?;
-    let args = ring.wait_args(0, DeviceMutPtr::from_buf(&arm_dev));
-    let set_arm = |arm_host: &mut PinnedBuf<i64>, rec: [i64; ARM_WORDS]| -> Result<()> {
+    let arm_dev = sess.alloc_zeroed(LATE_ARM_WORDS * 8, stream)?;
+    let mut arm_host = PinnedBuf::<i64>::filled(LATE_ARM_WORDS, 0)?;
+    let timeout_ns = LATE_TIMEOUT.as_nanos() as i64;
+    let args = ring.wait_args(0, DeviceMutPtr::from_buf(&arm_dev), timeout_ns);
+    let set_arm = |arm_host: &mut PinnedBuf<i64>, rec: [i64; LATE_ARM_WORDS]| -> Result<()> {
         arm_host.as_mut_slice().copy_from_slice(&rec);
         ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&arm_dev), arm_host.as_slice(), stream)
     };
@@ -82,7 +83,7 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
         let bytes = tokens * DSV41_ENGRAM_HEADS * ROW_BYTES;
         let rows: Vec<u8> = (0..bytes).map(|_| rng.next() as u8).collect();
         let delay = Duration::from_micros(rng.next() % 2000);
-        let arm = ring.assign(seq, bytes).expect("fits");
+        let arm = ring.assign(seq, bytes).ok_or_else(|| anyhow::anyhow!("no slot"))?;
         set_arm(&mut arm_host, arm.record())?;
         graphs.launch(1, stream)?;
         let (ring2, rows2) = (Arc::clone(&ring), rows.clone());
@@ -120,14 +121,14 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
     println!("phase\tunarmed_replay\terr=4\trows_unchanged");
 
     // 4. fetch error, then seq 0
-    let arm = ring.assign(steps + 1, 4224).expect("fits");
+    let arm = ring.assign(steps + 1, 4224).ok_or_else(|| anyhow::anyhow!("no slot"))?;
     set_arm(&mut arm_host, arm.record())?;
     ensure!(ring.fill(arm, |_| anyhow::bail!("synthetic EIO")).is_err());
     graphs.launch(1, stream)?;
     ops_mem::stream_sync(stream)?;
     ensure!(ring.take_err(0) == 1, "fetch error not reported");
     ensure!(read(&dst, max_bytes)? == before, "fetch error copied rows");
-    set_arm(&mut arm_host, [0; ARM_WORDS])?;
+    set_arm(&mut arm_host, [0; LATE_ARM_WORDS])?;
     graphs.launch(1, stream)?;
     ops_mem::stream_sync(stream)?;
     ensure!(ring.take_err(0) == 0, "seq 0 reported an error");
@@ -135,7 +136,7 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
     println!("phase\tfetch_error\terr=1\tseq0_noop");
 
     // 5. timeout (eager launch with a 50 ms limit; never published)
-    let arm = ring.assign(steps + 2, 4224).expect("fits");
+    let arm = ring.assign(steps + 2, 4224).ok_or_else(|| anyhow::anyhow!("no slot"))?;
     set_arm(&mut arm_host, arm.record())?;
     let mut short = args;
     short.timeout_ns = 50_000_000;
