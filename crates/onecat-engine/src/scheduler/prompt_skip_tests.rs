@@ -46,6 +46,9 @@ fn dummy_tokenizer() -> Tokenizer {
 /// One prefill step of a single sequence: `(start, end, prompt_skip_upper, saves_state)`.
 type Chunk = (usize, usize, bool, bool);
 
+// The D1 tests rely on the guard after 4,096 skipped rows covering the split row 4,992.
+const _: () = assert!(4_096 + KEEP > 4_992);
+
 fn run_prefill(sched: &mut ContinuousScheduler, id: u64, len: usize) -> Vec<Chunk> {
     let tok = dummy_tokenizer();
     let (req, _rx) = make_req(id, len);
@@ -153,4 +156,151 @@ fn hybrid_checkpoints_are_never_taken_inside_the_skip_guard() {
             );
         }
     }
+}
+
+fn hybrid_sched(keep: Option<usize>) -> ContinuousScheduler {
+    let kv = PagedKvPool::new(8_192, 16, true);
+    ContinuousScheduler::new(kv, 16, 4, 512, 262_144, true, 0, 0, vec![63])
+        .with_hybrid_prefix_cache(16, 64)
+        .with_sparse_checkpoint_policy(
+            SparseCheckpointPolicy::sparse_default()
+                .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
+        )
+        .with_prompt_skip_keep(keep)
+}
+
+/// Runs prefill steps until `until(sched)` holds or the work runs out. Returns every marked chunk end
+/// of sequence 1 and every planned state save `(seq_id, rows)`.
+fn drive(
+    sched: &mut ContinuousScheduler,
+    until: impl Fn(&ContinuousScheduler) -> bool,
+) -> (Vec<usize>, Vec<(u64, usize)>) {
+    let tok = dummy_tokenizer();
+    let (mut marked, mut saves) = (Vec::new(), Vec::new());
+    while !until(sched) {
+        let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
+            break;
+        };
+        if step.input.prompt_skip_upper {
+            let n = step.input.num_seqs as usize;
+            let q = &step.input.query_start_loc;
+            for i in 0..n {
+                if step.seqs[i].seq_id == 1 {
+                    let len = (q[i + 1] - q[i]) as usize;
+                    marked.push(step.input.positions[q[i] as usize] as usize + len);
+                }
+            }
+        }
+        saves.extend(step.pending_gdn_saves.iter().map(|s| (s.0, s.1)));
+        let sampled = vec![7i32; step.seqs.len()];
+        sched.commit_step(&step, &sampled, &tok);
+    }
+    (marked, saves)
+}
+
+/// Prompt rows processed by running sequence `id` (`None` while it waits or after it finished).
+fn processed(sched: &ContinuousScheduler, id: u64) -> Option<usize> {
+    sched
+        .running
+        .iter()
+        .find(|s| s.req.id == id)
+        .map(|s| s.prompt_processed)
+}
+
+/// D1 (CHECKPOINT-14 section 4): a 40K prompt has skipped rows 0..4095 when a second request sharing its
+/// first 5,000 tokens arrives. The split boundary 4,992 must not become a state save of sequence 1 (its
+/// Layers 21..39 rows there were never computed); the control without the skip does save it.
+fn d1_scenario(keep: Option<usize>) -> (Vec<usize>, Vec<(u64, usize)>, Vec<usize>) {
+    let mut sched = hybrid_sched(keep);
+    let (long, _rx1) = make_req(1, 40_000);
+    let (mut second, _rx2) = make_req(2, 6_000);
+    second.prompt_tokens[..5_000].copy_from_slice(&long.prompt_tokens[..5_000]);
+    sched.enqueue(long);
+    let (mut marked, mut saves) = drive(&mut sched, |s| processed(s, 1) >= Some(4_096));
+    assert_eq!(
+        processed(&sched, 1),
+        Some(4_096),
+        "sequence 1 stops at row 4,096"
+    );
+    sched.enqueue(second);
+    let (m2, s2) = drive(&mut sched, |s| {
+        processed(s, 1) >= Some(12_288) && s.waiting.is_empty() && processed(s, 2).is_none()
+    });
+    marked.extend(m2);
+    saves.extend(s2);
+    let targets = sched
+        .running
+        .iter()
+        .find(|s| s.req.id == 1)
+        .map(|s| s.checkpoint_targets.clone())
+        .unwrap_or_default();
+    (marked, saves, targets)
+}
+
+#[test]
+fn d1_split_after_skipped_rows_is_never_saved() {
+    let (marked, saves, targets) = d1_scenario(Some(KEEP));
+    assert!(
+        (512..=4_096).step_by(512).all(|e| marked.contains(&e)),
+        "rows 0..4095 of sequence 1 skipped: {marked:?}"
+    );
+    assert!(!saves.contains(&(1, 4_992)), "stale state saved: {saves:?}");
+    assert!(!targets.contains(&4_992), "split target added: {targets:?}");
+    // Every state save of sequence 1 lies at least `keep` rows after every skipped chunk before it.
+    for &(id, rows) in saves.iter().filter(|s| s.0 == 1) {
+        for &e in marked.iter().filter(|&&e| e <= rows) {
+            assert!(
+                e + KEEP <= rows,
+                "sequence {id} saved at {rows}, skipped chunk ending at {e}"
+            );
+        }
+    }
+    assert!(
+        saves.contains(&(2, 4_992)),
+        "sequence 2 computed every row: {saves:?}"
+    );
+}
+
+#[test]
+fn d1_control_without_skip_saves_the_split() {
+    let (marked, saves, _) = d1_scenario(None);
+    assert!(marked.is_empty());
+    assert!(
+        saves.contains(&(1, 4_992)),
+        "the scenario must reach the split save: {saves:?}"
+    );
+}
+
+#[test]
+fn d1_target_rule() {
+    let map = std::collections::HashMap::from([(1u64, 7_276usize)]);
+    assert!(!super::prompt_skip::prompt_skip_target_allowed(
+        &map, 1, 4_992, "t"
+    ));
+    assert!(super::prompt_skip::prompt_skip_target_allowed(
+        &map, 1, 7_276, "t"
+    ));
+    assert!(super::prompt_skip::prompt_skip_target_allowed(
+        &map, 2, 16, "t"
+    ));
+}
+
+/// The save-time check alone: a target below `exact_from` that reached `checkpoint_targets` by any other
+/// path is not saved (control: the same injected target is saved without the skip).
+fn injected_target_saves(keep: Option<usize>) -> Vec<(u64, usize)> {
+    let mut sched = hybrid_sched(keep);
+    let (long, _rx) = make_req(1, 40_000);
+    sched.enqueue(long);
+    drive(&mut sched, |s| processed(s, 1) >= Some(4_096));
+    let seq = sched.running.iter_mut().find(|s| s.req.id == 1).unwrap();
+    if let Err(at) = seq.checkpoint_targets.binary_search(&4_992) {
+        seq.checkpoint_targets.insert(at, 4_992);
+    }
+    drive(&mut sched, |s| processed(s, 1) >= Some(8_192)).1
+}
+
+#[test]
+fn d1_save_guard_refuses_an_injected_target() {
+    assert!(!injected_target_saves(Some(KEEP)).contains(&(1, 4_992)));
+    assert!(injected_target_saves(None).contains(&(1, 4_992)));
 }
