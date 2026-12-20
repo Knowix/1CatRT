@@ -11,11 +11,17 @@
 // Then the merged output (combine) of both recv layouts. Two negative controls must differ: a wrong
 // dcp_rank on one emulated launch, and flipped shadow rows.
 //
+// Lever 3.1 (onecat_attn_mla_dcp_int8_one_group): for rows >= 16, rank r's 16-head launch per shard s
+// (Q = group r only, same caches and tables as the emulated launch) must equal today's slot r of shard s
+// byte for byte (O and LSE), and the merged output of those slots must equal today's. For rows < 16 the
+// call must refuse (ONECAT_ERR_INVALID_ARG). With --time N, the 240-row case also times N launches each
+// of the 64-head launch and the one-group launch (wall clock around a stream sync).
+//
 // Manual target (not a CTest): it uses a GPU. Run only under the lab GPU lock with the pre-flight and
 // the GATE 3 watcher (lab-notes/optb/prefill-comm/LEVER3-RUNLIST.md, step L3-2).
 //
 // Usage: test_mla_dcp_localkv [--rows 1,8,15,16,32,240] [--ctx 4000] [--seed N] [--other zero|random]
-//                             [--device 0]
+//                             [--device 0] [--time N]
 
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
@@ -25,6 +31,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -147,9 +154,9 @@ struct Attn {
   float scale;
 };
 
-void attend(const Shared& sh, const Attn& a, const int8_t* cache, const float* scales,
-            const int32_t* table, int rank, int pdummy, uint8_t* out, size_t o_slice,
-            size_t slot_bytes) {
+OnecatMlaDcpInt8AttnDesc make_desc(const Shared& sh, const Attn& a, const int8_t* cache,
+                                   const float* scales, const int32_t* table, int rank, int pdummy,
+                                   uint8_t* out, size_t o_slice, size_t slot_bytes) {
   OnecatMlaDcpInt8AttnDesc d{};
   d.q_fp16 = a.q;
   d.win_ring_fp16 = a.ring;
@@ -182,7 +189,23 @@ void attend(const Shared& sh, const Attn& a, const int8_t* cache, const float* s
   d.virtual_dummy_block = a.vdummy;
   d.phys_dummy_block = pdummy;
   d.softmax_scale = a.scale;
+  return d;
+}
+
+void attend(const Shared& sh, const Attn& a, const int8_t* cache, const float* scales,
+            const int32_t* table, int rank, int pdummy, uint8_t* out, size_t o_slice,
+            size_t slot_bytes) {
+  const OnecatMlaDcpInt8AttnDesc d =
+      make_desc(sh, a, cache, scales, table, rank, pdummy, out, o_slice, slot_bytes);
   OK(onecat_attn_mla_dcp_int8(sh.sess, &d, sh.stream));
+}
+
+// Lever 3.1: one group's Q [rows, 16, 512] against shard `rank`; O at out, LSE at out + o_slice.
+OnecatStatus attend_group(const Shared& sh, const Attn& a, const int8_t* cache, const float* scales,
+                          const int32_t* table, int rank, int pdummy, uint8_t* out, size_t o_slice) {
+  const OnecatMlaDcpInt8AttnDesc d =
+      make_desc(sh, a, cache, scales, table, rank, pdummy, out, o_slice, 0);
+  return onecat_attn_mla_dcp_int8_one_group(sh.sess, &d, sh.stream);
 }
 
 size_t count_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, size_t off,
@@ -194,7 +217,7 @@ size_t count_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, 
 
 // Returns the number of failed comparisons (0 = pass). Negative controls are counted as failures when
 // they do NOT differ.
-int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random) {
+int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random, int time_reps) {
   std::mt19937_64 rng(seed);
   const int ctx = c.ctx, rows = c.rows, ratio = c.ratio, p0 = ctx - rows;
   const int nb = (ctx + kBs - 1) / kBs, mbps = nb + 2;
@@ -262,6 +285,7 @@ int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random) 
   const size_t slot_bytes = (o_slice + lse_slice + 15) / 16 * 16;
   uint8_t* d_out = dalloc<uint8_t>(kDcp * slot_bytes);
   uint8_t* d_recv = dalloc<uint8_t>(kDcp * slot_bytes);
+  uint8_t* d_grp = dalloc<uint8_t>(slot_bytes);
   __half* d_merged = dalloc<__half>(static_cast<size_t>(rows) * kHeads * kD);
   auto h_sink = std::vector<float>(kHeads);
   for (auto& x : h_sink) x = static_cast<float>(static_cast<int>(rng() % 200) - 100) / 50.0f;
@@ -349,6 +373,63 @@ int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random) 
                 m_today.size());
     if (md) ++fails;
 
+    // Lever 3.1: one-group launches of rank r (Q group r of the real Q), written straight to a slot.
+    Attn grp = base;
+    grp.q = d_q + static_cast<size_t>(r) * gsz;
+    if (rows >= 16) {
+      std::vector<uint8_t> recv_grp(kDcp * slot_bytes);
+      for (int s = 0; s < kDcp; ++s) {
+        const bool own = s == r;
+        CK(cudaMemset(d_grp, 0xA5, slot_bytes));  // poison: every byte must be written
+        CK(cudaDeviceSynchronize());
+        OK(attend_group(sh, grp, own ? main_i8[r] : sh_i8, own ? main_sc[r] : sh_sc,
+                        own ? d_table : d_rtable, s, own ? pdummy : foreign, d_grp, o_slice));
+        const std::vector<uint8_t> got = fetch(d_grp, slot_bytes);
+        const size_t base_off = static_cast<size_t>(r) * slot_bytes;
+        std::vector<uint8_t> ref(today[s].begin() + base_off, today[s].begin() + base_off + slot_bytes);
+        const size_t od = count_diff(ref, got, 0, o_slice);
+        const size_t ld = count_diff(ref, got, o_slice, lse_slice);
+        std::printf("  ratio %d rows %3d rank %d shard %d one-group: O %zu/%zu bytes differ, LSE %zu/%zu\n",
+                    ratio, rows, r, s, od, o_slice, ld, lse_slice);
+        if (od || ld) ++fails;
+        std::memcpy(recv_grp.data() + s * slot_bytes, got.data(), o_slice + lse_slice);
+        std::memcpy(recv_grp.data() + s * slot_bytes + o_slice + lse_slice,
+                    ref.data() + o_slice + lse_slice, slot_bytes - o_slice - lse_slice);
+      }
+      h2d(d_recv, recv_grp.data(), recv_grp.size());
+      const std::vector<uint8_t> m_grp = merge();
+      const size_t gd = count_diff(m_today, m_grp, 0, m_today.size());
+      std::printf("  ratio %d rows %3d rank %d one-group merged: %zu/%zu bytes differ\n", ratio, rows, r,
+                  gd, m_today.size());
+      if (gd) ++fails;
+      if (time_reps > 0 && r == 0 && rows == 240) {
+        auto wall_us = [&](auto&& launch) {
+          launch();
+          OK(onecat_stream_sync(sh.stream));
+          const auto t0 = std::chrono::steady_clock::now();
+          for (int i = 0; i < time_reps; ++i) launch();
+          OK(onecat_stream_sync(sh.stream));
+          const auto t1 = std::chrono::steady_clock::now();
+          return std::chrono::duration<double, std::micro>(t1 - t0).count() / time_reps;
+        };
+        const double t64 = wall_us([&] {
+          attend(sh, emu, sh_i8, sh_sc, d_rtable, 1, foreign, d_out, o_slice, slot_bytes);
+        });
+        const double t16 = wall_us([&] {
+          OK(attend_group(sh, grp, sh_i8, sh_sc, d_rtable, 1, foreign, d_grp, o_slice));
+        });
+        std::printf("  ratio %d rows %3d timing (%d reps, foreign shard): 64-head %.1f us, one-group "
+                    "%.1f us per launch\n",
+                    ratio, rows, time_reps, t64, t16);
+      }
+    } else {
+      const OnecatStatus st = attend_group(sh, grp, main_i8[r], main_sc[r], d_table, r, pdummy, d_grp,
+                                           o_slice);
+      std::printf("  ratio %d rows %3d rank %d one-group refuses rows < 16: status %d (want %d)\n", ratio,
+                  rows, r, static_cast<int>(st), static_cast<int>(ONECAT_ERR_INVALID_ARG));
+      if (st != ONECAT_ERR_INVALID_ARG) ++fails;
+    }
+
     // Negative controls (rank 0 only): wrong dcp_rank on a foreign shard; flipped shadow rows.
     if (r == 0) {
       const int s = 1;
@@ -386,6 +467,7 @@ int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random) 
                   static_cast<void*>(d_t2s_all), static_cast<void*>(d_pos), static_cast<void*>(d_t2s),
                   static_cast<void*>(d_qsl), static_cast<void*>(d_slots), static_cast<void*>(d_topk),
                   static_cast<void*>(d_out), static_cast<void*>(d_recv), static_cast<void*>(d_merged),
+                  static_cast<void*>(d_grp),
                   static_cast<void*>(d_sink)})
     CK(cudaFree(p));
   return fails;
@@ -395,7 +477,7 @@ int run_case(const Shared& sh, const Case& c, uint64_t seed, bool other_random) 
 
 int main(int argc, char** argv) {
   std::vector<int> rows = {1, 8, 15, 16, 32, 240};
-  int ctx = 4000, device = 0;
+  int ctx = 4000, device = 0, time_reps = 0;
   uint64_t seed = 20261219;
   bool other_random = false;
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -417,6 +499,8 @@ int main(int argc, char** argv) {
       other_random = v == "random";
     } else if (k == "--device") {
       device = std::atoi(v.c_str());
+    } else if (k == "--time") {
+      time_reps = std::atoi(v.c_str());
     } else {
       std::fprintf(stderr, "unknown option %s\n", k.c_str());
       return 2;
@@ -438,7 +522,7 @@ int main(int argc, char** argv) {
   int fails = 0, cases = 0;
   for (int ratio : {1, 2}) {
     for (int r : rows) {
-      fails += run_case(sh, Case{ratio, r, ctx}, seed + 1000ull * ratio + r, other_random);
+      fails += run_case(sh, Case{ratio, r, ctx}, seed + 1000ull * ratio + r, other_random, time_reps);
       ++cases;
     }
   }

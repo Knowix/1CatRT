@@ -7550,6 +7550,11 @@ unsafe extern "C" {
         desc: *const OnecatMlaDcpInt8AttnDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_attn_mla_dcp_int8_one_group(
+        sess: OnecatSession,
+        desc: *const OnecatMlaDcpInt8AttnDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_attn_mla_dcp_int8_p2p(
         sess: OnecatSession,
         comm: OnecatComm,

@@ -214,6 +214,16 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
                                       const OnecatMlaDcpInt8AttnDesc* desc,
                                       OnecatStream stream);
 
+// One head group against one key shard (prefill "local KV"): `desc->q_fp16` is
+// [num_tokens, 16, 512] (one group, not the all_gather layout), `out_local_fp16`
+// receives [num_tokens, 16, 512] and `lse_local_fp32` [num_tokens, 16];
+// peer_stride_bytes and workspace are unused. `dcp_rank` names the key shard.
+// Byte-identical to that group's slot of onecat_attn_mla_dcp_int8 on the same
+// inputs. Needs dcp_size 4 and num_tokens >= 16, else ONECAT_ERR_INVALID_ARG.
+OnecatStatus onecat_attn_mla_dcp_int8_one_group(OnecatSession sess,
+                                                const OnecatMlaDcpInt8AttnDesc* desc,
+                                                OnecatStream stream);
+
 // Direct-P2P fused DCP INT8 MLA attention: exchanges Q and O+LSE directly over
 // local full-mesh NVLink inside the kernel (zero AG Q / A2A O+LSE launches or
 // staging HBM traffic). `desc->q_fp16` is this rank's local Q slice;
