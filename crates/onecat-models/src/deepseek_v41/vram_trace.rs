@@ -181,10 +181,22 @@ mod tests {
 
     #[test]
     fn sparse_skips_only_steady_decode_steps() {
-        assert!(!sparse_skip(1, 0, 1) && !sparse_skip(2, 512, 1), "first two steps");
-        assert!(!sparse_skip(256, 3, 3) && !sparse_skip(512, 1, 1), "periodic");
-        assert!(!sparse_skip(10, 2, 3) && !sparse_skip(10, 3, 2), "token count changed");
-        assert!(!sparse_skip(10, 512, 1) && !sparse_skip(10, 64, 64), "prefill next to it");
+        assert!(
+            !sparse_skip(1, 0, 1) && !sparse_skip(2, 512, 1),
+            "first two steps"
+        );
+        assert!(
+            !sparse_skip(256, 3, 3) && !sparse_skip(512, 1, 1),
+            "periodic"
+        );
+        assert!(
+            !sparse_skip(10, 2, 3) && !sparse_skip(10, 3, 2),
+            "token count changed"
+        );
+        assert!(
+            !sparse_skip(10, 512, 1) && !sparse_skip(10, 64, 64),
+            "prefill next to it"
+        );
         assert!(sparse_skip(10, 1, 1) && sparse_skip(300, 3, 3) && sparse_skip(11, 32, 32));
     }
 }

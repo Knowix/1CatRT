@@ -107,7 +107,10 @@ impl EngramLateRank {
         channels: &[EngramChannel],
     ) -> Result<Option<Self>> {
         let on = parse_engram_late(std::env::var(ENV_ENGRAM_LATE).ok().as_deref())?;
-        info!(rank, on, "DeepSeek-V4.1 Engram late rows ({ENV_ENGRAM_LATE})");
+        info!(
+            rank,
+            on, "DeepSeek-V4.1 Engram late rows ({ENV_ENGRAM_LATE})"
+        );
         if !on {
             return Ok(None);
         }
@@ -167,16 +170,23 @@ impl DeepseekV41Rank {
         late.check()?;
         for (channel, lc) in self.engram_channels.iter().zip(&mut late.chans) {
             channel.dma_ring.drain_ready()?;
-            let (ticket, arm) =
-                channel
-                    .host
-                    .start_fetch(self.rank, self.tp_size, input, padded_tokens, true, true)?;
+            let (ticket, arm) = channel.host.start_fetch(
+                self.rank,
+                self.tp_size,
+                input,
+                padded_tokens,
+                true,
+                true,
+            )?;
             let mut pending = channel
                 .pending
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Engram transfer mutex poisoned"))?;
             if let Some(a) = arm {
-                ensure!(a.bytes <= channel.raw.len(), "Engram late rows exceed channel.raw");
+                ensure!(
+                    a.bytes <= channel.raw.len(),
+                    "Engram late rows exceed channel.raw"
+                );
             }
             *pending = arm.is_none().then(|| Arc::clone(&ticket));
             lc.write_arm(arm.map_or([0; LATE_ARM_WORDS], LateArm::record), stream)?;
@@ -206,7 +216,9 @@ impl DeepseekV41Rank {
 
     /// Any prepare of Engram rows first fails on an error a late step left.
     pub(super) fn engram_late_check(&self) -> Result<()> {
-        self.engram_late.as_ref().map_or(Ok(()), EngramLateRank::check)
+        self.engram_late
+            .as_ref()
+            .map_or(Ok(()), EngramLateRank::check)
     }
 }
 
@@ -230,7 +242,10 @@ mod tests {
         let ring = new_late_ring(176, 4, false).unwrap();
         assert_eq!(ring.slot_bytes(), 64 * 24 * 176);
         assert!(ring.assign(1, 64 * 24 * 176).is_some());
-        assert!(ring.assign(2, 65 * 24 * 176).is_none(), "65 tokens: H2D path");
+        assert!(
+            ring.assign(2, 65 * 24 * 176).is_none(),
+            "65 tokens: H2D path"
+        );
     }
 }
 

@@ -91,7 +91,10 @@ impl EngramDmaRing {
 
 #[derive(Clone)]
 pub(super) enum EngramPayload {
-    Pinned { buf: Arc<PinnedBuf<u8>>, len: usize },
+    Pinned {
+        buf: Arc<PinnedBuf<u8>>,
+        len: usize,
+    },
     Heap(Arc<Vec<u8>>),
     /// `ONECAT_DSV41_ENGRAM_LATE=1`: the rows are in the late ring; nothing to upload.
     Late,
@@ -338,12 +341,17 @@ impl SharedEngramHost {
         padded_tokens: usize,
         async_bg: bool,
     ) -> Result<EngramTicket> {
-        Ok(self.start_fetch(rank, tp_size, input, padded_tokens, async_bg, false)?.0)
+        Ok(self
+            .start_fetch(rank, tp_size, input, padded_tokens, async_bg, false)?
+            .0)
     }
 
     /// The channel's late ring (created by the first rank that asks).
     pub(super) fn enable_late(&self, tp_size: usize) -> Result<Arc<LateRing>> {
-        let mut g = self.late.lock().map_err(|_| anyhow::anyhow!("late ring mutex"))?;
+        let mut g = self
+            .late
+            .lock()
+            .map_err(|_| anyhow::anyhow!("late ring mutex"))?;
         if let Some(r) = g.as_ref() {
             return Ok(Arc::clone(r));
         }
@@ -485,27 +493,28 @@ impl SharedEngramHost {
             }
 
             let total_bytes = total_tokens * DSV41_ENGRAM_HEADS * self.codec.row_bytes();
-            let ring = late.then(|| self.late.lock().ok().and_then(|g| g.clone())).flatten();
+            let ring = late
+                .then(|| self.late.lock().ok().and_then(|g| g.clone()))
+                .flatten();
             let late_arm = ring.as_ref().and_then(|r| r.assign(seq + 1, total_bytes));
-            let pinned_slot =
-                if late_arm.is_none()
-                    && !guard.pinned_slots.is_empty()
-                    && total_bytes <= guard.pinned_slots[0].len()
-                {
-                    let n_slots = guard.pinned_slots.len();
-                    let chosen = (0..n_slots).find_map(|off| {
-                        let slot_idx = (guard.next_pinned_slot + off) % n_slots;
-                        (Arc::strong_count(&guard.pinned_slots[slot_idx]) == 1).then_some(slot_idx)
-                    });
-                    if let Some(slot_idx) = chosen {
-                        guard.next_pinned_slot = (slot_idx + 1) % n_slots;
-                        Some(Arc::clone(&guard.pinned_slots[slot_idx]))
-                    } else {
-                        None
-                    }
+            let pinned_slot = if late_arm.is_none()
+                && !guard.pinned_slots.is_empty()
+                && total_bytes <= guard.pinned_slots[0].len()
+            {
+                let n_slots = guard.pinned_slots.len();
+                let chosen = (0..n_slots).find_map(|off| {
+                    let slot_idx = (guard.next_pinned_slot + off) % n_slots;
+                    (Arc::strong_count(&guard.pinned_slots[slot_idx]) == 1).then_some(slot_idx)
+                });
+                if let Some(slot_idx) = chosen {
+                    guard.next_pinned_slot = (slot_idx + 1) % n_slots;
+                    Some(Arc::clone(&guard.pinned_slots[slot_idx]))
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
 
             let ticket: EngramTicket =
                 Arc::new((Mutex::new(EngramTicketState::Pending), Condvar::new()));

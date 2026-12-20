@@ -330,7 +330,12 @@ impl LateRing {
     }
 
     /// Kernel arguments of `rank` (`arm_dev`: its device arm record).
-    pub fn wait_args(&self, rank: usize, arm_dev: DeviceMutPtr, timeout_ns: i64) -> EngramLateWaitArgs {
+    pub fn wait_args(
+        &self,
+        rank: usize,
+        arm_dev: DeviceMutPtr,
+        timeout_ns: i64,
+    ) -> EngramLateWaitArgs {
         let w = self.words.ptr().cast::<u64>();
         EngramLateWaitArgs {
             arm: arm_dev,

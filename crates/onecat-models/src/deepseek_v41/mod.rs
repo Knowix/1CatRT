@@ -209,20 +209,20 @@ pub struct DeepseekV41Rank {
     d_hc_mixes_ws: DeviceBuffer, // [max_tokens, 24] FP32
 
     // Attention & MoE scratch buffers
-    d_block_in: DeviceBuffer,         // [max_tokens, H] FP16
-    d_block_out_fp16: DeviceBuffer,   // [max_tokens, H] FP16
-    d_block_out_fp32: DeviceBuffer,   // [max_tokens, H] FP32
-    d_q_latent: DeviceBuffer,         // [max_tokens, q_lora_rank] FP16
-    d_q_full: DeviceBuffer,           // [max_tokens, local_q_heads * 512] FP16
-    d_kv_latent: DeviceBuffer,        // [max_tokens, 512] FP16
-    d_comp_latent: DeviceBuffer,      // [max_tokens, 512] FP16
-    d_c2_kv_fp32: DeviceBuffer,       // [max_tokens, 512] FP32
-    d_c2_score_fp32: DeviceBuffer,    // [max_tokens, 512] FP32
-    d_attn_out: DeviceBuffer,         // [max_tokens, local_q_heads * 512] FP16
-    d_o_mid: DeviceBuffer,            // [max_tokens, wo_a_out_dim] FP16
-    d_idx_q: DeviceBuffer,            // [max_tokens, local_idx_heads * 128] FP16
-    d_idx_k: DeviceBuffer,            // [max_tokens, 128] FP16
-    d_idx_q_weights: DeviceBuffer,    // [max_tokens, local_idx_heads] FP32
+    d_block_in: DeviceBuffer,                         // [max_tokens, H] FP16
+    d_block_out_fp16: DeviceBuffer,                   // [max_tokens, H] FP16
+    d_block_out_fp32: DeviceBuffer,                   // [max_tokens, H] FP32
+    d_q_latent: DeviceBuffer,                         // [max_tokens, q_lora_rank] FP16
+    d_q_full: DeviceBuffer,                           // [max_tokens, local_q_heads * 512] FP16
+    d_kv_latent: DeviceBuffer,                        // [max_tokens, 512] FP16
+    d_comp_latent: DeviceBuffer,                      // [max_tokens, 512] FP16
+    d_c2_kv_fp32: DeviceBuffer,                       // [max_tokens, 512] FP32
+    d_c2_score_fp32: DeviceBuffer,                    // [max_tokens, 512] FP32
+    d_attn_out: DeviceBuffer,                         // [max_tokens, local_q_heads * 512] FP16
+    d_o_mid: DeviceBuffer,                            // [max_tokens, wo_a_out_dim] FP16
+    d_idx_q: DeviceBuffer,                            // [max_tokens, local_idx_heads * 128] FP16
+    d_idx_k: DeviceBuffer,                            // [max_tokens, 128] FP16
+    d_idx_q_weights: DeviceBuffer,                    // [max_tokens, local_idx_heads] FP32
     d_idx_q_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, local_idx_heads * 128] FP16
     d_idx_w_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, local_idx_heads] FP32
     d_idx_scores: DeviceBuffer, // [idx_score_chunk_rows, idx_score_stride] FP16

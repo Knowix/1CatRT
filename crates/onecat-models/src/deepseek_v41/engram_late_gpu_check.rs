@@ -54,7 +54,11 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
     let args = ring.wait_args(0, DeviceMutPtr::from_buf(&arm_dev), timeout_ns);
     let set_arm = |arm_host: &mut PinnedBuf<i64>, rec: [i64; LATE_ARM_WORDS]| -> Result<()> {
         arm_host.as_mut_slice().copy_from_slice(&rec);
-        ops_mem::memcpy_h2d_slice_async(DeviceMutPtr::from_buf(&arm_dev), arm_host.as_slice(), stream)
+        ops_mem::memcpy_h2d_slice_async(
+            DeviceMutPtr::from_buf(&arm_dev),
+            arm_host.as_slice(),
+            stream,
+        )
     };
     let read = |buf: &onecat_ops::DeviceBuffer, n: usize| -> Result<Vec<u8>> {
         let mut out = vec![0u8; n];
@@ -64,7 +68,10 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
     };
 
     // 1. capture
-    ensure!(!stream_is_capturing(stream)?, "capturing before begin_capture");
+    ensure!(
+        !stream_is_capturing(stream)?,
+        "capturing before begin_capture"
+    );
     let graphs = GraphCache::new(&sess)?;
     graphs.begin_capture(stream)?;
     let inside = stream_is_capturing(stream);
@@ -83,7 +90,9 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
         let bytes = tokens * DSV41_ENGRAM_HEADS * ROW_BYTES;
         let rows: Vec<u8> = (0..bytes).map(|_| rng.next() as u8).collect();
         let delay = Duration::from_micros(rng.next() % 2000);
-        let arm = ring.assign(seq, bytes).ok_or_else(|| anyhow::anyhow!("no slot"))?;
+        let arm = ring
+            .assign(seq, bytes)
+            .ok_or_else(|| anyhow::anyhow!("no slot"))?;
         set_arm(&mut arm_host, arm.record())?;
         graphs.launch(1, stream)?;
         let (ring2, rows2) = (Arc::clone(&ring), rows.clone());
@@ -98,13 +107,18 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
         refb.copy_from_host_slice(&rows, stream)?;
         ops_mem::stream_sync(stream)?;
         let done = Instant::now();
-        let published = t_pub.join().map_err(|_| anyhow::anyhow!("publisher panicked"))??;
+        let published = t_pub
+            .join()
+            .map_err(|_| anyhow::anyhow!("publisher panicked"))??;
         let lag = done.saturating_duration_since(published).as_secs_f64() * 1e6;
         worst_us = worst_us.max(lag);
         sum_us += lag;
         ensure!(ring.take_err(0) == 0, "step {seq}: kernel error");
         let (got, want) = (read(&dst, bytes)?, read(&refb, bytes)?);
-        ensure!(got == want && got == rows, "step {seq}: rows differ ({tokens} tokens)");
+        ensure!(
+            got == want && got == rows,
+            "step {seq}: rows differ ({tokens} tokens)"
+        );
     }
     println!(
         "phase\tlate_publish\tsteps={steps}\tbit_identical=yes\tpublish_to_sync_us_mean={:.1}\tworst={:.1}",
@@ -117,11 +131,16 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
     graphs.launch(1, stream)?;
     ops_mem::stream_sync(stream)?;
     ensure!(ring.take_err(0) == 4, "unarmed replay not reported");
-    ensure!(read(&dst, max_bytes)? == before, "unarmed replay changed the rows");
+    ensure!(
+        read(&dst, max_bytes)? == before,
+        "unarmed replay changed the rows"
+    );
     println!("phase\tunarmed_replay\terr=4\trows_unchanged");
 
     // 4. fetch error, then seq 0
-    let arm = ring.assign(steps + 1, 4224).ok_or_else(|| anyhow::anyhow!("no slot"))?;
+    let arm = ring
+        .assign(steps + 1, 4224)
+        .ok_or_else(|| anyhow::anyhow!("no slot"))?;
     set_arm(&mut arm_host, arm.record())?;
     ensure!(ring.fill(arm, |_| anyhow::bail!("synthetic EIO")).is_err());
     graphs.launch(1, stream)?;
@@ -136,7 +155,9 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
     println!("phase\tfetch_error\terr=1\tseq0_noop");
 
     // 5. timeout (eager launch with a 50 ms limit; never published)
-    let arm = ring.assign(steps + 2, 4224).ok_or_else(|| anyhow::anyhow!("no slot"))?;
+    let arm = ring
+        .assign(steps + 2, 4224)
+        .ok_or_else(|| anyhow::anyhow!("no slot"))?;
     set_arm(&mut arm_host, arm.record())?;
     let mut short = args;
     short.timeout_ns = 50_000_000;
@@ -145,7 +166,13 @@ fn engram_late_wait_copy_in_a_graph() -> Result<()> {
     ops_mem::stream_sync(stream)?;
     let waited = t0.elapsed();
     ensure!(ring.take_err(0) == 2, "timeout not reported");
-    ensure!(waited >= Duration::from_millis(45), "timed out early: {waited:?}");
-    println!("phase\ttimeout\terr=2\twaited_ms={:.1}", waited.as_secs_f64() * 1e3);
+    ensure!(
+        waited >= Duration::from_millis(45),
+        "timed out early: {waited:?}"
+    );
+    println!(
+        "phase\ttimeout\terr=2\twaited_ms={:.1}",
+        waited.as_secs_f64() * 1e3
+    );
     Ok(())
 }

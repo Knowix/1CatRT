@@ -25,7 +25,11 @@ fn slots_go_round_robin_and_remember_their_previous_seq() {
     for seq in 1..=20u64 {
         let a = r.assign(seq, sb).unwrap();
         let slot = (seq as usize - 1) % SLOTS;
-        let prev = if seq as usize > SLOTS { seq - SLOTS as u64 } else { 0 };
+        let prev = if seq as usize > SLOTS {
+            seq - SLOTS as u64
+        } else {
+            0
+        };
         assert_eq!((a.seq, a.slot, a.bytes, a.prev), (seq, slot, sb, prev));
         assert_eq!(a.record(), [seq as i64, slot as i64, sb as i64, 0]);
     }
@@ -50,7 +54,10 @@ fn fill_publishes_seq_or_the_error_bit() {
     let b = r.assign(8, ROW).unwrap();
     assert!(r.fill(b, |_| bail!("EIO")).is_err());
     assert_eq!(r.ready_word(b.slot), 8 | LATE_ERR_BIT);
-    assert!(r.host_consume(0, b).is_none(), "an error is never consumed as rows");
+    assert!(
+        r.host_consume(0, b).is_none(),
+        "an error is never consumed as rows"
+    );
 }
 
 #[test]
@@ -85,7 +92,10 @@ fn refill_waits_until_every_rank_consumed_the_slot() {
         done2.store(true, Ordering::Release);
     });
     std::thread::sleep(Duration::from_millis(100));
-    assert!(!done.load(Ordering::Acquire), "slot refilled before rank 2 read it");
+    assert!(
+        !done.load(Ordering::Acquire),
+        "slot refilled before rank 2 read it"
+    );
     assert_eq!(r.host_consume(2, first).unwrap(), vec![1u8; ROW]);
     h.join().unwrap();
     assert!(done.load(Ordering::Acquire));
@@ -115,9 +125,15 @@ fn kernel_pointers_follow_the_word_layout_and_errors_clear_once_read() {
         let a = r.wait_args(rank, DeviceMutPtr::null(), 123);
         assert_eq!(a.ready as usize, base);
         assert_eq!(a.consumed as usize, base + 8 * (SLOTS + rank * SLOTS));
-        assert_eq!(a.err as usize, base + 8 * (SLOTS * (1 + LATE_MAX_RANKS) + rank));
+        assert_eq!(
+            a.err as usize,
+            base + 8 * (SLOTS * (1 + LATE_MAX_RANKS) + rank)
+        );
         assert_eq!(a.ring, r.slots.ptr().cast_const());
-        assert_eq!((a.slot_bytes, a.num_slots, a.timeout_ns), (64 * ROW as i64, 8, 123));
+        assert_eq!(
+            (a.slot_bytes, a.num_slots, a.timeout_ns),
+            (64 * ROW as i64, 8, 123)
+        );
         assert_eq!(r.take_err(rank), 0);
         unsafe { a.err.write_volatile(2) };
         assert_eq!(r.take_err(rank), 2);
