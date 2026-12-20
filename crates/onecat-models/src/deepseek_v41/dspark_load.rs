@@ -525,6 +525,7 @@ impl DeepseekV41Rank {
             d_markov_gather_pair,
             d_markov_state_ws,
             d_draft_out,
+            conf_buf: None,
             h_aux_src_idx: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,
             h_ctx_slots: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, -1)?,
             h_ctx_positions: PinnedBuf::filled(DSPARK_AUX_MAX_TOKS, 0)?,

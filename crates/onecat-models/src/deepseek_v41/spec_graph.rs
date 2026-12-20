@@ -36,6 +36,7 @@ use super::DeepseekV41Rank;
 use super::dspark_exl3::dspark_commit_rows;
 use super::spec::{SpecCommit, SpecMode, build_verify_step};
 use super::spec_phase::Phase;
+use super::spec_window::{cut_drafts, cut_round, widen_outputs};
 use super::types::{DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH};
 
 pub const ENV_SPEC_GRAPHS: &str = "ONECAT_DSV41_SPEC_GRAPHS";
@@ -191,10 +192,13 @@ impl DeepseekV41Rank {
         Ok((k, k + 1))
     }
 
-    /// `spec_capture_widths`: `[K]` when spec graphs are on, else none.
+    /// `spec_capture_widths`: `[K]` when spec graphs are on (plus the window's narrower verify
+    /// widths with `ONECAT_DSV41_SPEC_WINDOW`), else none.
     pub(super) fn spec_graph_widths(&self) -> Vec<usize> {
         match (self.spec.as_ref(), self.spec_graphs()) {
-            (Some(s), Some(_)) => vec![s.cfg.k],
+            (Some(s), Some(_)) => std::iter::once(s.cfg.k)
+                .chain(s.window.cfg.extra_widths(s.cfg.k))
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -384,23 +388,51 @@ impl DeepseekV41Rank {
         self.dspark_ref()?
             .d_draft_out
             .copy_to_host_slice(&mut drafts, stream)?;
+        // ONECAT_DSV41_SPEC_CONF: the drafter's top-1 probability of each draft (empty when off).
+        let conf = self.dspark_draft_conf(b * k, stream)?;
         ops_mem::stream_sync(stream)?;
         self.spec_phase(Phase::Draft, true);
 
-        // Verify graph: the step padded to `bucket * (K+1)` rows (Engram rows on the host).
-        let step = build_verify_step(round, &drafts, &phys)?;
-        self.spec_verify_upload(sess, &step, bucket, k1, stream)?;
+        // ONECAT_DSV41_SPEC_WINDOW: verify only the first `w` drafts (`spec_window.rs`).
+        let w = {
+            let s = self.spec_mut()?;
+            let has = |w| graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k));
+            let w = s.window.pick(&conf, b, k, !round.materialize_logits, has);
+            let round_no = s.stats.rounds + 1;
+            s.window.note_round(round_no, &conf, w, k);
+            w
+        };
+        let cut = if w < k {
+            Some((cut_round(round, w)?, cut_drafts(&drafts, b, k, w)))
+        } else {
+            None
+        };
+        let (v_round, v_drafts) = match &cut {
+            Some((r, d)) => (r, d.as_slice()),
+            None => (round, drafts.as_slice()),
+        };
+        let w1 = w + 1;
+
+        // Verify graph: the step padded to `bucket * (w+1)` rows (Engram rows on the host).
+        let step = build_verify_step(v_round, v_drafts, &phys)?;
+        self.spec_verify_upload(sess, &step, bucket, w1, stream)?;
         self.spec_phase(Phase::HostMid, true);
         graph_cache.launch(
-            spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, k, max_k),
+            spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k),
             stream,
         )?;
         self.spec_phase_sync(stream)?;
         self.spec_phase(Phase::VerifyFwd, true);
-        self.snapshot_verify_c2_by_slot(&phys, k1, stream)?;
-        let verify = self.spec_finish_verify(sess, comm, round, b * k1, stream)?;
+        self.snapshot_verify_c2_by_slot(&phys, w1, stream)?;
+        let verify = self.spec_finish_verify(sess, comm, v_round, b * w1, stream)?;
         self.spec_phase(Phase::Finish, true);
         self.spec_phase_end(true);
+        // Back to K drafts / K + 1 rows: pads never match, so the engine accepts at most `w`.
+        let (drafts, verify) = if cut.is_some() {
+            widen_outputs(&drafts, &verify, b, w, k)?
+        } else {
+            (drafts, verify)
+        };
 
         let spec = self.spec_mut()?;
         spec.stats.rounds += 1;

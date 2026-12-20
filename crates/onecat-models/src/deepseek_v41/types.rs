@@ -586,6 +586,10 @@ pub(super) struct DsparkDrafter {
     pub(super) d_markov_gather_pair: DeviceBuffer, // [tp_size, DSPARK_MAX_DRAFT_BATCH, 2] FP32
     pub(super) d_markov_state_ws: DeviceBuffer, // Persistent 80-CTA Markov ctrl + workspace (16 KiB)
     pub(super) d_draft_out: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] i32
+    /// `ONECAT_DSV41_SPEC_CONF=1` (`spec_window.rs`): one buffer = local Markov quads
+    /// `[DSPARK_MAX_DRAFT_BATCH, 4]` FP32, gathered quads `[tp, DSPARK_MAX_DRAFT_BATCH, 4]` FP32,
+    /// draft top-1 probabilities `[DSPARK_MAX_DRAFT_BATCH * 5]` FP32. `None` when off.
+    pub(super) conf_buf: Option<DeviceBuffer>,
     pub(super) h_aux_src_idx: PinnedBuf<i32>,
     pub(super) h_ctx_slots: PinnedBuf<i32>,
     pub(super) h_ctx_positions: PinnedBuf<i32>,
@@ -606,6 +610,20 @@ pub(super) struct DsparkDrafter {
 }
 
 impl DsparkDrafter {
+    /// Byte offsets in `conf_buf` of the gathered quads and of the probabilities (`tp` ranks).
+    #[inline]
+    pub(super) fn conf_offsets(tp: usize) -> (usize, usize) {
+        let local = DSPARK_MAX_DRAFT_BATCH * 4 * 4;
+        let gather = tp.max(1) * DSPARK_MAX_DRAFT_BATCH * 4 * 4;
+        (local, local + gather)
+    }
+
+    /// Bytes of `conf_buf` for `tp` ranks.
+    #[inline]
+    pub(super) fn conf_bytes(tp: usize) -> usize {
+        Self::conf_offsets(tp).1 + DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE * 4
+    }
+
     #[inline]
     pub(super) fn draft_tokens_ptr(&self) -> DevicePtr {
         DevicePtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_TOKENS * 4)
