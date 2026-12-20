@@ -181,6 +181,8 @@ onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
 onecat_add_test_if_exists(test_hier_gather_plan "tests/test_hier_gather_plan")
 onecat_add_test_if_exists(test_exl3_moe "tests/test_exl3_moe")
 onecat_add_test_if_exists(test_exl3_decode2 "tests/test_exl3_decode2")
+# W19 expert TP: default run = bit-exact slice checks (CTest); --bench = 1-GPU EP vs TP timing.
+onecat_add_test_if_exists(bench_exl3_expert_tp "tests/bench_exl3_expert_tp")
 onecat_add_test_if_exists(test_prefill_comm_plan "tests/test_prefill_comm_plan")
 onecat_add_test_if_exists(test_exl3_layout "tests/test_exl3_layout")
 

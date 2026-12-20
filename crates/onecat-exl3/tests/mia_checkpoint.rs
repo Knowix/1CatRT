@@ -122,6 +122,26 @@ fn mia_metadata_inventory_and_budget() {
     // TP4 with the Inter split must be refused (576 is not a multiple of had128).
     let bad = Topology::new(&[40], 4, ExpertSplit::Inter).unwrap();
     assert!(rank_weight_bytes(&st, &bad, DenseMode::Fp16, 384).is_err());
+    // W19 expert TP (InterBlocks, 640/640/512/512 rotating per layer): equal routed bytes on
+    // every rank, = EP's mean + the replicated whole-length scales (suh1, suh3, svh2: 3 x 5120
+    // FP16 per expert on 4 ranks instead of 1) = 40 x 384 x 23,040 B = 337.5 MiB per rank.
+    let ep = rank_weight_bytes(&st, &Topology::tp4(), DenseMode::Fp8Block32, 384).unwrap();
+    let tpb = Topology::new(&[40], 4, ExpertSplit::InterBlocks).unwrap();
+    let w19 = rank_weight_bytes(&st, &tpb, DenseMode::Fp8Block32, 384).unwrap();
+    let ep_sum: u64 = ep[0].iter().map(|b| b.routed).sum();
+    let ep_max = ep[0].iter().map(|b| b.routed).max().unwrap();
+    for (r, b) in w19[0].iter().enumerate() {
+        println!(
+            "W19 rank {r}: routed {} B (EP mean {} B, EP max {} B): +{:.1} MiB vs EP mean",
+            b.routed,
+            ep_sum / 4,
+            ep_max,
+            (b.routed - ep_sum / 4) as f64 / 1048576.0
+        );
+        assert_eq!(b.routed, w19[0][0].routed, "rank {r}");
+        assert_eq!(b.routed * 4 - ep_sum, 4 * 40 * 384 * 23_040);
+        assert_eq!(b.dense, ep[0][r].dense);
+    }
     // Inter split moves each routed trellis byte exactly once across a stage's ranks.
     let rb = rank_weight_bytes(&st, &Topology::pp2_tp2(), DenseMode::Exl3, 384).unwrap();
     let trellis_total: u64 = lins

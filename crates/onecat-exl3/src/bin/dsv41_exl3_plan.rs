@@ -4,7 +4,7 @@
 // RAM plan. Weight bytes are exact (headers); runtime buffers are formulas (THEORETICAL).
 //
 //   dsv41_exl3_plan --exl3-dir /srv/models/.../mia-exl3 [--headers-dir DIR] [--layer-split 20,20]
-//                   [--tp 2] [--split inter|ep] [--dense fp8|int8|fp16] [--engram-cache-bits 24]
+//                   [--tp 2] [--split inter|inter-blocks|ep] [--dense fp8|int8|fp16] [--engram-cache-bits 24]
 //   TP4 (no PP): --layer-split 40 --tp 4 (split defaults to ep above TP2)
 //                   [--max-context 262144] [--max-step-tokens 2048] [--slots 8]
 //
@@ -75,9 +75,10 @@ fn parse_args() -> Result<Args> {
     let split = match kv.get("split").map(String::as_str) {
         Some("inter") => ExpertSplit::Inter,
         Some("ep") => ExpertSplit::ExpertParallel,
+        Some("inter-blocks") => ExpertSplit::InterBlocks,
         None if tp <= 2 => ExpertSplit::Inter,
         None => ExpertSplit::ExpertParallel,
-        Some(other) => bail!("--split {other}: expected inter|ep"),
+        Some(other) => bail!("--split {other}: expected inter|inter-blocks|ep"),
     };
     Ok(Args {
         split,

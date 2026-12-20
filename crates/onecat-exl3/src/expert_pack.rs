@@ -19,6 +19,7 @@ use anyhow::{Result, ensure};
 
 use crate::dsv41::ExpertProj;
 use crate::exl3::{Exl3Linear, TileWindow, read_trellis, rowmajor_window};
+use crate::inter_blocks::inter_block_range;
 use crate::plan::{
     ExpertSplit, check_inter_split, expert_linears, layer_experts_prefixed, place_experts_lpt,
     whole_bytes,
@@ -233,10 +234,16 @@ fn plan_from_experts(
     let (tp, rank) = (slice.tp, slice.rank);
     ensure!(rank < tp, "rank {rank} >= tp {tp}");
     let (local_experts, inter_local, win13, win2) = match slice.split {
-        ExpertSplit::Inter => {
-            check_inter_split(inter, tp)?;
-            let il = inter / tp;
-            let (nt_l, k0) = (il / 16, rank * il / 16);
+        ExpertSplit::Inter | ExpertSplit::InterBlocks => {
+            // Inter: even 1/tp slices; InterBlocks (W19): whole had128 blocks, may be uneven,
+            // wide ranks rotating with the layer. Same windows either way.
+            let (c0, il) = if slice.split == ExpertSplit::Inter {
+                check_inter_split(inter, tp)?;
+                (rank * (inter / tp), inter / tp)
+            } else {
+                inter_block_range(inter, tp, rank, layer)?
+            };
+            let (nt_l, k0) = (il / 16, c0 / 16);
             (
                 (0..num_experts).collect::<Vec<_>>(),
                 il,

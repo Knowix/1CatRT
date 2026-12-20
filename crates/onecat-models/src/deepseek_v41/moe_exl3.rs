@@ -4,8 +4,10 @@
 //
 // Modeled on PR #1939's moe_gguf.rs: `MoeWeights.exl3` carries the rank's experts; when set,
 // `run_moe_block` routes through `run_exl3_routed` instead of the MXFP4 paths, and the block's
-// existing FP32 all-reduce sums the partial outputs. Two splits:
+// existing FP32 all-reduce sums the partial outputs. Three splits:
 // - "Inter" (TP2): every rank holds a 1/tp slice of every expert's intermediate;
+// - "InterBlocks" (W19, `ONECAT_EXL3_EXPERT_TP=1`): the same at TP4 in uneven had128 blocks
+//   (640/640/512/512, wide ranks rotating per layer); every slot is local, no id remap;
 // - "EP" (TP4, inter 576 is not whole had128 blocks): every rank holds whole experts (LPT by
 //   bytes, ~96 per layer). The router's global ids are copied into the head of the workspace and
 //   remapped in place to local ids (-1 = other rank, the kernel skips the slot) with the existing
@@ -51,6 +53,18 @@ fn exl3_ksplit() -> i32 {
         .and_then(|v| v.parse::<i32>().ok())
         .filter(|v| (1..=8).contains(v))
         .unwrap_or(1)
+}
+
+/// `ONECAT_EXL3_EXPERT_TP_KSPLIT` (1..8; default = `ONECAT_EXL3_KSPLIT`): split-K of the
+/// per-token (decode / verify) launches of W19 expert-TP layers only. Their gemvs see 1/4 of the
+/// columns of an EP rank's busiest load, so more k-splits may fill the SMs; the grouped prefill
+/// path keeps `ONECAT_EXL3_KSPLIT` (its workspace rows grow with the split).
+fn exl3_expert_tp_ksplit() -> i32 {
+    std::env::var("ONECAT_EXL3_EXPERT_TP_KSPLIT")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| (1..=8).contains(v))
+        .unwrap_or_else(exl3_ksplit)
 }
 
 /// `ONECAT_MOE_EXL3_F2_GROUP` (ops_moe.h): decode each expert once for up to 8 of its slots.
@@ -103,6 +117,9 @@ pub(super) struct Exl3MoeExperts {
     pub(super) kx2_2: DeviceBuffer,
     pub(super) tables: ExpertLayerTables,
     pub(super) ksplit: i32,
+    /// Split-K of the per-token (non-grouped) launches: `ksplit`, or W19's
+    /// `ONECAT_EXL3_EXPERT_TP_KSPLIT` on expert-TP layers.
+    pub(super) ksplit_tokens: i32,
     /// `ONECAT_EXL3_DECODE2` bits (0 = m2 kernels).
     pub(super) decode2: i32,
     /// Grouped prefill path from this many tokens per step (0 = off; read once at load).
@@ -138,6 +155,28 @@ impl Exl3MoeExperts {
         num_tokens: i32,
         top_k: i32,
     ) -> OnecatMoeExl3Desc {
+        let mut d = self.desc_ks(
+            hidden, ids, weights, out, ws, ws_bytes, t0, num_tokens, top_k,
+        );
+        d.ksplit = self.ksplit;
+        d
+    }
+
+    /// [`Self::desc`] with the per-token split-K (`ksplit_tokens`).
+    #[allow(clippy::too_many_arguments)]
+    fn desc_ks(
+        &self,
+        hidden: DevicePtr,
+        ids: DevicePtr,
+        weights: DevicePtr,
+        out: DeviceMutPtr,
+        ws: DeviceMutPtr,
+        ws_bytes: usize,
+        t0: usize,
+        num_tokens: i32,
+        top_k: i32,
+    ) -> OnecatMoeExl3Desc {
+        let ksplit = self.ksplit_tokens;
         let h = self.tables.hidden;
         let k = top_k as usize;
         OnecatMoeExl3Desc {
@@ -166,7 +205,7 @@ impl Exl3MoeExperts {
             top_k,
             hidden_size: h as i32,
             intermediate_size: self.tables.inter_local as i32,
-            ksplit: self.ksplit,
+            ksplit,
             uniform_k2: 0,
             codebook: EXL3_CODEBOOK_MUL1,
             swiglu_limit: DSV41_SWIGLU_LIMIT,
@@ -348,6 +387,11 @@ fn upload_exl3_experts(
         offs2: upload(sess, &tables.offs2_words, stream)?,
         kx2_2: upload(sess, &tables.kx2_2, stream)?,
         parts,
+        ksplit_tokens: if slice.split == ExpertSplit::InterBlocks {
+            exl3_expert_tp_ksplit()
+        } else {
+            exl3_ksplit()
+        },
         tables,
         ksplit: exl3_ksplit(),
         decode2: exl3_decode2(),
@@ -359,6 +403,8 @@ fn upload_exl3_experts(
         rank = slice.rank,
         tp = slice.tp,
         local_experts = ex.tables.local_experts.len(),
+        inter_local = ex.tables.inter_local,
+        ksplit_tokens = ex.ksplit_tokens,
         from_other_sources = ex.tables.local_source.iter().filter(|&&s| s > 0).count(),
         device_mib = ex.device_bytes() as f64 / (1024.0 * 1024.0),
         "loaded EXL3 routed experts"
@@ -452,8 +498,9 @@ pub(super) fn exl3_routed_forward(
         return ops_moe::moe_exl3_forward_grouped(sess, &d, stream);
     }
     // Bytes of one token's slots (host-only size query, no CUDA call).
-    let per_tok =
-        ops_moe::moe_exl3_workspace_size(&ex.desc(hidden, ids, weights, out, ws, 0, 0, 1, top_k))?;
+    let per_tok = ops_moe::moe_exl3_workspace_size(
+        &ex.desc_ks(hidden, ids, weights, out, ws, 0, 0, 1, top_k),
+    )?;
     let fit = (ws_bytes / per_tok.max(1)) as i32;
     ensure!(
         fit >= 1,
@@ -463,7 +510,7 @@ pub(super) fn exl3_routed_forward(
     let mut t0 = 0i32;
     while t0 < num_tokens {
         let nt = chunk.min(num_tokens - t0);
-        let d = ex.desc(
+        let d = ex.desc_ks(
             hidden,
             ids,
             weights,

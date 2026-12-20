@@ -34,6 +34,10 @@ use super::types::{
 
 /// `ONECAT_EXL3_DIR`: an EXL3 checkpoint (index + shards) to read routed experts from.
 /// `ONECAT_EXL3_EXPERT_SPLIT=ep` selects whole-expert placement (required for TP4).
+/// `ONECAT_EXL3_EXPERT_TP=1` (W19, default off): every rank holds a slice of every routed expert
+/// over the FFN width in whole had128 blocks (TP4: 640/640/512/512, wide ranks rotating per
+/// layer; `onecat_exl3::inter_blocks`). It takes precedence over `ONECAT_EXL3_EXPERT_SPLIT` (the
+/// launchers pin `ep`) and is refused with `ONECAT_EXL3_PLACEMENT` (an EP map).
 /// `ONECAT_EXL3_PLACEMENT=<map>` (EP only): expert -> rank per layer instead of the LPT default
 /// (W9) and, optionally, other EXL3 checkpoints for some experts (W10, e.g. higher-K copies of
 /// hot experts; `onecat_exl3::placement`). Refused when a rank would hold more routed bytes than
@@ -56,7 +60,7 @@ fn open_placement(
     };
     anyhow::ensure!(
         split == ExpertSplit::ExpertParallel,
-        "ONECAT_EXL3_PLACEMENT needs ONECAT_EXL3_EXPERT_SPLIT=ep"
+        "ONECAT_EXL3_PLACEMENT needs ONECAT_EXL3_EXPERT_SPLIT=ep and no ONECAT_EXL3_EXPERT_TP=1"
     );
     let text = std::fs::read_to_string(&path).map_err(|e| {
         anyhow::anyhow!("ONECAT_EXL3_PLACEMENT {}: {e}", Path::new(&path).display())
@@ -110,14 +114,17 @@ pub(super) fn open_exl3_source(tp_size: usize) -> Result<Option<Exl3Source>> {
     // Text serving: a missing vision-only shard (Mia's vision.safetensors) is allowed.
     let st = onecat_exl3::dsv41::open_dsv41_text(Path::new(&dir))?;
     let lins = collect_linears(&st)?;
-    let split = match std::env::var("ONECAT_EXL3_EXPERT_SPLIT").as_deref() {
-        Ok("ep") => ExpertSplit::ExpertParallel,
-        // An explicit "inter" at TP4 fails in check_inter_split with a clear message.
-        Ok("inter") => ExpertSplit::Inter,
-        Err(_) if tp_size <= 2 => ExpertSplit::Inter,
-        Err(_) => ExpertSplit::ExpertParallel,
-        Ok(other) => anyhow::bail!("ONECAT_EXL3_EXPERT_SPLIT={other}: expected 'inter' or 'ep'"),
-    };
+    let split = onecat_exl3::inter_blocks::expert_split_from_env(
+        std::env::var("ONECAT_EXL3_EXPERT_SPLIT").ok().as_deref(),
+        std::env::var("ONECAT_EXL3_EXPERT_TP").ok().as_deref(),
+        tp_size,
+    )?;
+    if split == ExpertSplit::InterBlocks {
+        tracing::info!(
+            tp_size,
+            "ONECAT_EXL3_EXPERT_TP=1: routed experts split over the FFN width (W19)"
+        );
+    }
     let placement = open_placement(&st, &lins, split, tp_size)?;
     Ok(Some((st, lins, split, placement)))
 }

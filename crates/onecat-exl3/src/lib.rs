@@ -6,6 +6,7 @@
 //   dense       dense EXL3 slice -> had128 chunks, bounded-RAM trellis window reads
 //   plan        PP x TP topology, expert placement, exact per-GPU weight bytes
 //   expert_pack rank-local flat expert buffers + kernel tables, bounded-RAM streaming
+//   inter_blocks W19 expert TP: uneven had128-block slices of every expert's FFN width
 //   route_log   router-id log format (W9) and per-layer routes
 //   placement   EP placement map file (expert -> rank per layer), LPT map, byte budget
 //   ep_opt      EP placement optimizer by routing frequency and co-routing
@@ -18,6 +19,7 @@ pub mod engram_gguf;
 pub mod ep_opt;
 pub mod exl3;
 pub mod expert_pack;
+pub mod inter_blocks;
 pub mod mtp;
 pub mod mtp_raw;
 pub mod placement;

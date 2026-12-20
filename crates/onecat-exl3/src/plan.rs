@@ -9,6 +9,7 @@ use anyhow::{Result, bail, ensure};
 
 use crate::dsv41::{ExpertProj, Role, TpRule, map_linear, map_raw};
 use crate::exl3::{Exl3Linear, HAD_BLOCK, collect_linears};
+use crate::inter_blocks::{block_slice_bytes, inter_block_range};
 use crate::st::ShardedSafetensors;
 
 /// How a stage's TP ranks share the routed experts.
@@ -18,6 +19,10 @@ pub enum ExpertSplit {
     /// input (k). Balanced work per token. Needs `inter / tp` to be a multiple of had128 (TP2 ok:
     /// 1152 = 9 x 128; TP4 not: 576).
     Inter,
+    /// W19 "expert TP": like [`ExpertSplit::Inter`] but in whole had128 blocks that may be uneven
+    /// (TP4: 18 blocks = 5/5/4/4, i.e. 640/640/512/512 columns); the wide ranks rotate with the
+    /// layer (`inter_blocks::inter_block_range`). Opt-in only (`ONECAT_EXL3_EXPERT_TP=1`).
+    InterBlocks,
     /// Whole experts are assigned to ranks (byte-balanced LPT placement).
     ExpertParallel,
 }
@@ -275,6 +280,17 @@ pub fn rank_weight_bytes(
                         for r in &mut out[si] {
                             r.routed += b;
                             r.routed_tables += TABLE_BYTES_PER_LOCAL_EXPERT;
+                        }
+                    }
+                }
+                ExpertSplit::InterBlocks => {
+                    for (r, rb) in out[si].iter_mut().enumerate() {
+                        let (_, len) = inter_block_range(ex[0][0].n, tp, r, l)?;
+                        for [w1, w2, w3] in &ex {
+                            rb.routed += block_slice_bytes(w1, ExpertProj::W1, len)
+                                + block_slice_bytes(w2, ExpertProj::W2, len)
+                                + block_slice_bytes(w3, ExpertProj::W3, len);
+                            rb.routed_tables += TABLE_BYTES_PER_LOCAL_EXPERT;
                         }
                     }
                 }
