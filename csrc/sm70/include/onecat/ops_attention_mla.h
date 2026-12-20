@@ -243,6 +243,17 @@ typedef struct OnecatMlaDcpCombineDesc {
 OnecatStatus onecat_attn_mla_dcp_combine_invrope(
     const OnecatMlaDcpCombineDesc* desc, OnecatStream stream);
 
+// Pair-first DCP merge (ONECAT_DSV41_DCP_PAIRFIRST): per group g < `groups`
+// (1 or 2), merges the two shard partials at a_g and b_g into one partial at
+// o_g (o_g may alias b_g). Slot layout: [num_tokens, H, 512] FP16 O, then
+// [num_tokens, H] FP32 LSE at +lse_offset_bytes. No sink, no RoPE: the final
+// onecat_attn_mla_dcp_combine_invrope over the two pair partials adds them.
+OnecatStatus onecat_attn_mla_dcp_pair_merge(const void* a0, const void* b0, void* o0,
+                                            const void* a1, const void* b1, void* o1,
+                                            int64_t lse_offset_bytes, int32_t num_tokens,
+                                            int32_t num_q_heads, int32_t groups,
+                                            OnecatStream stream);
+
 // ---- DCP-Sharded Token-Sparse MQA/GQA Paged Attention + Exact FP32 LSE ----
 
 typedef struct OnecatDcpTokenSparseMqaDesc {

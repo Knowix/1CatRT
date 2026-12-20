@@ -64,6 +64,22 @@ OnecatStatus onecat_comm_hier_status(OnecatComm comm, int32_t* out_mode,
                                          int32_t* out_position,
                                          uint32_t* out_aborted);
 
+// Pair-first DCP O+LSE hops on the switch-aware gather path (DeepSeek V4.1
+// TP4, ONECAT_DSV41_DCP_PAIRFIRST=1). cross == 0: send slots rank_q and rank_y
+// of `send_buf` (slots `stride_bytes` apart, `slice_bytes` used per slot) to
+// the in-pair partner, receive its slots for me and for my cross partner into
+// slots 0 and 1 of `recv_buf`. cross != 0: exchange slot 0 with the cross
+// partner. Returns ONECAT_ERR_UNSUPPORTED (no error text) when the path is off
+// or the call does not fit; the caller then keeps the all_to_all path.
+OnecatStatus onecat_comm_hier_pf_exchange(OnecatComm comm, const void* send_buf,
+                                          void* recv_buf, size_t slice_bytes,
+                                          size_t stride_bytes, int32_t cross,
+                                          OnecatStream stream);
+// In-pair partner, cross partner and diagonal ranks of this rank for the
+// pair-first hops; ONECAT_ERR_UNSUPPORTED when the gather path is off.
+OnecatStatus onecat_comm_hier_pf_peers(OnecatComm comm, int32_t* out_q,
+                                       int32_t* out_x, int32_t* out_y);
+
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,

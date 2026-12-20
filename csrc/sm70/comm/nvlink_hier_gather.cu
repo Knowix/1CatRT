@@ -204,6 +204,67 @@ __global__ __launch_bounds__(kHgThreads, 4) void p2p_hier_gather_kernel(HierGath
   if (threadIdx.x == 0) hg_st_u32(a.ctr + blockIdx.x, seq + 1u);
 }
 
+// Pair-first DCP O+LSE hops (classes 2 / 3). One peer per call, one hop:
+//   CROSS == false (class 2): plane 0 <- my slice for rank_q, plane 1 <- my
+//     slice for rank_y, pushed to the in-pair partner; I receive the partner's
+//     slices for me (plane 0 -> out slot 0) and for rank_x (plane 1 -> slot 1).
+//   CROSS == true (class 3): plane 0 <- slot 0 of `in`, pushed to the cross
+//     partner; I receive its plane 0 into slot 0 of `out`.
+// Same tags, parity, bounded spin, sticky abort and 0xFF fill as the gather.
+// Each class only ever writes and waits on its own planes, written by the same
+// (block, thread) of the same class on the one peer it talks to, so its
+// per-block counters stay in lockstep; a call re-stamps both of its planes
+// (used or not) on calls 0 and 1 mod 16,384.
+template <bool CROSS>
+__global__ __launch_bounds__(kHgThreads, 4) void p2p_hier_pf_kernel(HierGatherArgs a) {
+  const uint32_t seq = hg_ld_u32(a.ctr + blockIdx.x);
+  const uint32_t aborted0 = (threadIdx.x == 0) ? hg_ld_u32(a.abort_flag) : 0u;
+  const uint32_t tag = seq + 1u;
+  const uint64_t tg = static_cast<uint64_t>(tag & 0xFFFFu) << 48;
+  const size_t base = static_cast<size_t>(seq & 1u) * kHgSlotWords;
+  const int u = static_cast<int>(blockIdx.x) * kHgThreads + static_cast<int>(threadIdx.x);
+  const int nhalf = a.slice_bytes >> 1;
+  const int nunits = (nhalf + 2) / 3;
+  const bool has = u < nunits;
+  const bool stamp = (seq & kHgStampMask) == 0u;
+  const size_t sl = static_cast<size_t>(a.stride_bytes >> 1);  // halves between slots
+  const auto* in = static_cast<const uint16_t*>(a.in);
+  auto* out = static_cast<uint16_t*>(a.out);
+  // Push target and receive inbox: in-pair -> a planes, cross -> b planes.
+  uint64_t* dst = (CROSS ? a.b_cross : a.a_peer) + base + static_cast<size_t>(u);
+  const uint64_t* src = (CROSS ? a.b_mine : a.a_mine) + base + static_cast<size_t>(u);
+  uint64_t d0 = 0, d1 = 0;
+  if (has) {
+    if constexpr (CROSS) {
+      d0 = hg_ld_unit(in, u, nhalf);
+    } else {
+      d0 = hg_ld_unit(in + static_cast<size_t>(a.rank_q) * sl, u, nhalf);
+      d1 = hg_ld_unit(in + static_cast<size_t>(a.rank_y) * sl, u, nhalf);
+    }
+  }
+  if (has || stamp) {
+    hg_st(dst, d0 | tg);
+    if (!CROSS || stamp) hg_st(dst + kHgPlaneWords, d1 | tg);
+  }
+  bool ok = true;
+  if (has) {
+    uint64_t w = 0;
+    ok = hg_wait(src, tag, a.abort_flag, w);
+    if (ok) hg_st_unit(out, u, nhalf, w & kHgPayloadMask);
+    if constexpr (!CROSS) {
+      if (ok) ok = hg_wait(src + kHgPlaneWords, tag, a.abort_flag, w);
+      if (ok) hg_st_unit(out + sl, u, nhalf, w & kHgPayloadMask);
+    }
+  }
+  if (__syncthreads_or((!ok) || (aborted0 != 0u))) {
+    if (has) {
+      hg_st_unit(out, u, nhalf, kHgPayloadMask);
+      if constexpr (!CROSS) hg_st_unit(out + sl, u, nhalf, kHgPayloadMask);
+    }
+  }
+  if (threadIdx.x == 0) hg_st_u32(a.ctr + blockIdx.x, seq + 1u);
+}
+
 __global__ void hg_probe_kernel(uint64_t* dst, uint64_t v) {
   if (threadIdx.x == 0 && blockIdx.x == 0) {
     hg_st(dst, v);
@@ -662,10 +723,86 @@ OnecatStatus hier_tp4_all_to_all(OnecatComm comm, const void* send_buf, void* re
   return hg_launch(comm, send_buf, recv_buf, slice_bytes, stream, true);
 }
 
+OnecatStatus hier_pf_exchange(OnecatComm comm, const void* send_buf, void* recv_buf,
+                              size_t slice_bytes, size_t stride_bytes, bool cross,
+                              OnecatStream stream) {
+  if (!comm || !comm->p2p_group) return ONECAT_ERR_UNSUPPORTED;
+  P2PGroup& g = *comm->p2p_group;
+  const HierGatherState& h = g.hgather;
+  if (h.mode == HierGatherMode::OFF || g.world_size != 4 || comm->rank < 0 || comm->rank > 3) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (!send_buf || !recv_buf || slice_bytes < 2u || (slice_bytes & 1u) != 0u ||
+      stride_bytes < slice_bytes || (stride_bytes & 1u) != 0u ||
+      stride_bytes > static_cast<size_t>(INT32_MAX) ||
+      ((reinterpret_cast<uintptr_t>(send_buf) | reinterpret_cast<uintptr_t>(recv_buf)) & 1u) != 0u) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  size_t chunk = slice_bytes;
+  int32_t n = 1;
+  if (slice_bytes > kHgMaxSliceBytes) {
+    if (!h.multirow) return ONECAT_ERR_UNSUPPORTED;  // chunked calls ride the multi-row switch
+    n = hier_chunk_plan(slice_bytes, kHgMaxSliceBytes, kHgMultiRowMaxSliceBytes,
+                        kHgMultiRowMaxChunks, &chunk);
+    if (n == 0) return ONECAT_ERR_UNSUPPORTED;
+  }
+  // Inputs: in-pair reads slots 0..3 of send_buf, cross reads slot 0; outputs:
+  // in-pair writes slots 0..1 of recv_buf, cross slot 0. They must not overlap.
+  const size_t in_span = cross ? slice_bytes : 3u * stride_bytes + slice_bytes;
+  const size_t out_span = cross ? slice_bytes : stride_bytes + slice_bytes;
+  if (hg_overlap(reinterpret_cast<uintptr_t>(send_buf), in_span,
+                 reinterpret_cast<uintptr_t>(recv_buf), out_span)) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (*reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) return hg_aborted();
+  detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  const auto* in = static_cast<const uint8_t*>(send_buf);
+  auto* out = static_cast<uint8_t*>(recv_buf);
+  cudaStream_t cs = detail::unwrap_stream(stream);
+  for (int32_t i = 0; i < n; ++i) {
+    const size_t off = static_cast<size_t>(i) * chunk;
+    const size_t len = n == 1 ? slice_bytes : hier_chunk_len(slice_bytes, chunk, n, i);
+    if (i > 0 && *reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) {
+      return hg_aborted();
+    }
+    HierGatherArgs a = h.args[comm->rank][cross ? kHgClassPfCross : kHgClassPfPair];
+    a.in = in + off;
+    a.out = out + off;
+    a.slice_bytes = static_cast<int32_t>(len);
+    a.stride_bytes = static_cast<int32_t>(stride_bytes);
+    const int nunits = static_cast<int>((len / 2u + 2u) / 3u);
+    const int blocks = (nunits + kHgThreads - 1) / kHgThreads;
+    if (cross) {
+      p2p_hier_pf_kernel<true><<<blocks, kHgThreads, 0, cs>>>(a);
+    } else {
+      p2p_hier_pf_kernel<false><<<blocks, kHgThreads, 0, cs>>>(a);
+    }
+    ONECAT_CUDA_CHECK(cudaGetLastError());
+  }
+  return ONECAT_OK;
+}
+
+OnecatStatus hier_pf_peers(OnecatComm comm, int32_t* q, int32_t* x, int32_t* y) {
+  if (!comm || !comm->p2p_group || !q || !x || !y) return ONECAT_ERR_UNSUPPORTED;
+  const HierGatherState& h = comm->p2p_group->hgather;
+  if (h.mode == HierGatherMode::OFF || comm->p2p_group->world_size != 4 || comm->rank < 0 ||
+      comm->rank > 3) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  const HierGatherArgs& a = h.args[comm->rank][kHgClassPfPair];
+  *q = a.rank_q;
+  *x = a.rank_x;
+  *y = a.rank_y;
+  return ONECAT_OK;
+}
+
 void preload_comm_hier_gather_module() {
   cudaFuncAttributes attr{};
   (void)cudaFuncGetAttributes(&attr, p2p_hier_gather_kernel<false>);
   (void)cudaFuncGetAttributes(&attr, p2p_hier_gather_kernel<true>);
+  (void)cudaFuncGetAttributes(&attr, p2p_hier_pf_kernel<false>);
+  (void)cudaFuncGetAttributes(&attr, p2p_hier_pf_kernel<true>);
 }
 
 // Harness/test hook: calls counted by block 0 of class `cls` on `comm`'s rank
@@ -706,4 +843,28 @@ extern "C" OnecatStatus onecat_comm_hier_gather_status(OnecatComm comm, int32_t*
   *out_position = h.pos[comm->rank];
   *out_aborted = *reinterpret_cast<volatile const uint32_t*>(h.abort_host);
   return ONECAT_OK;
+}
+
+extern "C" OnecatStatus onecat_comm_hier_pf_exchange(OnecatComm comm, const void* send_buf,
+                                                     void* recv_buf, size_t slice_bytes,
+                                                     size_t stride_bytes, int32_t cross,
+                                                     OnecatStream stream) {
+  if (!comm || comm->backend != onecat::comm::CommBackend::LOCAL_P2P) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::hier_pf_exchange(comm, send_buf, recv_buf, slice_bytes, stride_bytes,
+                                        cross != 0, stream);
+}
+
+extern "C" OnecatStatus onecat_comm_hier_pf_peers(OnecatComm comm, int32_t* out_q,
+                                                  int32_t* out_x, int32_t* out_y) {
+  if (!out_q || !out_x || !out_y) {
+    onecat::detail::set_last_error("onecat_comm_hier_pf_peers: null argument");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *out_q = *out_x = *out_y = -1;
+  if (!comm || comm->backend != onecat::comm::CommBackend::LOCAL_P2P) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return onecat::comm::hier_pf_peers(comm, out_q, out_x, out_y);
 }

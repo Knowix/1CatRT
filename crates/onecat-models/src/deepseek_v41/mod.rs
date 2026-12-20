@@ -14,6 +14,7 @@
 //   - Rank-0 IB NCCL PP4 boundary transfer + local NVLink P2P broadcast (supports both 8,12,12,8
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
+mod dcp_o_exchange;
 pub mod dense_fmt;
 mod dense_gemv;
 mod diag_capture;
