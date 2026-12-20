@@ -31,6 +31,7 @@ mod engram_peer;
 mod exl3_dense;
 mod forward;
 mod init;
+mod localidx;
 mod localkv;
 mod localkv_plan;
 mod mla;
@@ -239,6 +240,7 @@ pub struct DeepseekV41Rank {
     d_dcp_o_lse_send: DeviceBuffer, // [dcp_size * dcp_slot_bytes]
     d_dcp_o_lse_recv: DeviceBuffer, // [dcp_size * dcp_size * dcp_slot_bytes]
     localkv: localkv::LocalKv, // W13 lever 3 prefill shadow (ONECAT_PREFILL_LOCALKV, default off)
+    localidx: localidx::LocalIdx, // W13 #5 index-key shadow (ONECAT_PREFILL_LOCALIDX, default off)
     d_router_logits: DeviceBuffer, // [max_tokens, 384] FP32
     d_expert_ids: DeviceBuffer, // [max_tokens, 6] INT32
     d_expert_weights: DeviceBuffer, // [max_tokens, 6] FP32

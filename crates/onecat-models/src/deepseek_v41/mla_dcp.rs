@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.3.0 — DeepSeek-V4.1 DCP-Sharded INT8 MLA Indexer (Mode A / Layer-20 Pruning Mode B)
 // and DCP-Sharded FP16 Window Ring + INT8 Group-64 MLA Attention + LSE/InvRoPE Combine.
+// onecat-loc-exempt: one DCP indexer/attention chunk loop (score, top-k, pair exchange, merge); see tools/v2/loc_allowlist.txt
 
 use std::ptr;
 
@@ -84,6 +85,8 @@ impl DeepseekV41Rank {
         let use_cand_prune = cand_prune_active && dsv41_uses_cand_pruning(layer.global_id);
         let is_cand_source = cand_prune_active && layer.global_id == DSV41_CAND_SOURCE_LAYER;
         let dcp = self.dcp_size.max(1);
+        // W13 #5 (ONECAT_PREFILL_LOCALIDX): pair all_gathers become local launches on the index-key shadow.
+        let local_idx = dcp == 4 && self.localidx_on(comm, layer, cand_prune_active);
         let total_idx_heads = self.local_idx_heads * (dcp as i32);
 
         let active_score_stride = if use_cand_prune {
@@ -299,122 +302,123 @@ impl DeepseekV41Rank {
             let reuse_owned = !use_cand_prune && (*mode_a_compacted || row_start > 0);
             let q_layout_flags = q_is_ag | if reuse_owned { 0x10 } else { 0 };
 
-            ops_mla::attn_mla_index_score_int8_dcp(
-                sess,
-                &OnecatMlaIndexInt8Desc {
-                    q_idx_fp16: q_for_score.as_ptr(),
-                    k_idx_cache_i8: self.k_idx_i8[idx.idx_cache_slot].as_ptr(),
-                    k_idx_scales_fp32: DevicePtr::from_buf(&self.k_idx_scales[idx.idx_cache_slot])
-                        .as_typed_ptr::<f32>(),
-                    q_weights_fp32: w_for_score.as_typed_ptr::<f32>(),
-                    block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
-                        .as_typed_ptr::<i32>(),
-                    token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
-                    positions: pos_ptr.as_typed_ptr::<i32>(),
-                    cand_blocks: cand_ptr,
-                    out_scores_fp16: sc_dst.as_mut_ptr(),
-                    out_blk_max_fp16: if emit_blk_max {
-                        bm_dst.as_mut_ptr()
-                    } else {
-                        ptr::null_mut()
-                    },
-                    out_owned_lb: if use_cand_prune {
-                        ptr::null_mut()
-                    } else {
-                        DeviceMutPtr::from_buf(&self.d_idx_owned_lb).as_typed_mut_ptr::<i32>()
-                    },
-                    out_owned_counts: if use_cand_prune {
-                        ptr::null_mut()
-                    } else {
-                        DeviceMutPtr::from_buf(&self.d_idx_owned_counts).as_typed_mut_ptr::<i32>()
-                    },
-                    num_seqs,
-                    num_rows: rows as i32,
-                    idx_heads: total_idx_heads,
-                    page_size_comp,
-                    max_blocks_per_seq,
-                    max_owned_blocks: if use_cand_prune {
-                        0
-                    } else {
-                        max_blocks_per_seq
-                    },
-                    ratio,
-                    max_comp_len,
-                    score_stride: active_score_stride as i32,
-                    num_cand_blocks: if use_cand_prune {
-                        DSV41_CAND_TOPK_BLOCKS
-                    } else {
-                        0
-                    },
-                    dcp_size: dcp as i32,
-                    dcp_rank: self.dcp_rank as i32,
-                    virtual_dummy_block: self.dummy_kv_block,
-                    phys_dummy_block: self.phys_dummy_kv_block,
-                    q_is_ag_layout: q_layout_flags,
+            let score_desc = OnecatMlaIndexInt8Desc {
+                q_idx_fp16: q_for_score.as_ptr(),
+                k_idx_cache_i8: self.k_idx_i8[idx.idx_cache_slot].as_ptr(),
+                k_idx_scales_fp32: DevicePtr::from_buf(&self.k_idx_scales[idx.idx_cache_slot])
+                    .as_typed_ptr::<f32>(),
+                q_weights_fp32: w_for_score.as_typed_ptr::<f32>(),
+                block_table: DevicePtr::from_buf(&self.step_io.d_block_table).as_typed_ptr::<i32>(),
+                token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
+                positions: pos_ptr.as_typed_ptr::<i32>(),
+                cand_blocks: cand_ptr,
+                out_scores_fp16: sc_dst.as_mut_ptr(),
+                out_blk_max_fp16: if emit_blk_max {
+                    bm_dst.as_mut_ptr()
+                } else {
+                    ptr::null_mut()
                 },
-                stream,
-            )?;
+                out_owned_lb: if use_cand_prune {
+                    ptr::null_mut()
+                } else {
+                    DeviceMutPtr::from_buf(&self.d_idx_owned_lb).as_typed_mut_ptr::<i32>()
+                },
+                out_owned_counts: if use_cand_prune {
+                    ptr::null_mut()
+                } else {
+                    DeviceMutPtr::from_buf(&self.d_idx_owned_counts).as_typed_mut_ptr::<i32>()
+                },
+                num_seqs,
+                num_rows: rows as i32,
+                idx_heads: total_idx_heads,
+                page_size_comp,
+                max_blocks_per_seq,
+                max_owned_blocks: if use_cand_prune {
+                    0
+                } else {
+                    max_blocks_per_seq
+                },
+                ratio,
+                max_comp_len,
+                score_stride: active_score_stride as i32,
+                num_cand_blocks: if use_cand_prune {
+                    DSV41_CAND_TOPK_BLOCKS
+                } else {
+                    0
+                },
+                dcp_size: dcp as i32,
+                dcp_rank: self.dcp_rank as i32,
+                virtual_dummy_block: self.dummy_kv_block,
+                phys_dummy_block: self.phys_dummy_kv_block,
+                q_is_ag_layout: q_layout_flags,
+            };
+            ops_mla::attn_mla_index_score_int8_dcp(sess, &score_desc, stream)?;
             if !use_cand_prune {
                 *mode_a_compacted = true;
             }
 
             // Token Top-512 selection (local radix + NVLink AllGather + exact merge when DCP > 1).
-            ops_mla::attn_mla_index_topk_local(
-                &OnecatMlaTopkLocalDesc {
-                    scores_fp16: sc_src.as_ptr(),
-                    token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
-                    positions: pos_ptr.as_typed_ptr::<i32>(),
-                    owned_lb: if use_cand_prune {
-                        ptr::null()
-                    } else {
-                        DevicePtr::from_buf(&self.d_idx_owned_lb).as_typed_ptr::<i32>()
-                    },
-                    owned_counts: if use_cand_prune {
-                        ptr::null()
-                    } else {
-                        DevicePtr::from_buf(&self.d_idx_owned_counts).as_typed_ptr::<i32>()
-                    },
-                    cand_blocks: cand_ptr,
-                    out_topk_i32: if dcp > 1 {
-                        ptr::null_mut()
-                    } else {
-                        tk_out.as_typed_mut_ptr::<i32>()
-                    },
-                    out_pairs_u64: if dcp > 1 {
-                        pl_dst.as_typed_mut_ptr::<u64>()
-                    } else {
-                        ptr::null_mut()
-                    },
-                    num_rows: rows as i32,
-                    score_stride: active_score_stride as i32,
-                    max_owned_blocks: if use_cand_prune {
-                        0
-                    } else {
-                        max_blocks_per_seq
-                    },
-                    page_size_comp,
-                    ratio,
-                    elem_group_size: 1,
-                    flags: self.idx_topk_flags,
-                    num_cand_blocks: if use_cand_prune {
-                        DSV41_CAND_TOPK_BLOCKS
-                    } else {
-                        0
-                    },
-                    topk: self.idx_topk,
+            let tk_desc = OnecatMlaTopkLocalDesc {
+                scores_fp16: sc_src.as_ptr(),
+                token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
+                positions: pos_ptr.as_typed_ptr::<i32>(),
+                owned_lb: if use_cand_prune {
+                    ptr::null()
+                } else {
+                    DevicePtr::from_buf(&self.d_idx_owned_lb).as_typed_ptr::<i32>()
                 },
-                stream,
-            )?;
+                owned_counts: if use_cand_prune {
+                    ptr::null()
+                } else {
+                    DevicePtr::from_buf(&self.d_idx_owned_counts).as_typed_ptr::<i32>()
+                },
+                cand_blocks: cand_ptr,
+                out_topk_i32: if dcp > 1 {
+                    ptr::null_mut()
+                } else {
+                    tk_out.as_typed_mut_ptr::<i32>()
+                },
+                out_pairs_u64: if dcp > 1 {
+                    pl_dst.as_typed_mut_ptr::<u64>()
+                } else {
+                    ptr::null_mut()
+                },
+                num_rows: rows as i32,
+                score_stride: active_score_stride as i32,
+                max_owned_blocks: if use_cand_prune {
+                    0
+                } else {
+                    max_blocks_per_seq
+                },
+                page_size_comp,
+                ratio,
+                elem_group_size: 1,
+                flags: self.idx_topk_flags,
+                num_cand_blocks: if use_cand_prune {
+                    DSV41_CAND_TOPK_BLOCKS
+                } else {
+                    0
+                },
+                topk: self.idx_topk,
+            };
+            ops_mla::attn_mla_index_topk_local(&tk_desc, stream)?;
             if dcp > 1 {
-                let tp_comm = require_comm(comm, "DCP MLA indexer topk pairs all_gather")?;
-                ops_comm::all_gather(
-                    tp_comm,
-                    pl_src,
-                    pa_dst,
-                    rows * (self.idx_topk as usize) * 8,
-                    OnecatDtype::ONECAT_DTYPE_UINT8,
-                    stream,
-                )?;
+                if local_idx {
+                    let (sd, cs) = (&score_desc, idx.idx_cache_slot);
+                    self.localidx_token_pairs(
+                        sess, sd, &tk_desc, cs, pl_src, pa_dst, rows, stream,
+                    )?;
+                } else {
+                    let tp_comm = require_comm(comm, "DCP MLA indexer topk pairs all_gather")?;
+                    ops_comm::all_gather(
+                        tp_comm,
+                        pl_src,
+                        pa_dst,
+                        rows * (self.idx_topk as usize) * 8,
+                        OnecatDtype::ONECAT_DTYPE_UINT8,
+                        stream,
+                    )?;
+                }
                 ops_mla::attn_mla_index_topk_merge(
                     &OnecatMlaTopkMergeDesc {
                         gathered_pairs_u64: pa_src.as_typed_ptr::<u64>(),
@@ -435,47 +439,52 @@ impl DeepseekV41Rank {
                     row_start * (DSV41_CAND_TOPK_BLOCKS as usize) * 4,
                 );
                 let blk_stride = (active_score_stride / 8).max(1) as i32;
-                ops_mla::attn_mla_index_topk_local(
-                    &OnecatMlaTopkLocalDesc {
-                        scores_fp16: bm_src.as_ptr(),
-                        token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
-                        positions: pos_ptr.as_typed_ptr::<i32>(),
-                        owned_lb: DevicePtr::from_buf(&self.d_idx_owned_lb).as_typed_ptr::<i32>(),
-                        owned_counts: DevicePtr::from_buf(&self.d_idx_owned_counts)
-                            .as_typed_ptr::<i32>(),
-                        cand_blocks: ptr::null(),
-                        out_topk_i32: if dcp > 1 {
-                            ptr::null_mut()
-                        } else {
-                            cand_out.as_typed_mut_ptr::<i32>()
-                        },
-                        out_pairs_u64: if dcp > 1 {
-                            pl_dst.as_typed_mut_ptr::<u64>()
-                        } else {
-                            ptr::null_mut()
-                        },
-                        num_rows: rows as i32,
-                        score_stride: blk_stride,
-                        max_owned_blocks: max_blocks_per_seq,
-                        page_size_comp,
-                        ratio,
-                        elem_group_size: 8,
-                        flags: self.idx_topk_flags,
-                        num_cand_blocks: 0,
-                        topk: DSV41_CAND_TOPK_BLOCKS,
+                let bk_desc = OnecatMlaTopkLocalDesc {
+                    scores_fp16: bm_src.as_ptr(),
+                    token_to_seq: t2s_ptr.as_typed_ptr::<i32>(),
+                    positions: pos_ptr.as_typed_ptr::<i32>(),
+                    owned_lb: DevicePtr::from_buf(&self.d_idx_owned_lb).as_typed_ptr::<i32>(),
+                    owned_counts: DevicePtr::from_buf(&self.d_idx_owned_counts)
+                        .as_typed_ptr::<i32>(),
+                    cand_blocks: ptr::null(),
+                    out_topk_i32: if dcp > 1 {
+                        ptr::null_mut()
+                    } else {
+                        cand_out.as_typed_mut_ptr::<i32>()
                     },
-                    stream,
-                )?;
+                    out_pairs_u64: if dcp > 1 {
+                        pl_dst.as_typed_mut_ptr::<u64>()
+                    } else {
+                        ptr::null_mut()
+                    },
+                    num_rows: rows as i32,
+                    score_stride: blk_stride,
+                    max_owned_blocks: max_blocks_per_seq,
+                    page_size_comp,
+                    ratio,
+                    elem_group_size: 8,
+                    flags: self.idx_topk_flags,
+                    num_cand_blocks: 0,
+                    topk: DSV41_CAND_TOPK_BLOCKS,
+                };
+                if dcp > 1 && local_idx {
+                    let (sd, cs) = (&score_desc, idx.idx_cache_slot);
+                    self.localidx_cand_pairs(sess, sd, &bk_desc, cs, pa_dst, rows, stream)?;
+                } else {
+                    ops_mla::attn_mla_index_topk_local(&bk_desc, stream)?;
+                }
                 if dcp > 1 {
-                    let tp_comm = require_comm(comm, "DCP Layer-20 cand_blocks all_gather")?;
-                    ops_comm::all_gather(
-                        tp_comm,
-                        pl_src,
-                        pa_dst,
-                        rows * (DSV41_CAND_TOPK_BLOCKS as usize) * 8,
-                        OnecatDtype::ONECAT_DTYPE_UINT8,
-                        stream,
-                    )?;
+                    if !local_idx {
+                        let tp_comm = require_comm(comm, "DCP Layer-20 cand_blocks all_gather")?;
+                        ops_comm::all_gather(
+                            tp_comm,
+                            pl_src,
+                            pa_dst,
+                            rows * (DSV41_CAND_TOPK_BLOCKS as usize) * 8,
+                            OnecatDtype::ONECAT_DTYPE_UINT8,
+                            stream,
+                        )?;
+                    }
                     ops_mla::attn_mla_index_topk_merge(
                         &OnecatMlaTopkMergeDesc {
                             gathered_pairs_u64: pa_src.as_typed_ptr::<u64>(),

@@ -31,7 +31,7 @@ use super::types::{
     DSV41_DCP_CHUNK_ROWS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
 };
 
-struct StepPlan {
+pub(super) struct StepPlan {
     next: Track,
     num_tokens: i32,
     max_q_len: i32,
@@ -39,18 +39,18 @@ struct StepPlan {
 
 /// Per-rank lever-3 state. `on == false` (the default) allocates nothing and changes nothing.
 pub(super) struct LocalKv {
-    on: bool,
+    pub(super) on: bool,
     group: bool, // ONECAT_PREFILL_LOCALKV_GROUP (lever 3.1, default off)
     rank: usize,
     mib: usize,
-    cap_blocks: usize,
+    pub(super) cap_blocks: usize,
     shadow_i8: Vec<DeviceBuffer>, // per comp cache slot: [cap_blocks + 1, comp_bs, 512] INT8
     shadow_sc: Vec<DeviceBuffer>, // per comp cache slot: [cap_blocks + 1, comp_bs, 8] FP32
-    d_table: Option<DeviceBuffer>, // [max_blocks_per_seq_cap] INT32 remapped row
+    pub(super) d_table: Option<DeviceBuffer>, // [max_blocks_per_seq_cap] INT32 remapped row
     h_table: Vec<i32>,
     track: Option<Track>,
     pending: Option<StepPlan>,
-    active: Option<StepPlan>,
+    pub(super) active: Option<StepPlan>,
     last_fallback: Option<&'static str>,
     used_steps: u64,
     fallback_steps: u64,
