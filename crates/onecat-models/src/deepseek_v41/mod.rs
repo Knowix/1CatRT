@@ -32,6 +32,7 @@ mod engram_peer;
 mod exl3_dense;
 mod forward;
 mod init;
+mod layer_probe;
 mod localkv;
 mod localkv_plan;
 mod mla;
