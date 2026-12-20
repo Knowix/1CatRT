@@ -394,6 +394,9 @@ impl DeepseekV41Rank {
             .is_some_and(|s| s.cfg.mode == SpecMode::Dspark)
         {
             self.load_dspark_exl3(sess)?;
+            if self.spec.as_ref().is_some_and(|s| s.window.cfg.conf) {
+                self.dspark_enable_conf(sess)?;
+            }
         }
         Ok(())
     }

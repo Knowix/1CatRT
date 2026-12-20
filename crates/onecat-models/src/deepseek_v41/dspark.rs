@@ -412,7 +412,11 @@ impl DeepseekV41Rank {
         // TP4 top-1 exchange (replaces 20 kernel launches + 5x 2-RTT AllGathers!).
         let p2p_ll = self.lm_head.p2p_ll_handle();
         let steps_i32 = steps as i32;
-        if self.tp_size == 1 || (p2p_ll.is_some() && !dspark.markov_force_gather) {
+        // The persistent fast path has no probability output: ONECAT_DSV41_SPEC_CONF uses the
+        // per-step path below.
+        if dspark.conf_buf.is_none()
+            && (self.tp_size == 1 || (p2p_ll.is_some() && !dspark.markov_force_gather))
+        {
             let p2p_raw = if self.tp_size > 1 {
                 p2p_ll.map_or(ptr::null_mut(), P2pLlHandle::raw)
             } else {
@@ -438,6 +442,8 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+        } else if dspark.conf_buf.is_some() {
+            self.run_dspark_markov_conf(tp_comm, batch_size, steps_i32, ws_ptr, ws_bytes, stream)?;
         } else {
             for step in 0..steps_i32 {
                 ops_spec::spec_markov_step_local_argmax_bf16(

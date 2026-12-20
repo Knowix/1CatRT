@@ -8024,6 +8024,15 @@ unsafe extern "C" {
         desc: *const OnecatSpecMarkovDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_spec_markov_step_local_argmax_lse_bf16(
+        desc: *const OnecatSpecMarkovDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_spec_markov_pick_global_argmax_conf(
+        desc: *const OnecatSpecMarkovDesc,
+        conf_out: *mut f32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_spec_markov_multi_step_bf16(
         desc: *const OnecatSpecMarkovDesc,
         stream: OnecatStream,
