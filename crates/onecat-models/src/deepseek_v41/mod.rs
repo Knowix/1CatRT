@@ -78,6 +78,8 @@ mod exl3_gpu_check;
 #[cfg(test)]
 mod localkv_tests;
 #[cfg(test)]
+mod overlap_gpu_check;
+#[cfg(test)]
 mod tests;
 
 use std::sync::{Arc, Mutex};
