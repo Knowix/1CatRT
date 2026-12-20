@@ -24,6 +24,7 @@ use super::engram_full::alloc_engram_full;
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::engram_late::EngramLateRank;
 use super::exl3_dense::for_each_exl3_dense_fp16;
+use super::localidx::LocalIdx;
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_PRUNE_MIN_COMP,
     DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
@@ -772,6 +773,18 @@ impl DeepseekV41Rank {
             max_blocks_per_seq_cap,
             stream,
         )?;
+        let (lb_b, cnt_b) = (d_idx_owned_lb.len(), d_idx_owned_counts.len());
+        let localidx = LocalIdx::init(
+            sess,
+            &localkv,
+            &comp_cache_ratios,
+            block_size,
+            dcp_size,
+            dcp_rank,
+            lb_b,
+            cnt_b,
+            stream,
+        )?;
         let pre_ring_info = device_query(sess.device_id())?;
         // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
         // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
@@ -1041,6 +1054,7 @@ impl DeepseekV41Rank {
             d_dcp_o_lse_send,
             d_dcp_o_lse_recv,
             localkv,
+            localidx,
             d_router_logits,
             d_expert_ids,
             d_expert_weights,

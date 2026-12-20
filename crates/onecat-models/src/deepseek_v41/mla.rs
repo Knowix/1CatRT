@@ -203,6 +203,13 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+            self.localidx_shadow_write(
+                idx.idx_cache_slot,
+                layer.ratio,
+                num_tokens,
+                max_blocks_per_seq,
+                stream,
+            )?;
         }
 
         // Rotate compressed latent at `pos - (ratio-1)` and write per-64-group INT8 into DCP cache.
