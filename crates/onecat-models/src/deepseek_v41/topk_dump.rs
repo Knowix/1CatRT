@@ -203,9 +203,7 @@ struct State {
     full: bool,
 }
 
-// SAFETY: the pinned buffer and the event are only touched under the mutex.
-unsafe impl Send for State {}
-
+// `State` is `Send` with no unsafe here: `PinnedBuf<i32>` and `Event` (both from onecat_ops) are `Send`.
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn open_new(path: &Path) -> Result<File> {
