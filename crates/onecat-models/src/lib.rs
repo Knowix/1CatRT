@@ -490,6 +490,12 @@ pub trait ModelRunner: Send {
         bail!("MTP sync forward not supported by this model runner")
     }
 
+    /// `true` when [`Self::draft_prefix_sync`] keeps a drafter copy per prefix snapshot. Such a copy
+    /// is made only on prefill steps, so W25 answer snapshots (saved on decode steps) are refused.
+    fn keeps_draft_prefix_state(&self) -> bool {
+        false
+    }
+
     /// Restore before and snapshot after the draft consumes the target's prefill taps.
     fn draft_prefix_sync(
         &self,

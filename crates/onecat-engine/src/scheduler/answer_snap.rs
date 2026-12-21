@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! W25 answer snapshots (`ONECAT_ANSWER_SNAPSHOT_EVERY=<n>`, off by default).
 //!
+//! Switch: unset, empty or `0` = off; `n` = a positive multiple of the KV block size. Any other
+//! value stops the engine at start, which also logs the state once. Refused at rank start, too,
+//! for a model runner whose drafter keeps its own copy per prefix snapshot (Qwen4 + DFlash-2 ring):
+//! that copy is only made on prefill steps, so a restore from an answer snapshot would hand the
+//! drafter stale state.
+//!
 //! On models with recurrent prefix state, today only prompt reading saves state snapshots, so the
 //! next turn of a chat reads the whole previous answer again. With the switch on, a plain 1-token
 //! decode step whose sequence length reaches a multiple of `n` (a multiple of the KV block size)
@@ -44,31 +50,70 @@ pub(super) fn think_end_token() -> Option<i32> {
 /// Env switch: snapshot every `n` answer tokens (`n` a positive multiple of the KV block size).
 pub(crate) const ANSWER_SNAPSHOT_EVERY_ENV: &str = "ONECAT_ANSWER_SNAPSHOT_EVERY";
 
-/// Parses the switch value: unset, empty, `0`, not a number, or not a multiple of `block_size`
-/// -> `0` (off).
-pub(super) fn every_from_value(value: Option<&str>, block_size: usize) -> usize {
-    let Some(n) = value.and_then(|v| v.trim().parse::<usize>().ok()) else {
-        return 0;
+/// Strict parse: unset, empty or `0` = off; a positive multiple of `block_size` written as plain
+/// decimal digits (no sign, spaces or leading zeros) = on; anything else is refused.
+pub(super) fn parse_every(value: Option<&str>, block_size: usize) -> Result<usize, String> {
+    let v = match value {
+        None | Some("") | Some("0") => return Ok(0),
+        Some(v) => v,
     };
-    if n == 0 || block_size == 0 || !n.is_multiple_of(block_size) {
-        if n != 0 {
-            tracing::warn!(
-                value = n,
-                block_size,
-                "{ANSWER_SNAPSHOT_EVERY_ENV} must be a multiple of the KV block size; answer snapshots stay off"
-            );
+    match v.parse::<usize>() {
+        Ok(n) if n > 0 && v == n.to_string() && block_size > 0 && n.is_multiple_of(block_size) => {
+            Ok(n)
         }
-        return 0;
+        _ => Err(format!(
+            "{ANSWER_SNAPSHOT_EVERY_ENV}={v:?}: expected unset, empty, 0 or a positive multiple of the KV block size ({block_size})"
+        )),
     }
-    n
 }
 
-/// Reads [`ANSWER_SNAPSHOT_EVERY_ENV`] for a pool with `block_size` tokens per block.
+/// The switch as read from the environment (a value that is not valid Unicode is refused).
+fn every_from_env_checked(block_size: usize) -> Result<usize, String> {
+    match std::env::var(ANSWER_SNAPSHOT_EVERY_ENV) {
+        Ok(v) => parse_every(Some(&v), block_size),
+        Err(std::env::VarError::NotPresent) => Ok(0),
+        Err(std::env::VarError::NotUnicode(v)) => Err(format!(
+            "{ANSWER_SNAPSHOT_EVERY_ENV}={v:?}: expected unset, empty, 0 or a positive multiple of the KV block size ({block_size})"
+        )),
+    }
+}
+
+/// Reads [`ANSWER_SNAPSHOT_EVERY_ENV`] at scheduler build. A refused value never gets here (the
+/// engine stops at start, [`answer_snapshot_every_at_start`]); anywhere else it counts as off.
 pub(super) fn every_from_env(block_size: usize) -> usize {
-    every_from_value(
-        std::env::var(ANSWER_SNAPSHOT_EVERY_ENV).ok().as_deref(),
-        block_size,
-    )
+    every_from_env_checked(block_size).unwrap_or(0)
+}
+
+/// Engine start: refuses a wrong value (the engine does not start) and logs the state once.
+pub fn answer_snapshot_every_at_start(block_size: usize) -> anyhow::Result<usize> {
+    let every = every_from_env_checked(block_size).map_err(anyhow::Error::msg)?;
+    tracing::info!(
+        answer_snapshot_every = every,
+        "answer snapshots inside the answer ({ANSWER_SNAPSHOT_EVERY_ENV}, 0 = off)"
+    );
+    Ok(every)
+}
+
+/// The refusal rule for drafters with their own state per prefix snapshot (CP-43 R3). An answer
+/// snapshot is saved on a plain decode step, where no drafter copy is made, so a chat restored
+/// from it would draft from a stale drafter state. Pure: no environment access.
+pub(super) fn drafter_refusal(every: usize, keeps_draft_prefix_state: bool) -> Result<(), String> {
+    if every > 0 && keeps_draft_prefix_state {
+        return Err(format!(
+            "{ANSWER_SNAPSHOT_EVERY_ENV}={every}: answer snapshots are not supported with a drafter that keeps its own copy per prefix snapshot (here: the DFlash-2 ring). An answer snapshot is saved on a plain decode step, where that copy is not made, so a chat restored from it would draft from stale state. Unset {ANSWER_SNAPSHOT_EVERY_ENV} or run without that drafter."
+        ));
+    }
+    Ok(())
+}
+
+/// Rank start, right after the model runner is built: refuses the switch for a runner whose
+/// drafter keeps a copy per prefix snapshot (`ModelRunner::keeps_draft_prefix_state`).
+pub fn check_answer_snapshot_drafter(
+    block_size: usize,
+    keeps_draft_prefix_state: bool,
+) -> anyhow::Result<()> {
+    let every = every_from_env_checked(block_size).map_err(anyhow::Error::msg)?;
+    drafter_refusal(every, keeps_draft_prefix_state).map_err(anyhow::Error::msg)
 }
 
 /// Per running sequence answer-snapshot bookkeeping.

@@ -10,7 +10,10 @@ use tokio::sync::mpsc;
 use super::super::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use super::super::vision_prefix::last_block_hash_for_prefix;
 use super::super::{ContinuousScheduler, ScheduledWork};
-use super::{AnswerParent, SeqAnswerSnap, chain_answer_snapshot, every_from_value};
+use super::{
+    ANSWER_SNAPSHOT_EVERY_ENV, AnswerParent, SeqAnswerSnap, answer_snapshot_every_at_start,
+    chain_answer_snapshot, check_answer_snapshot_drafter, drafter_refusal, parse_every,
+};
 use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
 const BS: usize = 16;
@@ -171,15 +174,62 @@ fn hash_of(tokens: &[i32]) -> u64 {
 }
 
 #[test]
-fn switch_value_parsing() {
-    assert_eq!(every_from_value(None, BS), 0);
-    assert_eq!(every_from_value(Some(""), BS), 0);
-    assert_eq!(every_from_value(Some("0"), BS), 0);
-    assert_eq!(every_from_value(Some("abc"), BS), 0);
-    assert_eq!(every_from_value(Some("24"), BS), 0, "not a block multiple");
-    assert_eq!(every_from_value(Some("-16"), BS), 0);
-    assert_eq!(every_from_value(Some("64"), BS), 64);
-    assert_eq!(every_from_value(Some(" 32 "), BS), 32);
+fn switch_parse_is_strict() {
+    for v in [None, Some(""), Some("0")] {
+        assert_eq!(parse_every(v, BS), Ok(0), "{v:?}");
+    }
+    assert_eq!(parse_every(Some("16"), BS), Ok(16));
+    assert_eq!(parse_every(Some("64"), BS), Ok(64));
+    assert_eq!(parse_every(Some("8192"), BS), Ok(8192));
+    for v in [
+        "24", "8", "-16", "+64", " 32 ", "32 ", "064", "00", "abc", "1e3", "64k", "true", "on",
+    ] {
+        let err = parse_every(Some(v), BS).expect_err(v);
+        assert!(err.starts_with(ANSWER_SNAPSHOT_EVERY_ENV), "{err}");
+        assert!(err.contains(&format!("{v:?}")), "{err}");
+    }
+    assert!(parse_every(Some("64"), 0).is_err(), "no block size: refuse");
+}
+
+#[test]
+fn drafter_with_its_own_snapshot_copy_is_refused_only_when_the_switch_is_on() {
+    assert_eq!(drafter_refusal(0, false), Ok(()));
+    assert_eq!(
+        drafter_refusal(0, true),
+        Ok(()),
+        "switch off: any drafter is fine"
+    );
+    assert_eq!(
+        drafter_refusal(64, false),
+        Ok(()),
+        "DeepSeek-V4.1: no drafter copy"
+    );
+    let err = drafter_refusal(64, true).unwrap_err();
+    assert!(
+        err.starts_with(&format!("{ANSWER_SNAPSHOT_EVERY_ENV}=64")),
+        "{err}"
+    );
+    assert!(err.contains("DFlash-2") && err.contains("stale"), "{err}");
+}
+
+/// The start checks read the real environment, so they agree with the pure rules for whatever
+/// the test run sets: unset -> off, `64` -> on, a wrong value -> refused by both checks.
+#[test]
+fn start_checks_follow_the_strict_parse_of_the_environment() {
+    let raw = std::env::var(ANSWER_SNAPSHOT_EVERY_ENV).ok();
+    let expect = parse_every(raw.as_deref(), BS);
+    let got = answer_snapshot_every_at_start(BS).map_err(|e| e.to_string());
+    assert_eq!(got, expect);
+    let keeps = check_answer_snapshot_drafter(BS, true).map_err(|e| e.to_string());
+    let free = check_answer_snapshot_drafter(BS, false).map_err(|e| e.to_string());
+    match expect {
+        Ok(0) => assert!(keeps.is_ok() && free.is_ok()),
+        Ok(n) => {
+            assert_eq!(keeps, drafter_refusal(n, true));
+            assert!(free.is_ok());
+        }
+        Err(e) => assert!(keeps == Err(e.clone()) && free == Err(e)),
+    }
 }
 
 #[test]

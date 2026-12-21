@@ -5,7 +5,9 @@
 
 mod adaptive_spec;
 mod answer_snap;
-pub use answer_snap::set_answer_snapshot_think_end;
+pub use answer_snap::{
+    answer_snapshot_every_at_start, check_answer_snapshot_drafter, set_answer_snapshot_think_end,
+};
 mod batch;
 mod commit;
 mod detokenizer;

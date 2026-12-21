@@ -536,6 +536,8 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             ctx.plan.block_size,
         );
         let runner = build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
+        let keeps_draft_state = runner.keeps_draft_prefix_state();
+        crate::scheduler::check_answer_snapshot_drafter(ctx.plan.block_size, keeps_draft_state)?;
         // Different ranks may downsize the draft batch differently. Capture exactly the same
         // set of graphs on every rank or a larger rank can deadlock at its next barrier.
         ctx.spec_batch_limit.fetch_min(
