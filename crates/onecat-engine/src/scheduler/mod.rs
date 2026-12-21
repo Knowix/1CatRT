@@ -1370,5 +1370,9 @@ mod prompt_skip_tests;
 mod prefix_state_gate_tests;
 
 #[cfg(test)]
+#[path = "prefill_sim_tests.rs"]
+mod prefill_sim_tests;
+
+#[cfg(test)]
 #[path = "prefill_order_tests.rs"]
 mod prefill_order_tests;

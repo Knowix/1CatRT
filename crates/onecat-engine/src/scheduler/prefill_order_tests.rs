@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1CatRT optb/w20-prefill-share — cancel, pause (KV push-out), re-admission and limits of the W20 switches.
 
+use std::collections::HashSet;
+
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use tokio::sync::mpsc;
 
@@ -374,4 +376,87 @@ fn switches_do_nothing_on_pipeline_stages() {
     run(&mut s);
     assert!(s.shared_waits.is_empty() && s.running_count() == 2);
     assert!(s.short_first_prefill_order().is_none() && !s.prefill_step_closed(1));
+}
+
+/// Little KV, random arrivals, cancels, push-outs and aborted steps, every mix of switches, with and
+/// without the host tier: every request that is not cancelled ends, and nothing is left over.
+#[test]
+fn random_cancels_and_push_outs_never_block_or_leak() {
+    let (mut waits, mut pushed, mut aborted) = (0, 0u64, 0);
+    for seed in 0..120u64 {
+        let mut x = seed * 7_919 + 1;
+        let mut rnd = move |n: u64| {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) % n
+        };
+        let mut s = sched([700, 1_200, 40_000][rnd(3) as usize], 5)
+            .with_prefill_short_first([0, 1_024, 4_096][rnd(3) as usize])
+            .with_prefill_decode_share([0, 25, 60][rnd(3) as usize])
+            .with_prefill_one_prompt(rnd(2) == 1)
+            .with_prefill_shared_wait(rnd(4) > 0)
+            .with_prompt_skip_keep((rnd(2) == 1).then_some(0))
+            .with_prompt_skip_layered(rnd(2) == 1);
+        if rnd(3) == 0 {
+            s = s.with_hicache(1 << 24, 1 << 14);
+        }
+        let free = s.kv_blocks_free();
+        let mut live = HashMap::new();
+        let mut gone = HashSet::new();
+        let (mut id, mut steps) = (0u64, 0);
+        while id < 12 || s.has_work() {
+            if id < 12 && (rnd(6) == 0 || !s.has_work()) {
+                id += 1;
+                let shared = [0, 2_000, 5_000][rnd(3) as usize];
+                let own = 100 + rnd(4_000) as usize;
+                let (r, c) = req(id, shared, own, 1 + rnd(20) as usize);
+                live.insert(id, c);
+                s.enqueue(r);
+            }
+            if rnd(25) == 0 {
+                let v = 1 + rnd(id);
+                live[&v].cancel();
+                gone.insert(v);
+            }
+            if rnd(40) == 0 && s.running_count() > 0 {
+                let at = rnd(s.running_count() as u64) as usize;
+                s.preempt_running_at(at);
+                pushed += 1;
+            }
+            match s.schedule_next() {
+                Some(ScheduledWork::Standard(step)) => {
+                    if rnd(60) == 0 && !step.input.is_pure_decode {
+                        for m in &step.seqs {
+                            m.cancel.cancel();
+                        }
+                        s.commit_aborted_step(&step);
+                        aborted += 1;
+                    } else {
+                        s.commit_step_fast(&step, &vec![10; step.seqs.len()]);
+                        let d = step.input.is_pure_decode;
+                        s.observe_step_timing(d, 1 + rnd(if d { 60_000 } else { 2_000_000 }));
+                    }
+                }
+                Some(ScheduledWork::MtpRound(_)) => panic!("no drafting here"),
+                None => {
+                    s.reject_unadmittable_waiting();
+                }
+            }
+            waits += usize::from(!s.shared_waits.is_empty());
+            steps += 1;
+            assert!(
+                steps < 20_000,
+                "seed {seed}: stuck with {} waiting",
+                s.waiting_count()
+            );
+        }
+        assert!(s.shared_waits.is_empty(), "seed {seed}");
+        assert_eq!(s.free_gdn_slots.len(), 5, "seed {seed}: state slots");
+        assert_eq!(s.kv_blocks_free(), free, "seed {seed}: KV blocks");
+    }
+    assert!(
+        waits > 200 && pushed > 150 && aborted > 15,
+        "{waits} {pushed} {aborted}"
+    );
 }
