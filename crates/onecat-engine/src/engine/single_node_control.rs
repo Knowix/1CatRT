@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use onecat_models::StepInput;
 use onecat_models::blocks::{PoolingStrategy, pool_and_normalize};
+use onecat_models::deepseek_v41::spec_lookup_requested;
 use onecat_plan::SpecAccelPolicy;
 use tracing::{error, warn};
 
@@ -376,7 +377,8 @@ pub(super) fn apply_wake_reports(
         .unwrap_or(0);
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
-        a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
+        (a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active)
+            || spec_lookup_requested(sched_cfg.model_family)
     });
     *scheduler = sched_cfg
         .build(
@@ -451,6 +453,7 @@ pub(super) fn execute_embed_request(
                     max_q_len: chunk_len as i32,
                     max_kv_len: end as i32,
                     is_pure_decode: false,
+                    prompt_skip_upper: false,
                     mtp_shifted_tokens: Vec::new(),
                     mtp_seq_slots: Vec::new(),
                     mtp_produces_output: Vec::new(),

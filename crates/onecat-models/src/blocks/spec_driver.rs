@@ -154,6 +154,14 @@ impl NgramLookupDrafter {
         }
     }
 
+    /// Tokens seen so far on `slot` (prompt + accepted), at most `max_history_tokens`.
+    pub fn history(&self, slot: i32) -> &[i32] {
+        usize::try_from(slot)
+            .ok()
+            .and_then(|i| self.histories.get(i))
+            .map_or(&[], Vec::as_slice)
+    }
+
     /// Records prefill prompt chunks and newly sampled first token for sequences in `input`.
     pub fn observe_prefill(&mut self, input: &StepInput, sampled_tokens: &[i32]) {
         let num_seqs = input.num_seqs.max(0) as usize;
@@ -279,6 +287,7 @@ mod tests {
             max_q_len: 10,
             max_kv_len: 10,
             is_pure_decode: false,
+            prompt_skip_upper: false,
             mtp_shifted_tokens: vec![],
             mtp_seq_slots: vec![3],
             mtp_produces_output: vec![false],
