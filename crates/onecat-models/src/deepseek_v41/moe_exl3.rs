@@ -38,6 +38,7 @@ use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeExl3Desc, Oneca
 
 use super::DeepseekV41Rank;
 use super::types::DSV41_SWIGLU_LIMIT;
+use super::weight_block::{FNV_START, WeightBlocks, fnv1a};
 
 /// Host staging bound for the expert upload (pageable; flushed with a stream sync).
 pub(super) const EXL3_STAGING_BYTES: usize = 64 * 1024 * 1024;
@@ -182,6 +183,8 @@ struct DeviceSink<'a> {
     staged_bytes: usize,
     limit: usize,
     stream: OnecatStream,
+    /// Checksum of what went into each part (`ONECAT_DSV41_WEIGHT_BLOCK=check` only).
+    sums: Option<BTreeMap<PackPart, u64>>,
 }
 
 impl DeviceSink<'_> {
@@ -203,6 +206,10 @@ impl DeviceSink<'_> {
                 self.stream,
             )?;
             *off += bytes.len();
+            if let Some(sums) = self.sums.as_mut() {
+                let sum = sums.entry(p).or_insert(FNV_START);
+                *sum = fnv1a(*sum, &bytes);
+            }
         }
         // The staging vectors are dropped after this sync, so pageable copies are complete.
         ops_mem::stream_sync(self.stream)?;
@@ -233,6 +240,7 @@ fn upload<T: Copy>(sess: &Session, v: &[T], stream: OnecatStream) -> Result<Devi
 
 /// Loads layer `layer`'s experts for `slice` from the EXL3 checkpoint onto the device
 /// (EP: the default LPT placement by bytes).
+#[cfg(test)]
 pub(super) fn load_exl3_layer_experts(
     sess: &Session,
     st: &ShardedSafetensors,
@@ -242,12 +250,23 @@ pub(super) fn load_exl3_layer_experts(
     slice: RankSlice,
     stream: OnecatStream,
 ) -> Result<Exl3MoeExperts> {
-    load_exl3_layer_experts_placed(sess, st, lins, layer, num_experts, slice, None, stream)
+    load_exl3_layer_experts_placed(
+        sess,
+        st,
+        lins,
+        layer,
+        num_experts,
+        slice,
+        None,
+        None,
+        stream,
+    )
 }
 
-/// [`load_exl3_layer_experts`] with a placement map (`ONECAT_EXL3_PLACEMENT`): this layer's
-/// expert -> rank (W9, EP) and each expert's source checkpoint (W10; `packs` = the map's
-/// sources 1..). `None` = LPT, every expert from `st`.
+/// Loads layer `layer`'s experts for `slice` from the EXL3 checkpoint onto the device. With a
+/// placement map (`ONECAT_EXL3_PLACEMENT`): this layer's expert -> rank (W9, EP) and each expert's
+/// source checkpoint (W10; `packs` = the map's sources 1..). `None` = LPT, every expert from `st`.
+/// `blocks`: put the bulk parts of the layer in one allocation (`ONECAT_DSV41_WEIGHT_BLOCK`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_exl3_layer_experts_placed(
     sess: &Session,
@@ -257,6 +276,7 @@ pub(super) fn load_exl3_layer_experts_placed(
     num_experts: usize,
     slice: RankSlice,
     placement: Option<(&PlacementMap, &[SourcePack])>,
+    blocks: Option<&mut WeightBlocks>,
     stream: OnecatStream,
 ) -> Result<Exl3MoeExperts> {
     let (src, owner) = match placement {
@@ -273,10 +293,10 @@ pub(super) fn load_exl3_layer_experts_placed(
     };
     let (tables, local) = plan_layer_sourced(&src, layer, num_experts, slice, owner)
         .with_context(|| format!("EXL3 experts of layer {layer}"))?;
-    upload_exl3_experts(sess, &src.sts, tables, local, layer, slice, stream)
+    upload_exl3_experts(sess, &src.sts, tables, local, layer, slice, blocks, stream)
 }
 
-/// [`load_exl3_layer_experts`] for experts named `{prefix}.ffn.experts.{e}.*` (the DSpark drafter
+/// [`load_exl3_layer_experts_placed`] for experts named `{prefix}.ffn.experts.{e}.*` (the DSpark drafter
 /// layers `mtp.{l}`); `layer` only labels the tables and messages. LPT, one checkpoint.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn load_exl3_experts_prefixed(
@@ -291,11 +311,12 @@ pub(super) fn load_exl3_experts_prefixed(
 ) -> Result<Exl3MoeExperts> {
     let (tables, local) = plan_layer_prefixed(st, lins, prefix, layer, num_experts, slice)
         .with_context(|| format!("EXL3 experts of {prefix}"))?;
-    upload_exl3_experts(sess, &[st], tables, local, layer, slice, stream)
+    upload_exl3_experts(sess, &[st], tables, local, layer, slice, None, stream)
 }
 
 /// Allocates, packs (each local expert from its own checkpoint `sts[tables.local_source[j]]`)
 /// and uploads one planned layer of routed experts.
+#[allow(clippy::too_many_arguments)]
 fn upload_exl3_experts(
     sess: &Session,
     sts: &[&ShardedSafetensors],
@@ -303,12 +324,18 @@ fn upload_exl3_experts(
     local: Vec<[Exl3Linear; 3]>,
     layer: usize,
     slice: RankSlice,
+    mut blocks: Option<&mut WeightBlocks>,
     stream: OnecatStream,
 ) -> Result<Exl3MoeExperts> {
-    let mut parts = BTreeMap::new();
-    for p in PACK_PARTS {
-        parts.insert(p, sess.alloc_buffer(tables.part_bytes[&p] as usize)?);
-    }
+    let sizes = PACK_PARTS.map(|p| tables.part_bytes[&p] as usize);
+    let bufs = match blocks.as_deref_mut() {
+        Some(b) => b.carve(sess, &sizes)?,
+        None => sizes
+            .iter()
+            .map(|&n| sess.alloc_buffer(n))
+            .collect::<Result<_, _>>()?,
+    };
+    let parts: BTreeMap<PackPart, DeviceBuffer> = PACK_PARTS.into_iter().zip(bufs).collect();
     let mut sink = DeviceSink {
         bufs: &parts,
         cursor: BTreeMap::new(),
@@ -316,6 +343,10 @@ fn upload_exl3_experts(
         staged_bytes: 0,
         limit: EXL3_STAGING_BYTES,
         stream,
+        sums: blocks
+            .as_ref()
+            .is_some_and(|b| b.checks())
+            .then(BTreeMap::new),
     };
     pack_layer_sourced(sts, &tables, &local, &mut sink)?;
     sink.flush()?;
@@ -326,6 +357,10 @@ fn upload_exl3_experts(
                 "layer {layer} {p:?}: uploaded {got} B, planned {}",
                 tables.part_bytes[&p]
             );
+        }
+        if let (Some(b), Some(sums)) = (blocks.as_deref_mut(), sink.sums.as_ref()) {
+            let sum = sums.get(&p).copied().unwrap_or(FNV_START);
+            b.expect_sum(format!("layers.{layer} experts {p:?}"), &parts[&p], sum);
         }
     }
     // The kernel indexes its tables with the ids it is given: with whole experts on each rank

@@ -123,6 +123,7 @@ impl DeepseekV41Rank {
         // already in the store (`DenseStore::contains`).
         let dense_format = Dsv41DenseFormat::from_env()?;
         let mut dense_store = DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS);
+        let mut blocks = super::weight_block::WeightBlocks::from_env()?;
         if let Dsv41DenseSource::Official(dir) = Dsv41DenseSource::from_env()? {
             if arena.has(&format!("layers.{start_layer}.attn.wq_a.weight")) {
                 bail!(
@@ -143,6 +144,7 @@ impl DeepseekV41Rank {
                     tp_rank,
                     load_stream,
                 )?;
+                dense_store.move_to_block(sess, blocks.as_mut(), false, load_stream)?;
             }
             info!(
                 rank,
@@ -173,12 +175,13 @@ impl DeepseekV41Rank {
                 |canonical| nodcp && onecat_exl3::plan::dsv41_nodcp_replicated(canonical),
                 |canonical| canonical.contains(".engram.") || store.borrow().contains(canonical),
                 |prefix, rows, cols, buf| {
-                    store
-                        .borrow_mut()
-                        .insert_fp16(sess, prefix, rows, cols, buf, load_stream)
+                    let mut store = store.borrow_mut();
+                    store.insert_fp16(sess, prefix, rows, cols, buf, load_stream)?;
+                    store.move_to_block(sess, blocks.as_mut(), false, load_stream)
                 },
             )?;
         }
+        dense_store.move_to_block(sess, blocks.as_mut(), true, sess.compute_stream())?;
         dense_store.finish(rank);
         vt.mark("dense store (EXL3 -> dense format, incl. lm_head FP16 shard)");
         let dense = &dense_store;
@@ -373,6 +376,7 @@ impl DeepseekV41Rank {
             &engram_channels,
             exl3_src.as_ref(),
             nodcp.then_some(model_cfg.sources.pack_dir.as_path()),
+            blocks.as_mut(),
             &mut comp_cache_ratios,
             &mut kv_source_to_slot,
             stream,
@@ -923,6 +927,7 @@ impl DeepseekV41Rank {
 
         ops_mem::stream_sync(stream)?;
         vt.mark("vision + KV pool");
+        super::weight_block::WeightBlocks::finish(blocks.as_ref(), rank, stream)?;
         info!(
             rank,
             pp_stage,

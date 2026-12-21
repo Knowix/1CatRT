@@ -66,6 +66,7 @@ mod types;
 mod verify;
 mod vram_fit;
 mod vram_trace;
+mod weight_block;
 mod weights;
 mod win_rings;
 

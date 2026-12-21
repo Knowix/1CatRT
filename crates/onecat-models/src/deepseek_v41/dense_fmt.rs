@@ -19,6 +19,7 @@ use tracing::info;
 use crate::LinearWeight;
 
 use super::types::prepack_fp8_qpn8_in_place;
+use super::weight_block::{DENSE_PORTION, WeightBlocks};
 
 /// Rows per `wo_a` group (`o_lora_rank` of DeepSeek-V4.1-Flash; Mia `wo_a.slice.G` = 1024 x 4096).
 pub const DSV41_WO_A_GROUP_ROWS: usize = 1024;
@@ -150,6 +151,8 @@ pub struct DenseStore {
     quant_indexer: bool,
     weights: BTreeMap<String, LinearWeight>,
     owned: Vec<DeviceBuffer>,
+    /// `owned[..in_block]` already lie in a weight block.
+    in_block: usize,
     scratch: Option<DeviceBuffer>,
     stats: DenseStoreStats,
 }
@@ -162,6 +165,7 @@ impl DenseStore {
             quant_indexer: quant_indexer_from_env(),
             weights: BTreeMap::new(),
             owned: Vec::new(),
+            in_block: 0,
             scratch: None,
             stats: DenseStoreStats::default(),
         }
@@ -389,6 +393,58 @@ impl DenseStore {
         self.owned.push(codes);
         self.owned.push(scales);
         Ok(w)
+    }
+
+    /// Moves the finished weights that still have an allocation of their own into `blocks` (`all`, or once
+    /// they add up to [`DENSE_PORTION`]) and frees those allocations (`ONECAT_DSV41_WEIGHT_BLOCK`; `None` =
+    /// off). Only while loading: a copy of a `LinearWeight` taken before the move would keep the old address.
+    pub(super) fn move_to_block(
+        &mut self,
+        sess: &Session,
+        blocks: Option<&mut WeightBlocks>,
+        all: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let Some(blocks) = blocks else {
+            return Ok(());
+        };
+        let waiting: usize = self.owned[self.in_block..]
+            .iter()
+            .map(DeviceBuffer::len)
+            .sum();
+        if waiting == 0 || (!all && waiting < DENSE_PORTION) {
+            return Ok(());
+        }
+        let old = self.owned.split_off(self.in_block);
+        // Address -> (weight, the pointer to change).
+        let mut slots: BTreeMap<u64, (&str, &mut DevicePtr)> = BTreeMap::new();
+        for (prefix, w) in &mut self.weights {
+            let ptrs = match w {
+                LinearWeight::Fp16 { weight, .. } => [Some(weight), None],
+                LinearWeight::Fp8 { codes, scales, .. } => [Some(codes), Some(scales)],
+                LinearWeight::Int8Qpn8 {
+                    codes, scales_f16, ..
+                } => [Some(codes), Some(scales_f16)],
+                other => bail!("dense '{prefix}': no weight block for {other:?}"),
+            };
+            for p in ptrs.into_iter().flatten() {
+                slots.insert(p.as_u64(), (prefix, p));
+            }
+        }
+        let mut items = Vec::with_capacity(old.len());
+        for buf in &old {
+            let addr = DevicePtr::from_buf(buf).as_u64();
+            let slot = slots.remove(&addr);
+            items.push(slot.with_context(|| format!("dense buffer {addr:#x} has no weight"))?);
+        }
+        let names: Vec<&str> = items.iter().map(|(name, _)| *name).collect();
+        let new = blocks.move_in(sess, &names, old, stream)?;
+        for ((_, ptr), buf) in items.into_iter().zip(&new) {
+            *ptr = DevicePtr::from_buf(buf);
+        }
+        self.owned.extend(new);
+        self.in_block = self.owned.len();
+        Ok(())
     }
 
     /// Frees the FP8 prepack scratch and logs a summary (call after the last `insert_fp16`).
