@@ -15,6 +15,7 @@ mod prefill_order;
 pub(crate) mod prefix;
 mod prompt_lookahead;
 mod prompt_skip;
+mod shared_wait;
 mod spec_cost;
 mod vision_prefix;
 
@@ -268,6 +269,10 @@ pub struct ContinuousScheduler {
     pub(super) prefill_overtaken: HashMap<u64, usize>,
     /// `ONECAT_PREFILL_ONE_PROMPT=1`: a prefill step holds rows of one prompt only.
     pub(super) prefill_one_prompt: bool,
+    /// `ONECAT_PREFILL_SHARED_WAIT=1`, its waiting requests by id, and the prompt tokens read so far.
+    pub(super) prefill_shared_wait: bool,
+    shared_waits: HashMap<u64, shared_wait::SharedWait>,
+    pub(super) prefill_rows_read: u64,
     /// Rows one prompt can keep on the DCP prefill fast path (`ONECAT_PREFILL_LOCALKV`), 0 = none.
     pub(super) prefill_fast_rows: usize,
     /// `(request id, rows read)` of the prompt on that path.
@@ -351,6 +356,9 @@ impl ContinuousScheduler {
             prefill_short_first: prefill_order::short_first_from_env(),
             prefill_overtaken: HashMap::new(),
             prefill_one_prompt: prefill_order::one_prompt_from_env(),
+            prefill_shared_wait: shared_wait::shared_wait_from_env(),
+            shared_waits: HashMap::new(),
+            prefill_rows_read: 0,
             prefill_fast_rows,
             prefill_fast_track: None,
             max_context,
@@ -823,6 +831,9 @@ impl ContinuousScheduler {
     /// Returns `true` when `w` is an `n > 1` sibling follower whose shared prefix `[0..replay_end)`
     /// is not yet cached and whose leader is still queued or prefilling before `replay_end`.
     pub(super) fn is_waiting_on_prefix_leader(&self, w: &WaitingRequest) -> bool {
+        if self.waits_for_shared_beginning(w.req.id) {
+            return true;
+        }
         let Some(leader_id) = w.req.prefix_leader_id else {
             return false;
         };
@@ -1065,7 +1076,9 @@ impl ContinuousScheduler {
 
         // 2. SGLang LPM / FCFS admission with AdmissionWatermark and anti-starvation aging.
         let mut admitted_any = false;
-        while self.running.len() + self.lane_active_jobs() < self.max_concurrency
+        self.refresh_shared_waits();
+        while self.running.len() + self.lane_active_jobs() + self.shared_waits.len()
+            < self.max_concurrency
             && !self.free_gdn_slots.is_empty()
             && !self.waiting.is_empty()
         {
@@ -1084,7 +1097,7 @@ impl ContinuousScheduler {
 
             for idx in 0..self.waiting.len() {
                 if self.waiting[idx].req.prefix_leader_id == Some(chosen_id)
-                    || self.is_waiting_on_prefix_leader(&self.waiting[idx])
+                    || self.gated_without_aging(&self.waiting[idx])
                 {
                     continue;
                 }
@@ -1180,12 +1193,13 @@ impl ContinuousScheduler {
                 penalty_counts,
                 last_logprob: None,
             });
+            self.refresh_shared_waits();
         }
 
         // 3. Age waiting requests once per step when running slots are saturated.
         if !admitted_any {
             for idx in 0..self.waiting.len() {
-                if self.is_waiting_on_prefix_leader(&self.waiting[idx]) {
+                if self.gated_without_aging(&self.waiting[idx]) {
                     continue;
                 }
                 self.waiting[idx].wait_steps = self.waiting[idx].wait_steps.saturating_add(1);

@@ -269,6 +269,7 @@ impl ContinuousScheduler {
     /// Books a prefill step of `chunks` (`(running index, start, end)`) and mirrors which prompt the model
     /// keeps on the DCP fast path. Used for ordering only: a wrong guess costs time, never a result.
     pub(super) fn note_prefill_step(&mut self, chunks: &[(usize, usize, usize)]) {
+        self.prefill_rows_read += chunks.iter().map(|c| (c.2 - c.1) as u64).sum::<u64>();
         if self.prefill_fast_rows == 0 || self.kv_pool.dcp_size() < 2 {
             return;
         }

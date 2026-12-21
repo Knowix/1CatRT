@@ -86,7 +86,7 @@ fn malformed_values_are_errors_and_every_default_is_off() {
     assert_eq!(parse_on_off("X", Some("1")), Ok(1));
     assert!(parse_on_off("X", Some("on")).is_err());
     let s = sched(1_000, 5);
-    assert!(s.prefill_short_first == 0 && !s.prefill_one_prompt);
+    assert!(s.prefill_short_first == 0 && !s.prefill_one_prompt && !s.prefill_shared_wait);
     assert!(s.short_first_prefill_order().is_none());
 }
 
@@ -215,9 +215,156 @@ fn one_prompt_per_step_leaves_the_room_empty() {
     }
 }
 
+fn wait_sched() -> ContinuousScheduler {
+    sched(40_000, 5).with_prefill_shared_wait(true)
+}
+
+#[test]
+fn the_second_chat_waits_then_restores_the_shared_beginning() {
+    let mut s = wait_sched();
+    s.enqueue(req(1, 8_000, 3_000, 1).0);
+    s.enqueue(req(2, 8_000, 3_500, 1).0);
+    let mut rows = 0;
+    while s.has_work() {
+        rows += match run(&mut s) {
+            (_, n, false) => n,
+            _ => 0,
+        };
+        assert!(s.waiting_count() == 0 || read(&s, 1).is_some_and(|r| r <= 8_000));
+    }
+    assert_eq!(rows, 11_000 + 3_500);
+    assert_eq!(s.prefix_cache_hit_tokens(), 8_000);
+}
+
+/// W13's case: with the layered skip on, five chats that arrive together read the beginning once. When the
+/// skip's guard refuses the snapshot, because the others came too late, nobody waits.
+#[test]
+fn five_chats_with_one_beginning_read_it_once_with_the_layered_skip_on() {
+    let rows = |shared: usize, own: usize, late: usize| {
+        let mut s = wait_sched()
+            .with_prompt_skip_keep(Some(0))
+            .with_prompt_skip_layered(true);
+        s.enqueue(req(1, shared, own, 1).0);
+        for _ in 0..late {
+            run(&mut s);
+        }
+        (2..6).for_each(|id| s.enqueue(req(id, shared, own, 1).0));
+        let (mut n, mut waited) = (0, false);
+        while s.has_work() {
+            let (_, r, decode) = run(&mut s);
+            n += if decode { 0 } else { r };
+            waited |= !s.shared_waits.is_empty();
+        }
+        (n + late * 512, waited)
+    };
+    assert_eq!(rows(8_192, 64, 0), (8_192 + 5 * 64, true));
+    assert_eq!(rows(2_048, 600, 0), (2_048 + 5 * 600, true));
+    assert_eq!(rows(2_048, 600, 1), (5 * 2_648, false));
+}
+
+#[test]
+fn a_cancelled_reader_hands_the_beginning_to_the_next_chat() {
+    let mut s = wait_sched();
+    let (a, stop) = req(1, 8_000, 3_000, 1);
+    s.enqueue(a);
+    s.enqueue(req(2, 8_000, 3_500, 1).0);
+    s.enqueue(req(3, 8_000, 4_000, 1).0);
+    for _ in 0..4 {
+        run(&mut s);
+    }
+    assert_eq!((s.running_count(), s.shared_waits.len()), (1, 2));
+    stop.cancel();
+    run(&mut s);
+    // 2 reads now, 3 waits for 2.
+    assert_eq!((s.running_count(), s.waiting_count()), (1, 1));
+    assert!(s.waits_for_shared_beginning(3) && !s.waits_for_shared_beginning(2));
+    let mut rows = 512;
+    while s.has_work() {
+        rows += run(&mut s).1;
+    }
+    assert_eq!(rows, 11_500 + 4_000);
+}
+
+#[test]
+fn a_cancelled_waiter_leaves_nothing_behind() {
+    let mut s = wait_sched();
+    s.enqueue(req(1, 8_000, 3_000, 1).0);
+    let (b, stop) = req(2, 8_000, 3_500, 1);
+    s.enqueue(b);
+    run(&mut s);
+    assert_eq!(s.shared_waits.len(), 1);
+    stop.cancel();
+    run(&mut s);
+    assert!(s.shared_waits.is_empty() && s.waiting_count() == 0);
+}
+
+#[test]
+fn a_pushed_out_reader_does_not_leave_the_waiter_stuck() {
+    let mut s = wait_sched();
+    s.enqueue(req(1, 8_000, 3_000, 1).0);
+    s.enqueue(req(2, 8_000, 3_500, 1).0);
+    for _ in 0..4 {
+        run(&mut s);
+    }
+    s.preempt_running_at(0);
+    assert!(!s.waits_for_shared_beginning(2), "no reader, no wait");
+    let mut rows = 0;
+    while s.has_work() {
+        rows += run(&mut s).1;
+    }
+    assert_eq!(
+        rows,
+        11_000 + 3_500,
+        "one of them reads, the other restores"
+    );
+}
+
+#[test]
+fn no_wait_when_it_would_last_longer_than_reading_again() {
+    // Too little in common.
+    let mut s = wait_sched();
+    s.enqueue(req(1, 1_000, 3_000, 1).0);
+    s.enqueue(req(2, 1_000, 3_000, 1).0);
+    run(&mut s);
+    assert!(s.shared_waits.is_empty() && s.running_count() == 2);
+    // Another prompt is read first: 9,000 + 2,000 tokens to wait, 2,000 saved.
+    let mut s = wait_sched();
+    s.enqueue(req(9, 0, 9_000, 1).0);
+    run(&mut s);
+    s.enqueue(req(1, 2_000, 30_000, 1).0);
+    run(&mut s);
+    s.enqueue(req(2, 2_000, 3_000, 1).0);
+    run(&mut s);
+    assert!(s.shared_waits.is_empty() && s.running_count() == 3);
+    // The rows between the reader and the end were read without the upper layers: no snapshot possible.
+    let mut s = wait_sched().with_prompt_skip_keep(Some(0));
+    s.enqueue(req(1, 4_000, 20_000, 1).0);
+    for _ in 0..4 {
+        run(&mut s);
+    }
+    s.enqueue(req(2, 4_000, 3_000, 1).0);
+    run(&mut s);
+    assert!(s.shared_waits.is_empty() && s.running_count() == 2);
+}
+
+#[test]
+fn a_waiting_chat_keeps_its_place_among_the_running_ones() {
+    let mut s = sched(40_000, 2).with_prefill_shared_wait(true);
+    s.enqueue(req(1, 8_000, 3_000, 50).0);
+    s.enqueue(req(2, 8_000, 3_500, 50).0);
+    run(&mut s);
+    s.enqueue(req(3, 0, 600, 50).0);
+    run(&mut s);
+    assert_eq!((s.running_count(), s.waiting_count()), (1, 2));
+    while s.running_count() < 2 {
+        run(&mut s);
+    }
+    assert!(read(&s, 2).is_some() && read(&s, 3).is_none());
+}
+
 #[test]
 fn switches_do_nothing_on_pipeline_stages() {
-    let mut s = sched(40_000, 5)
+    let mut s = wait_sched()
         .with_prefill_short_first(4_096)
         .with_prefill_decode_share(25)
         .with_prefill_one_prompt(true)
@@ -225,6 +372,6 @@ fn switches_do_nothing_on_pipeline_stages() {
     s.enqueue(req(1, 8_000, 3_000, 1).0);
     s.enqueue(req(2, 8_000, 3_500, 1).0);
     run(&mut s);
-    assert!(s.running_count() == 2);
+    assert!(s.shared_waits.is_empty() && s.running_count() == 2);
     assert!(s.short_first_prefill_order().is_none() && !s.prefill_step_closed(1));
 }
