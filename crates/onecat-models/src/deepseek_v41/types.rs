@@ -697,6 +697,17 @@ mod snapshot_slot_tests {
         let tiny = compute_dsv41_prefix_snapshot_slots(true, 150 * MIB, 10, 3, None);
         assert!(tiny > 0 && tiny < 64);
 
+        // Not even one slot (40 rings + 3 compressor states) fits: 0 slots, also when slots are asked
+        // for. The scheduler then allows no prefix reuse (`ModelConfig::allows_kv_prefix_reuse`).
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(true, 5 * MIB, 40, 3, None),
+            0
+        );
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(true, 5 * MIB, 40, 3, Some(4)),
+            0
+        );
+
         // Explicit env override is respected and safely clamped to hard VRAM ceiling & 2048 max.
         assert_eq!(
             compute_dsv41_prefix_snapshot_slots(true, 16 * GIB, 10, 3, Some(512)),
