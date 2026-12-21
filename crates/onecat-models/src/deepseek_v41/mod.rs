@@ -42,6 +42,7 @@ mod localcopy_plan;
 mod localidx;
 mod localkv;
 mod localkv_plan;
+mod localkv_rows;
 mod long_graph;
 mod mla;
 mod mla_dcp;
@@ -110,6 +111,7 @@ use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 pub use engram_host::readahead::{
     DSV41_ENGRAM_READAHEAD_TOKENS, ENV_ENGRAM_READAHEAD, PromptLookahead, engram_readahead_tokens,
 };
+pub use localkv_rows::prefill_localkv_rows;
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use prompt_skip::{
     DSV41_PROMPT_SKIP_CUT_LAYER, DSV41_PROMPT_SKIP_KEEP_ROWS, DSV41_PROMPT_SKIP_TOP_CUT_LAYER,

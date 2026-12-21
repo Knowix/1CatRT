@@ -11,6 +11,7 @@ mod lane;
 mod loop_guard;
 mod pd_handoff;
 mod policy;
+mod prefill_order;
 pub(crate) mod prefix;
 mod prompt_lookahead;
 mod prompt_skip;
@@ -261,6 +262,14 @@ pub struct ContinuousScheduler {
     pub(super) prompt_skip_exact_from: HashMap<u64, usize>,
     /// Prompt tokens sent ahead with a prefill step (`ONECAT_DSV41_ENGRAM_READAHEAD=1`), 0 = off.
     pub(super) lookahead_tokens: usize,
+    /// `ONECAT_PREFILL_SHORT_FIRST`: prompts with at most this many tokens left are read first, 0 = off.
+    pub(super) prefill_short_first: usize,
+    /// Per request id, the tokens of later prompts read ahead of it (guard of the switch above).
+    pub(super) prefill_overtaken: HashMap<u64, usize>,
+    /// Rows one prompt can keep on the DCP prefill fast path (`ONECAT_PREFILL_LOCALKV`), 0 = none.
+    pub(super) prefill_fast_rows: usize,
+    /// `(request id, rows read)` of the prompt on that path.
+    pub(super) prefill_fast_track: Option<(u64, usize)>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -318,6 +327,8 @@ impl ContinuousScheduler {
         } else {
             max_conc
         };
+        let prefill_fast_rows =
+            onecat_models::deepseek_v41::prefill_localkv_rows(kv_pool.block_size());
         let mut free_mtp_slots = VecDeque::with_capacity(mtp_slot_cap);
         for s in 0..mtp_slot_cap {
             free_mtp_slots.push_back(s as i32);
@@ -335,6 +346,10 @@ impl ContinuousScheduler {
             prompt_skip_layered: onecat_models::deepseek_v41::prompt_skip_layered(),
             prompt_skip_exact_from: HashMap::new(),
             lookahead_tokens: engram_readahead_tokens(),
+            prefill_short_first: prefill_order::short_first_from_env(),
+            prefill_overtaken: HashMap::new(),
+            prefill_fast_rows,
+            prefill_fast_track: None,
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
@@ -368,6 +383,7 @@ impl ContinuousScheduler {
             pd_newly_held: Vec::new(),
             pd_reserved_decodes: HashMap::new(),
         }
+        .with_prefill_decode_share(prefill_order::decode_share_from_env())
     }
 
     /// Configures the model vocabulary size passed to `TokenMaskProvider::forced_tokens`.
@@ -1220,6 +1236,7 @@ impl ContinuousScheduler {
             if let Some(step) = self.build_prefill_step(budget) {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
                 let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
+                self.arm_decode_share(step.seqs.first().map(|s| s.seq_id), mixed);
                 self.policy
                     .after_prefill(mixed, produces_output, active_decoders, Instant::now());
                 return Some(ScheduledWork::Standard(step));
@@ -1334,3 +1351,7 @@ mod prompt_skip_tests;
 #[cfg(test)]
 #[path = "prefix_state_gate_tests.rs"]
 mod prefix_state_gate_tests;
+
+#[cfg(test)]
+#[path = "prefill_order_tests.rs"]
+mod prefill_order_tests;
