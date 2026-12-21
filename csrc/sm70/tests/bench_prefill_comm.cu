@@ -7,6 +7,8 @@
 //
 // usage: bench_prefill_comm MODE KIND N ITERS CHECK NEG [INPLACE] [MAXSEC]
 //   MODE  flat | host | pair  (flat: bulk path off, flat collectives only)
+//         once : flat collectives with ONECAT_FLAT_ONCE (each slice written once, not three
+//                times); a check run compares every call with the plain flat path
 //   KIND  ag | a2a : every call all_gather / all_to_all, N bytes per slice
 //         ar32 | ar16 : every call all_reduce FP32 / FP16, N elements
 //         engine : the collectives of one 512-token DeepSeek V4.1 TP4 prefill chunk
@@ -17,6 +19,8 @@
 //                  240/240/32 rows: Q all_gather rows x 16,384 B, O+LSE all_to_all
 //                  rows x 16,448 B; MLA output all_reduce FP16 and MoE all_reduce FP32,
 //                  512 x 5,120 elements, every layer; one embedding all_reduce FP16
+//         fast9  : the same chunk as today's engine sends it over the flat path (local KV and
+//                  local index copies on: no DCP and no indexer calls), N ignored
 //         mix    : random op and size, slices 64 KiB..N bytes, all_reduce up to N/4
 //                  elements (odd sizes and offsets included)
 //         cap    : size rule and routing: calls just below and above each limit
@@ -55,6 +59,8 @@ OnecatStatus prefill_bulk_all_reduce(OnecatComm comm, const void* send, void* re
                                      OnecatDtype dtype, OnecatStream stream);
 void prefill_bulk_bypass(OnecatComm comm, bool on);
 long long prefill_bulk_block0_rounds(OnecatComm comm);
+bool flat_once_set(OnecatComm comm, bool on);
+long long flat_once_calls(OnecatComm comm);
 }  // namespace onecat::comm
 
 #include <cuda_fp16.h>
@@ -247,7 +253,7 @@ int main(int argc, char** argv) {
   const int neg = std::atoi(argv[6]);
   const int inplace = argc > 7 ? std::atoi(argv[7]) : 0;
   const double maxsec = argc > 8 ? std::atof(argv[8]) : 0.0;
-  const bool bulk = mode == "host" || mode == "pair";
+  const bool bulk = mode == "host" || mode == "pair", once = mode == "once";
 
   std::vector<std::string> labels;
   auto lab = [&](const std::string& s) {
@@ -256,13 +262,14 @@ int main(int argc, char** argv) {
     return (int)labels.size() - 1;
   };
   std::vector<Call> plan;
-  bool plan_ok = mode == "flat" || bulk;
+  bool plan_ok = mode == "flat" || bulk || once;
   if (kind == "ag" || kind == "a2a" || kind == "ar32" || kind == "ar16") {
     const int op = kind == "ag" ? kPcAllGather : kind == "a2a" ? kPcAllToAll
                    : kind == "ar32" ? kPcAllReduceF32 : kPcAllReduceF16;
     for (int k = 0; k < 8; ++k) plan.push_back({op, N, 0, lab(kind)});
     plan_ok = plan_ok && N >= 1 && N <= (64L << 20);
-  } else if (kind == "engine") {
+  } else if (kind == "engine" || kind == "fast9") {
+    const bool dcp = kind == "engine";
     const int L_eng = lab("engram ag 512x12800"), L_iq = lab("idx Q ag 512x2048"),
               L_iw = lab("idx W ag 512x32 (flat)"), L_ip = lab("idx pairs ag 512x4096"),
               L_q240 = lab("dcp Q ag 240x16384"), L_q32 = lab("dcp Q ag 32x16384"),
@@ -271,14 +278,14 @@ int main(int argc, char** argv) {
               L_emb = lab("embed ar16 512x5120");
     plan.push_back({kPcAllReduceF16, 512L * 5120, 0, L_emb});
     for (int l = 0; l < 40; ++l) {
-      const bool idx = l == 2 || l == 8 || l == 14 || l == 20 || l == 24 || l == 28 || l == 32 || l == 36;
+      const bool idx = dcp && (l == 2 || l == 8 || l == 14 || l == 20 || l == 24 || l == 28 || l == 32 || l == 36);
       if (l == 1 || l == 14) plan.push_back({kPcAllGather, 512L * 12800, 0, L_eng});
       if (idx) {
         plan.push_back({kPcAllGather, 512L * 2048, 0, L_iq});
         plan.push_back({kPcAllGather, 512L * 32, 0, L_iw});
         plan.push_back({kPcAllGather, 512L * 4096, 0, L_ip});
       }
-      if (l >= 2) {
+      if (dcp && l >= 2) {
         for (int ch = 0; ch < 3; ++ch) {
           const long rows = ch < 2 ? 240 : 32;
           plan.push_back({kPcAllGather, rows * 16384, 0, ch < 2 ? L_q240 : L_q32});
@@ -325,7 +332,11 @@ int main(int argc, char** argv) {
     max_in = std::max(max_in, call_in_bytes(c) + 256);
     max_out = std::max(max_out, call_out_bytes(c) + 256);
   }
+  // The inputs start right behind the outputs: keep them aligned, or a size that is not a multiple
+  // of 16 bytes moves every call of the run to the scalar path.
+  max_out = (max_out + 255) / 256 * 256;
   setenv("ONECAT_PREFILL_COMM", bulk ? mode.c_str() : "off", 1);
+  setenv("ONECAT_FLAT_ONCE", once ? "1" : "0", 1);
   const char* pe = std::getenv("ONECAT_PREFILL_COMM_PIECE");
   const char* se = std::getenv("ONECAT_PREFILL_COMM_SLOTS");
   const char* me = std::getenv("ONECAT_PREFILL_COMM_MAX_BYTES");
@@ -363,6 +374,12 @@ int main(int argc, char** argv) {
     if (pmode[r] != want || (bulk && ppiece[r] != piece)) {
       std::printf("mode %s not active on rank %d (status mode=%d piece=%d)\n", mode.c_str(), r,
                   pmode[r], ppiece[r]);
+      return 4;
+    }
+  }
+  for (int r = 0; r < W; ++r) {
+    if (onecat::comm::flat_once_set(comm[r], once) != once) {
+      std::printf("mode once not active on rank %d (needs host-mapped TP4)\n", r);
       return 4;
     }
   }
@@ -449,7 +466,7 @@ int main(int argc, char** argv) {
     _exit(pass ? 0 : 5);  // the comm group is unusable after the abort; skip teardown
   }
 
-  const bool ab_flat = check && bulk;
+  const bool ab_flat = check && (bulk || once);
   // CPU check: the last gather / all_to_all call of the graph, all ranks. Later calls of the
   // graph (engine: the layer's all_reduces; cap / mix: all_reduces) write over the shared
   // output buffer, so the graph copies this call's output to `snap` right after the call.
@@ -514,8 +531,10 @@ int main(int argc, char** argv) {
       OK(run_call(comm[r], c, in, out, x.ost));
       if (ab_flat) {
         onecat::comm::prefill_bulk_bypass(comm[r], true);
+        (void)onecat::comm::flat_once_set(comm[r], false);
         OK(run_call(comm[r], c, in2, out2, x.ost));
         onecat::comm::prefill_bulk_bypass(comm[r], false);
+        (void)onecat::comm::flat_once_set(comm[r], once);
       }
       if (check) {
         check_k<<<gb, 256, 0, x.st>>>(out, out2, c, r, x.ctr, k, x.bad, x.bad_ab);
@@ -644,6 +663,19 @@ int main(int argc, char** argv) {
       if (r == 0) std::printf("  route: block-0 rounds rank0 %lld (want %lld)\n", got, want);
     }
   }
+  // Write-once route: the graph must hold every all_gather and every 16-byte aligned FP sum above
+  // the one-shot size as a write-once kernel (an all_gather slice that is not a multiple of 16 B
+  // takes that kernel's old byte path), and none in another mode.
+  {
+    long long want = 0;
+    for (const Call& c : plan) {
+      const bool ar = c.op == kPcAllReduceF16 || c.op == kPcAllReduceF32;
+      want += once && (ar ? c.n > 131072 && (c.off & 15) == 0 : c.op == kPcAllGather);
+    }
+    for (int r = 0; r < W; ++r) route_bad += onecat::comm::flat_once_calls(comm[r]) != want;
+    std::printf("  route: write-once calls in the graph, rank0 %lld (want %lld)\n",
+                onecat::comm::flat_once_calls(comm[0]), want);
+  }
   uint32_t aborted = 0;
   for (int r = 0; r < W; ++r) {
     int32_t a, c;
@@ -677,7 +709,7 @@ int main(int argc, char** argv) {
               "cpu-ref %ld wrong in %ld checks | route %s%s%s%s\n",
               mode.c_str(), kind.c_str(), N, check ? "(check run)" : "(timing run)",
               done.load() ? el * 1e3 / (double)done.load() : 0.0, calls, bad, bad_ab,
-              ab_flat ? "" : " (n/a)", cpu_bad, cpu_checked, bulk ? (route_bad ? "WRONG" : "ok") : "n/a",
+              ab_flat ? "" : " (n/a)", cpu_bad, cpu_checked, route_bad ? "WRONG" : "ok",
               aborted ? " ABORTED(spin timeout)" : "", stop.load() == 9 ? " STOPPED(new uncorrectable AER)" : "",
               neg ? " (negative control: vs-flat mismatch must be > 0)" : "");
   const long unc = aer_report();

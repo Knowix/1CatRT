@@ -126,6 +126,10 @@ struct P2PGroup {
   bool all_p2p = false;
   bool host_mapped = false;
   int32_t device_ids[kMaxP2PRanks] = {};
+  // Flat RS + AG all_reduce and all_gather write each slice once (host-mapped TP4 only; OFF unless
+  // ONECAT_FLAT_ONCE=1 at init). Per rank, because a rank's host thread reads its own entry.
+  bool flat_once[kMaxP2PRanks] = {};
+  uint64_t flat_once_calls[kMaxP2PRanks] = {};  // kernels launched or captured with it
 
   bool has_device_comm() const noexcept { return all_p2p || host_mapped; }
 
@@ -894,6 +898,9 @@ OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
 // (which holds libcudart's global lock & syncs the device) while another rank's
 // P2P kernel is spin-waiting on the GPU.
 void preload_comm_allreduce_module(int world_size);
+OnecatStatus flat_once_init(P2PGroup& g);
+bool flat_once_set(OnecatComm comm, bool on);
+long long flat_once_calls(OnecatComm comm);
 void preload_comm_fused_norm_module(int world_size);
 void preload_comm_direct_push_module(int world_size);
 
