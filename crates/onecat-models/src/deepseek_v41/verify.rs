@@ -12,8 +12,7 @@ use crate::{GraphCaptureDims, StepInput};
 
 use super::DeepseekV41Rank;
 use super::types::{
-    DSPARK_RING_LEN, DSPARK_VERIFY_K, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
-    DSV41_WIN_RING_LEN,
+    DSPARK_RING_LEN, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_WIN_RING_LEN, SPEC_HIST_ROWS,
 };
 
 impl DeepseekV41Rank {
@@ -89,10 +88,10 @@ impl DeepseekV41Rank {
             }
             let src_ring_off = (src as usize) * ring_slot_bytes;
             let dst_ring_off = (dst as usize) * ring_slot_bytes;
-            for ring in &self.win_ring_caches {
+            for layer in 0..self.win_ring_caches.len() {
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(ring, dst_ring_off),
-                    DevicePtr::from_buf_offset(ring, src_ring_off),
+                    self.win_ring_caches.dev_mut(layer, dst_ring_off),
+                    self.win_ring_caches.dev(layer, src_ring_off),
                     ring_slot_bytes,
                     stream,
                 )?;
@@ -125,6 +124,8 @@ impl DeepseekV41Rank {
         verify_k: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
+        super::engram_dump::note_graph_capture();
         let total_toks = batch_size * verify_k;
         let dims = self.step_io.prepare_verify_graph_capture(
             batch_size,
@@ -209,7 +210,7 @@ impl DeepseekV41Rank {
     }
 
     /// Snapshots per-batch C2 verify history (`c2_verify_hists[0..vb*verify_k]`) into per-slot
-    /// history (`c2_slot_hists[slot * DSPARK_VERIFY_K ..]`) right after verify forward so concurrent
+    /// history (`c2_slot_hists[slot * SPEC_HIST_ROWS ..]`) right after verify forward so concurrent
     /// pipelined PP4 micro-batches never overwrite each other's rollback state, even when `verify_k`
     /// varies dynamically across rounds (`#1690` adaptive widths).
     pub fn snapshot_verify_c2_by_slot(
@@ -223,9 +224,9 @@ impl DeepseekV41Rank {
         }
         let max_slot = self.dummy_state_slot as usize;
         let state_bytes = 2 * 512 * 4;
-        let copy_bytes = verify_k.min(DSPARK_VERIFY_K) * state_bytes;
+        let copy_bytes = verify_k.min(SPEC_HIST_ROWS) * state_bytes;
         let src_stride_bytes = verify_k * state_bytes;
-        let dst_stride_bytes = DSPARK_VERIFY_K * state_bytes;
+        let dst_stride_bytes = SPEC_HIST_ROWS * state_bytes;
         for c2_idx in 0..self.c2_slot_hists.len() {
             let src_buf = &self.c2_verify_hists[c2_idx];
             let dst_buf = &self.c2_slot_hists[c2_idx];
@@ -263,7 +264,7 @@ impl DeepseekV41Rank {
         }
         if !self.c2_partial_states.is_empty() {
             let max_slot = self.dummy_state_slot as usize;
-            let max_acc = (verify_k as usize).min(DSPARK_VERIFY_K);
+            let max_acc = (verify_k as usize).min(SPEC_HIST_ROWS);
             let state_bytes = 2 * 512 * 4;
             for c2_idx in 0..self.c2_partial_states.len() {
                 let hist_buf = &self.c2_slot_hists[c2_idx];
@@ -278,8 +279,7 @@ impl DeepseekV41Rank {
                     {
                         continue;
                     }
-                    let src_off =
-                        ((slot as usize) * DSPARK_VERIFY_K + (acc as usize)) * state_bytes;
+                    let src_off = ((slot as usize) * SPEC_HIST_ROWS + (acc as usize)) * state_bytes;
                     let dst_off = (slot as usize) * state_bytes;
                     if src_off + state_bytes <= hist_buf.len()
                         && dst_off + state_bytes <= ps_buf.len()
