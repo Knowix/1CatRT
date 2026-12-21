@@ -332,6 +332,9 @@ int main(int argc, char** argv) {
     max_in = std::max(max_in, call_in_bytes(c) + 256);
     max_out = std::max(max_out, call_out_bytes(c) + 256);
   }
+  // The inputs start right behind the outputs: keep them aligned, or a size that is not a multiple
+  // of 16 bytes moves every call of the run to the scalar path.
+  max_out = (max_out + 255) / 256 * 256;
   setenv("ONECAT_PREFILL_COMM", bulk ? mode.c_str() : "off", 1);
   setenv("ONECAT_FLAT_ONCE", once ? "1" : "0", 1);
   const char* pe = std::getenv("ONECAT_PREFILL_COMM_PIECE");
