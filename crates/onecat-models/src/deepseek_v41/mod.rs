@@ -50,6 +50,7 @@ mod pp_io;
 pub mod prompt_skip;
 mod route_log;
 mod spec;
+mod spec_forced;
 mod spec_graph;
 mod spec_phase;
 mod spec_prefetch;

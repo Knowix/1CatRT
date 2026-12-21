@@ -35,6 +35,7 @@ use crate::{
 use super::DeepseekV41Rank;
 use super::dspark_exl3::dspark_commit_rows;
 use super::spec::{SpecCommit, SpecMode, build_verify_step};
+use super::spec_forced::SpecForced;
 use super::spec_phase::Phase;
 use super::spec_window::{cut_drafts, cut_round, widen_outputs};
 use super::types::{DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH};
@@ -158,6 +159,8 @@ pub struct SpecGraphState {
     pub graph_rounds: u64,
     pub eager_rounds: u64,
     pub eager_over_cap: u64,
+    /// `ONECAT_DSV41_SPEC_FORCED` (`spec_forced.rs`): scripted debug rounds; `None` = off.
+    pub forced: Option<SpecForced>,
 }
 
 impl SpecGraphState {
@@ -245,6 +248,7 @@ impl DeepseekV41Rank {
     ) -> Result<()> {
         self.spec_graph_clear_flags();
         self.spec_graph_tier(bucket)?;
+        self.spec_forced_init()?;
         self.dspark_stage_draft_meta(&[], &[], &[], bucket, stream, None)
     }
 
@@ -393,11 +397,20 @@ impl DeepseekV41Rank {
         ops_mem::stream_sync(stream)?;
         self.spec_phase(Phase::Draft, true);
 
+        // ONECAT_DSV41_SPEC_FORCED (debug, off by default): the script's drafts (`spec_forced.rs`).
+        let has = |w| graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k));
+        let forced = self.spec_forced_take(round, &phys, has, stream)?;
+        if let Some(f) = &forced {
+            drafts[..f.round.w()].copy_from_slice(&f.round.drafts);
+        }
+
         // ONECAT_DSV41_SPEC_WINDOW: verify only the first `w` drafts (`spec_window.rs`).
         let w = {
             let s = self.spec_mut()?;
-            let has = |w| graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k));
-            let w = s.window.pick(&conf, b, k, !round.materialize_logits, has);
+            let w = match &forced {
+                Some(f) => f.round.w(),
+                None => s.window.pick(&conf, b, k, !round.materialize_logits, has),
+            };
             let round_no = s.stats.rounds + 1;
             s.window.note_round(round_no, &conf, w, k);
             w
@@ -428,7 +441,9 @@ impl DeepseekV41Rank {
         self.spec_phase(Phase::Finish, true);
         self.spec_phase_end(true);
         // Back to K drafts / K + 1 rows: pads never match, so the engine accepts at most `w`.
-        let (drafts, verify) = if cut.is_some() {
+        let (drafts, verify) = if let Some(f) = forced {
+            self.spec_forced_finish(f, k, &verify, stream)?
+        } else if cut.is_some() {
             widen_outputs(&drafts, &verify, b, w, k)?
         } else {
             (drafts, verify)
