@@ -342,3 +342,34 @@ fn boot_rows_failure_keeps_the_graphs_of_today() {
     assert_eq!(ends[0].short, [1, 2, 4, 8]);
     assert_eq!(ends[0].tried, [1, 2, 4, L + 1, 8]);
 }
+
+#[test]
+fn exact_sizes_are_captured_at_load_without_boot_rows() {
+    let with5 = [1, 2, 4, 5, 8];
+    assert_eq!(boot_keys(&with5, 8, 0, 0), [1, 2, 4, 5]);
+    assert_eq!(
+        boot_keys(&with5, 8, LONG_KV, 0),
+        [1, 2, 4, L + 1, L + 2, L + 4, 5, L + 5],
+        "a failure at 5 rows costs none of the graphs captured today"
+    );
+    assert_eq!(boot_keys(&with5, 8, 0, 8), [1, 2, 4, 5, 8]);
+    assert_eq!(boot_keys(&[1, 2, 3, 4, 5], 5, 0, 0), [1, 2, 4, 3, 5]);
+}
+
+#[test]
+fn five_chats_use_the_five_row_graph() {
+    let sizes = [1, 2, 4, 5, 8];
+    let kv = onecat_models::GraphKvLimits {
+        short: 16_384,
+        long: LONG_KV,
+    };
+    for (chats, rows) in [(1, 1), (2, 2), (3, 4), (4, 4), (5, 5), (6, 8), (8, 8)] {
+        assert_eq!(kv.pick(&sizes, chats, 16_384), Some(rows));
+        assert_eq!(kv.pick(&sizes, chats, 16_385), Some(L + rows));
+    }
+    // Every set names its row count: the engine reads it from the plain key, the local copies from the low 16 bits.
+    for key in [5, L + 5] {
+        assert_eq!(onecat_models::key_bucket(key), 5);
+        assert_eq!((C | key) % 0x10000, 5);
+    }
+}

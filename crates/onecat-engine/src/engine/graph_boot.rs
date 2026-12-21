@@ -26,6 +26,7 @@ use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{LONG_DECODE_GRAPH_BASE, ModelRunner, boot_graph_keys, is_long_graph_key};
 use onecat_ops::{GraphCache, OnecatStream};
+use onecat_plan::is_exact_rows_bucket;
 use tracing::{info, warn};
 
 use super::rank_worker_init::{ActiveRankState, RankCtx, capture_decode_bucket_lockstep};
@@ -102,8 +103,8 @@ pub(super) fn check_vram_floor(rank: usize, free_bytes: u64) -> Result<()> {
     )
 }
 
-/// Decode-graph keys captured at load, in order: rows 1, 2, 4 (short set, then long set), then with `boot_rows` the
-/// larger row counts (short set, then long set).
+/// Decode-graph keys captured at load, in order: rows 1, 2, 4 (short set, then long set), then the sizes added with
+/// `ONECAT_GRAPH_EXACT_ROWS` and, with `boot_rows`, the larger default sizes (short set, then long set).
 fn boot_keys(
     graph_buckets: &[usize],
     max_batch: usize,
@@ -115,7 +116,9 @@ fn boot_keys(
     let more = graph_buckets
         .iter()
         .copied()
-        .filter(|b| !eager.contains(b) && *b <= boot_rows.min(max_batch))
+        .filter(|&b| {
+            !eager.contains(&b) && b <= max_batch && (b <= boot_rows || is_exact_rows_bucket(b))
+        })
         .collect();
     let mut keys = boot_graph_keys(eager, long_kv);
     keys.extend(boot_graph_keys(more, long_kv));
