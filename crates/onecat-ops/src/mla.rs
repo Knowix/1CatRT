@@ -4,10 +4,10 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc,
-    OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
-    OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
-    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
+    OnecatKvBlockTransferDesc, OnecatKvQuantEmulDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
+    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
     OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
@@ -192,6 +192,14 @@ pub fn kv_block_copy_fp16(
 #[inline]
 pub fn attn_mla_ring_prep_fp16(desc: &OnecatMlaRingPrepDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_ring_prep_fp16(desc, stream) })?;
+    Ok(())
+}
+
+/// DeepSeek-V4.1 KV format emulation (`ONECAT_DSV41_KV_FP4_EMUL`): rounds FP16 rows in place onto the
+/// official FP4 / FP8 grids (see `OnecatKvQuantEmulDesc`).
+#[inline]
+pub fn dsv41_kv_quant_emul_fp16(desc: &OnecatKvQuantEmulDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dsv41_kv_quant_emul_fp16(desc, stream) })?;
     Ok(())
 }
 

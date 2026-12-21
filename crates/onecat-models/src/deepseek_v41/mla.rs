@@ -19,6 +19,7 @@ use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::dense_gemv::GemvLane;
+use super::kv_fp4_emul;
 use super::types::{
     CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
     linear_forward_fast,
@@ -180,6 +181,16 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+            if self.kv_emul.key {
+                kv_fp4_emul::round_rows(
+                    DeviceMutPtr::from_buf(&self.d_idx_k),
+                    num_tokens,
+                    self.idx_dim,
+                    32,
+                    kv_fp4_emul::KIND_FP4_E8M0,
+                    stream,
+                )?;
+            }
             ops_mla::attn_paged_latent_write_int8(
                 &OnecatPagedLatentInt8WriteDesc {
                     src_fp16: self.d_idx_k.as_ptr(),
@@ -228,6 +239,16 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        if self.kv_emul.latent {
+            kv_fp4_emul::round_rows(
+                DeviceMutPtr::from_buf(&self.d_comp_latent),
+                num_tokens,
+                512,
+                16,
+                kv_fp4_emul::KIND_FP4_E4M3,
+                stream,
+            )?;
+        }
         ops_mla::attn_paged_latent_write_int8(
             &OnecatPagedLatentInt8WriteDesc {
                 src_fp16: self.d_comp_latent.as_ptr(),
@@ -340,6 +361,29 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        if self.kv_emul.ring {
+            // The official window KV is FP8 (model.py `_window_kv`): round the rows the attention reads.
+            if direct_ring_write {
+                kv_fp4_emul::round_ring_rows(
+                    DeviceMutPtr::from_raw(self.win_ring_caches.mut_ptr(layer.win_cache_slot)),
+                    DevicePtr::from_buf(&self.step_io.d_token_to_seq),
+                    DevicePtr::from_buf(&self.step_io.d_state_slots),
+                    DevicePtr::from_buf(&self.step_io.d_positions),
+                    num_tokens,
+                    DSV41_WIN_RING_LEN,
+                    stream,
+                )?;
+            } else {
+                kv_fp4_emul::round_rows(
+                    DeviceMutPtr::from_buf(&self.d_kv_latent),
+                    num_tokens,
+                    512,
+                    32,
+                    kv_fp4_emul::KIND_FP8_E8M0,
+                    stream,
+                )?;
+            }
+        }
         Ok(idx_q_precomputed)
     }
 

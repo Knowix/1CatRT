@@ -10146,6 +10146,56 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMlaRingCommitDesc, win_ring_len),
     ),
     (
+        "OnecatKvQuantEmulDesc",
+        None,
+        size_of::<ffi::OnecatKvQuantEmulDesc>(),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("x_fp16"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, x_fp16),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("token_to_seq"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, token_to_seq),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("state_slots"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, state_slots),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("positions"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, positions),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("rows"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, rows),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("dim"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, dim),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("block"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, block),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("kind"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, kind),
+    ),
+    (
+        "OnecatKvQuantEmulDesc",
+        Some("ring_len"),
+        offset_of!(ffi::OnecatKvQuantEmulDesc, ring_len),
+    ),
+    (
         "OnecatPagedLatentInt8WriteDesc",
         None,
         size_of::<ffi::OnecatPagedLatentInt8WriteDesc>(),
