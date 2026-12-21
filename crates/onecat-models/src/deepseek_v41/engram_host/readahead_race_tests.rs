@@ -367,8 +367,13 @@ fn dropped_requests_leave_no_thread_and_no_wrong_row() {
     let (want, w) = truth("t6_truth", &p);
     let (h, g) = ahead_host("t6", 12);
     let mut rng = Rng(3);
-    let threads = ahead_threads();
-    assert_eq!(threads, 5, "one thread and its pool of 4");
+    // A thread is counted by its name, which it sets itself shortly after it was started.
+    let threads = 5; // one thread and its pool of 4
+    let end = Instant::now() + Duration::from_secs(20);
+    while ahead_threads() != threads {
+        assert!(Instant::now() < end, "{} threads", ahead_threads());
+        std::thread::sleep(Duration::from_millis(1));
+    }
     for _ in 0..30 {
         let a = rng.below(300);
         let t = h
