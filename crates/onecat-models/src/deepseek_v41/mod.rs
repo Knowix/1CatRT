@@ -66,6 +66,7 @@ mod spec_prefetch;
 mod spec_stats;
 mod spec_window;
 mod stage_graph;
+mod topk_dump; // W24 diagnostic: indexer top-512 per decode step, off unless ONECAT_DSV41_TOPK_DUMP_DIR
 mod types;
 mod verify;
 mod vram_fit;
