@@ -5,6 +5,7 @@
 
 pub mod auto_pack;
 pub mod cache;
+pub mod dense_requant;
 pub mod format;
 pub mod gguf;
 pub mod gguf_dequant;
@@ -14,13 +15,17 @@ pub mod gguf_pack;
 mod hf_attn;
 mod hf_fp8;
 mod hf_linear;
+pub mod int8_qpn8;
 pub mod loader;
+pub mod loader_host;
 mod loader_io;
 pub mod lora;
+pub mod official_dense;
 pub mod onecw_writer;
 pub mod pack_dflash2;
 pub mod pack_dsv41;
 mod pack_dsv41_dspark;
+pub mod pack_dsv41_exl3;
 mod pack_dsv41_layers;
 pub mod pack_engram;
 pub mod pack_gemma4;
@@ -59,7 +64,8 @@ pub use gguf::{
     dequant_iq2_s_to_f16, dequant_iq2_xs_to_f16, dequant_iq2_xxs_to_f16, dequant_iq3_s_to_f16,
     dequant_iq3_xxs_to_f16, dequant_iq4_nl_to_f16, dequant_iq4_xs_to_f16, dequant_q2_k_to_f16,
     dequant_q3_k_to_f16, dequant_q4_0_to_f16, dequant_q4_k_to_f16, dequant_q5_k_to_f16,
-    dequant_q6_k_to_f16, dequant_q8_0_to_f16, dequant_to_f16, f16_to_f32, f32_to_f16,
+    dequant_q5_k_to_f32, dequant_q6_k_to_f16, dequant_q8_0_to_f16, dequant_to_f16, f16_to_f32,
+    f32_to_f16,
 };
 pub use gguf_pack::{
     GGUF_TOKENIZER_SCHEMA_VERSION, detect_stale_gguf_tokenizer_pack,
