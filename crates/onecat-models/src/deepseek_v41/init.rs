@@ -14,8 +14,7 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::{
-    LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
-    resolve_max_batch,
+    LmHeadConfig, StepDeviceStaging, StepStagingConfig, UnifiedLmHead, resolve_max_batch,
 };
 
 use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
@@ -123,10 +122,7 @@ impl DeepseekV41Rank {
         // already in the store (`DenseStore::contains`).
         let dense_format = Dsv41DenseFormat::from_env()?;
         // W20 `ONECAT_DSV41_LMHEAD_MAIN` (lm_head_main.rs): checked here, before any weight is read.
-        let head_main = super::lm_head_main::from_env(
-            super::spec::SpecConfig::from_env()?.mode == super::spec::SpecMode::Off,
-        )?;
-        let head_int8 = head_main == super::lm_head_main::HeadMain::Int8;
+        let head_int8 = super::lm_head_main::int8_from_env()?;
         let mut dense_store =
             DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS).with_head_int8(head_int8);
         let mut blocks = super::weight_block::WeightBlocks::from_env()?;
@@ -270,66 +266,16 @@ impl DeepseekV41Rank {
         let final_norm = arena
             .get_opt("norm.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-        // EXL3 checkpoints: the FP16 head shard comes from the dense store, not the arena.
-        // `ONECAT_DSV41_LMHEAD_MAIN=int8`: the store holds it as INT8-QPN8 and kept no FP16 copy.
-        let head_src = match (arena.get_opt("lm_head.weight"), dense.get("lm_head")) {
-            (Some(_), _) if head_int8 => bail!(
-                "{}=int8: this checkpoint's lm_head lies in the .1cw arena; only the EXL3 dense store converts it",
-                super::lm_head_main::ENV
-            ),
-            (Some((meta, p)), _) => Some((
-                LmHeadWeight::RawFp16(DevicePtr::from_raw(p)),
-                meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32,
-            )),
-            (None, Some(LinearWeight::Fp16 { weight, n, .. })) if !head_int8 => {
-                Some((LmHeadWeight::RawFp16(*weight), *n))
-            }
-            (
-                None,
-                Some(
-                    w @ LinearWeight::Int8Qpn8 {
-                        n, k, block_rows, ..
-                    },
-                ),
-            ) if head_int8 => {
-                if *block_rows != *n || *k != hidden_size {
-                    bail!(
-                        "lm_head INT8-QPN8: expected one scale block of [{n}, {hidden_size}], got {w:?}"
-                    );
-                }
-                let (f16, codes, scales) =
-                    super::lm_head_main::head_bytes(*n as usize, *k as usize);
-                info!(
-                    rank,
-                    rows = *n,
-                    cols = *k,
-                    int8_mib = format!("{:.1}", (codes + scales) as f64 / 1048576.0),
-                    fp16_mib_not_kept = format!("{:.1}", f16 as f64 / 1048576.0),
-                    "W20 lm_head main int8: the INT8-QPN8 head computes every logit, the FP16 shard was freed"
-                );
-                Some((LmHeadWeight::Linear(*w), *n))
-            }
-            (None, Some(other)) => bail!(
-                "lm_head from the EXL3 dense store must be {}, got {other:?}",
-                if head_int8 { "INT8-QPN8" } else { "FP16" }
-            ),
-            (None, None) => None,
-        };
+        // EXL3: the head comes from the dense store (INT8-QPN8 under ONECAT_DSV41_LMHEAD_MAIN=int8), else the arena.
         let (lm_head_weight, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
-            match head_src {
-                Some((w, n)) => {
-                    if n == vocab_size {
-                        (w, vocab_size, 0, false)
-                    } else if n > 0 && n * (tp_size as i32) == vocab_size {
-                        (w, n, (rank as i32) * n, true)
-                    } else {
-                        bail!(
-                            "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
-                        );
-                    }
-                }
-                None => (LmHeadWeight::Inactive, 0, 0, false),
-            };
+            super::lm_head_main::head_source(
+                head_int8,
+                arena
+                    .get_opt("lm_head.weight")
+                    .map(|(meta, p)| (meta.shape.first().copied(), DevicePtr::from_raw(p))),
+                dense.get("lm_head"),
+                (rank, tp_size, vocab_size, hidden_size),
+            )?;
 
         let max_batch = resolve_max_batch(plan);
         let dummy_state_slot = max_batch as i32;

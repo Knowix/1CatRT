@@ -22,6 +22,11 @@
 //   - a checkpoint whose head lies in the `.1cw` arena (`init.rs`): only the EXL3 dense store converts.
 
 use anyhow::{Result, bail};
+use onecat_ops::DevicePtr;
+use tracing::info;
+
+use crate::LinearWeight;
+use crate::blocks::LmHeadWeight;
 
 pub(super) const ENV: &str = "ONECAT_DSV41_LMHEAD_MAIN";
 const COPIES: &str = "ONECAT_DSV41_LMHEAD_COPIES";
@@ -60,11 +65,71 @@ pub(super) fn check(head: HeadMain, copies: Option<&str>, spec_off: bool) -> Res
     Ok(())
 }
 
-/// `from_env` + `check`; `spec_off` from the caller (`SpecConfig::from_env`).
-pub(super) fn from_env(spec_off: bool) -> Result<HeadMain> {
+/// Parses and checks the switch (speculative mode from `ONECAT_DSV41_SPEC`); `true` = int8.
+pub(super) fn int8_from_env() -> Result<bool> {
     let head = parse(std::env::var(ENV).ok().as_deref())?;
+    let spec_off = super::spec::SpecConfig::from_env()?.mode == super::spec::SpecMode::Off;
     check(head, std::env::var(COPIES).ok().as_deref(), spec_off)?;
-    Ok(head)
+    Ok(head == HeadMain::Int8)
+}
+
+/// This rank's head for `UnifiedLmHead`: `(weight, vocab_local, vocab_offset, sharded)`. `arena` = the `.1cw` tensor
+/// `lm_head.weight` (`(dim 0, pointer)`), `dense` = the EXL3 dense store's `lm_head`. FP16 from either source when off;
+/// with `int8`, only the dense store's INT8-QPN8 head in one scale block. No head (a PP stage without it) = inactive.
+pub(super) fn head_source(
+    head_int8: bool,
+    arena: Option<(Option<i64>, DevicePtr)>,
+    dense: Option<&LinearWeight>,
+    (rank, tp, vocab_size, hidden): (usize, usize, i32, i32),
+) -> Result<(LmHeadWeight, i32, i32, bool)> {
+    let (w, n) = match (arena, dense) {
+        (Some(_), _) if head_int8 => {
+            bail!(
+                "{ENV}=int8: this checkpoint's lm_head lies in the .1cw arena; only the EXL3 dense store converts it"
+            )
+        }
+        (Some((n, p)), _) => (
+            LmHeadWeight::RawFp16(p),
+            n.unwrap_or(vocab_size as i64) as i32,
+        ),
+        (None, Some(LinearWeight::Fp16 { weight, n, .. })) if !head_int8 => {
+            (LmHeadWeight::RawFp16(*weight), *n)
+        }
+        (
+            None,
+            Some(
+                w @ LinearWeight::Int8Qpn8 {
+                    n, k, block_rows, ..
+                },
+            ),
+        ) if head_int8 => {
+            if *block_rows != *n || *k != hidden {
+                bail!("lm_head INT8-QPN8: expected one scale block of [{n}, {hidden}], got {w:?}");
+            }
+            let (f16, codes, scales) = head_bytes(*n as usize, *k as usize);
+            info!(
+                rank,
+                rows = *n,
+                cols = *k,
+                int8_mib = format!("{:.1}", (codes + scales) as f64 / 1048576.0),
+                fp16_mib_not_kept = format!("{:.1}", f16 as f64 / 1048576.0),
+                "W20 lm_head main int8: the INT8-QPN8 head computes every logit, the FP16 shard was freed"
+            );
+            (LmHeadWeight::Linear(*w), *n)
+        }
+        (None, Some(other)) => bail!(
+            "lm_head from the EXL3 dense store must be {}, got {other:?}",
+            if head_int8 { "INT8-QPN8" } else { "FP16" }
+        ),
+        (None, None) => return Ok((LmHeadWeight::Inactive, 0, 0, false)),
+    };
+    if n == vocab_size {
+        Ok((w, vocab_size, 0, false))
+    } else if n > 0 && n * (tp as i32) == vocab_size {
+        Ok((w, n, (rank as i32) * n, true))
+    } else {
+        bail!("unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp}")
+    }
 }
 
 /// `(fp16 bytes, int8 code bytes, int8 scale bytes)` of a `[n, k]` head shard (`k % 128 == 0`).
