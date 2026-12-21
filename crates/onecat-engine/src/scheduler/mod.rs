@@ -1315,3 +1315,7 @@ mod prefix_share_tests;
 #[cfg(test)]
 #[path = "prompt_skip_tests.rs"]
 mod prompt_skip_tests;
+
+#[cfg(test)]
+#[path = "prefix_state_gate_tests.rs"]
+mod prefix_state_gate_tests;
