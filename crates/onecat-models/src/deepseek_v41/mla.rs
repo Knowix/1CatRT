@@ -18,6 +18,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::dense_gemv::GemvLane;
 use super::types::{
     CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
     linear_forward_fast,
@@ -25,7 +26,7 @@ use super::types::{
 
 impl DeepseekV41Rank {
     #[allow(clippy::too_many_arguments)]
-    fn run_mla_compressor(
+    pub(super) fn run_mla_compressor(
         &self,
         sess: &Session,
         layer: &DeepseekV41Layer,
@@ -202,6 +203,13 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+            self.localidx_shadow_write(
+                idx.idx_cache_slot,
+                layer.ratio,
+                num_tokens,
+                max_blocks_per_seq,
+                stream,
+            )?;
         }
 
         // Rotate compressed latent at `pos - (ratio-1)` and write per-64-group INT8 into DCP cache.
@@ -240,6 +248,14 @@ impl DeepseekV41Rank {
                 virtual_dummy_block: self.dummy_kv_block,
                 phys_dummy_block: self.phys_dummy_kv_block,
             },
+            stream,
+        )?;
+        self.localkv_shadow_write(
+            layer.global_id,
+            comp.comp_cache_slot,
+            layer.ratio,
+            num_tokens,
+            max_blocks_per_seq,
             stream,
         )?;
 
@@ -314,7 +330,7 @@ impl DeepseekV41Rank {
                     self.d_kv_latent.as_mut_ptr()
                 },
                 win_ring_fp16: if direct_ring_write {
-                    self.win_ring_caches[layer.win_cache_slot].as_mut_ptr()
+                    self.win_ring_caches.mut_ptr(layer.win_cache_slot)
                 } else {
                     ptr::null_mut()
                 },
@@ -362,24 +378,37 @@ impl DeepseekV41Rank {
         }
 
         // ---- DCP-Sharded FP16 Window Ring + INT8 Group-64 Compressed Top-512 Attention ----
-        self.run_mla_dcp_attention(
-            sess,
-            comm,
-            layer,
-            num_tokens,
-            max_blocks_per_seq,
-            direct_ring_write,
-            rope_cache_ptr,
-            softmax_scale,
-            stream,
-        )?;
+        if self.localkv_attn_on(comm, layer, direct_ring_write) {
+            self.run_localkv_dcp_attention(
+                sess,
+                comm,
+                layer,
+                num_tokens,
+                max_blocks_per_seq,
+                rope_cache_ptr,
+                softmax_scale,
+                stream,
+            )?;
+        } else {
+            self.run_mla_dcp_attention(
+                sess,
+                comm,
+                layer,
+                num_tokens,
+                max_blocks_per_seq,
+                direct_ring_write,
+                rope_cache_ptr,
+                softmax_scale,
+                stream,
+            )?;
+        }
 
         // Commit last min(q_len, 128) prefill tokens into the 144-entry FP16 Window Ring.
         if !direct_ring_write {
             ops_mla::attn_mla_ring_commit_fp16(
                 &OnecatMlaRingCommitDesc {
                     kv_normed_fp16: self.d_kv_latent.as_ptr(),
-                    win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_mut_ptr(),
+                    win_ring_fp16: self.win_ring_caches.mut_ptr(layer.win_cache_slot),
                     query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
                         .as_typed_ptr::<i32>(),
                     state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
@@ -395,7 +424,7 @@ impl DeepseekV41Rank {
 
         // Grouped low-rank output projection: wo_a -> wo_b + TP4 FP16 AllReduce.
         self.run_grouped_wo_a(sess, &layer.wo_a, num_tokens, stream)?;
-        linear_forward_fast(
+        self.dense_fwd(
             &layer.wo_b,
             sess,
             DevicePtr::from_buf(&self.d_o_mid),
@@ -403,6 +432,7 @@ impl DeepseekV41Rank {
             num_tokens,
             ws_ptr,
             ws_bytes,
+            GemvLane::Main,
             stream,
         )?;
         if self.tp_size > 1 && !skip_output_ar {
