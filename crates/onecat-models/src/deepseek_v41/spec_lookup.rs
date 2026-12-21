@@ -186,6 +186,36 @@ pub fn continuation(hist: &[i32], n: usize, min_match: usize) -> Option<Vec<i32>
     })
 }
 
+/// TEST ONLY (branch optb/w20-lookup-ab, never serving): `ONECAT_DSV41_SPEC_AB=1` switches the arm
+/// with every request, so one engine process compares them on the same load and link state:
+/// 0 = DSpark cut at 4 drafts, 1 = DSpark at K, 2 = DSpark at K + lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbSwitch(u64);
+
+pub const ENV_SPEC_AB: &str = "ONECAT_DSV41_SPEC_AB";
+
+impl AbSwitch {
+    pub fn parse(v: Option<&str>) -> Option<Self> {
+        (v.map(str::trim) == Some("1")).then_some(Self(0))
+    }
+
+    /// A new request starts with the step that holds its position 0 (every rank sees the same steps).
+    pub fn observe_prefill(&mut self, input: &crate::StepInput) {
+        let start = input.query_start_loc.first().copied().unwrap_or(0).max(0) as usize;
+        if input.num_seqs == 1 && input.positions.get(start) == Some(&0) {
+            self.0 += 1;
+        }
+    }
+
+    pub fn arm(&self) -> u64 {
+        self.0 % 3
+    }
+
+    pub fn request(&self) -> u64 {
+        self.0
+    }
+}
+
 impl DeepseekV41Rank {
     /// History of the round's only sequence, with the lookup switch; `None` when off.
     fn spec_lookup(&self, round: &MtpRoundInput) -> Option<(LookupConfig, &[i32])> {
@@ -211,7 +241,11 @@ impl DeepseekV41Rank {
         let (drafts, wide) = if round.materialize_logits {
             (cfg.fill(hist, &drafts, cfg.width), cfg.width)
         } else {
-            cfg.widen(hist, drafts, w)
+            match self.spec.as_ref().and_then(|s| s.ab).map(|a| a.arm()) {
+                Some(0) => cfg.widen(&[], drafts, w.min(4)),
+                Some(1) => cfg.widen(&[], drafts, w),
+                _ => cfg.widen(hist, drafts, w),
+            }
         };
         if let Some(s) = self.spec.as_mut() {
             s.window.widened(w, wide);

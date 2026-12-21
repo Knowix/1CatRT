@@ -200,3 +200,23 @@ fn rounds_emit_the_greedy_stream_with_and_without_lookup() {
     }
     assert!(grown > 500 && wide < plain, "{grown} {wide} {plain}");
 }
+
+#[test]
+fn ab_switch_changes_with_every_request() {
+    assert!(AbSwitch::parse(None).is_none() && AbSwitch::parse(Some("0")).is_none());
+    let mut ab = AbSwitch::parse(Some("1")).unwrap();
+    let step = |positions: Vec<i32>| crate::StepInput {
+        query_start_loc: vec![0, positions.len() as i32],
+        num_seqs: 1,
+        positions,
+        ..super::super::spec::tests::empty_step()
+    };
+    let mut arms = Vec::new();
+    for _ in 0..4 {
+        ab.observe_prefill(&step((0..5).collect()));
+        ab.observe_prefill(&step((5..9).collect())); // the prompt's next chunk
+        ab.observe_prefill(&step(vec![9])); // a plain decode step
+        arms.push(ab.arm());
+    }
+    assert_eq!(arms, [1, 2, 0, 1]);
+}
