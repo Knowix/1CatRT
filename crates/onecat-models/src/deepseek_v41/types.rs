@@ -574,7 +574,9 @@ pub(super) struct DsparkDrafter {
     pub(super) markov_force_gather: bool,
     pub(super) main_norm: DevicePtr,
     pub(super) final_norm: DevicePtr,
+    /// Null when the table is in host RAM (`markov_host`).
     pub(super) markov_embed: DevicePtr,
+    pub(super) markov_host: Option<super::vram_fit::MarkovHost>,
     pub(super) markov_head_bf16: DevicePtr,
     pub(super) layers: Vec<DsparkLayer>,
     pub(super) ctx_rings: Vec<DeviceBuffer>, // [3] each [total_state_slots, 256, 512] FP16

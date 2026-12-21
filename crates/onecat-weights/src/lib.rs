@@ -17,6 +17,7 @@ mod hf_fp8;
 mod hf_linear;
 pub mod int8_qpn8;
 pub mod loader;
+pub mod loader_host;
 mod loader_io;
 pub mod lora;
 pub mod official_dense;

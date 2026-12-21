@@ -320,7 +320,11 @@ impl DeepseekV41Rank {
         // limit, covers C=32xK=6 verify in 1 chunk and cuts 4096-tok prefill chunks by 2.6x!).
         // `d_idx_scores` is dynamically strided by `active_score_stride` per step.
         let idx_score_chunk_rows = DSV41_DCP_CHUNK_ROWS.min(max_step_tokens.max(16));
-        let idx_score_buf_elems = (32 * 1024 * 1024usize).max(idx_score_stride * 96);
+        let idx_score_buf_elems = super::vram_fit::idx_score_elems_from_env(
+            idx_score_stride,
+            idx_score_chunk_rows,
+            plan.max_context,
+        )?;
         let engram_gather_chunk_rows = max_batch.max(256).min(max_step_tokens);
         let idx_topk = DSV41_INDEX_TOPK;
 
@@ -699,7 +703,14 @@ impl DeepseekV41Rank {
                 + (hidden_size as usize).max(2 * moe_inter_local as usize))
             * 2
             + 8 * 1024 * 1024;
-        let ws_alloc_bytes = (160 * 1024 * 1024).max(moe_ws_need.min(320 * 1024 * 1024));
+        let ws_default = (160 * 1024 * 1024).max(moe_ws_need.min(320 * 1024 * 1024));
+        let ws_alloc_bytes = super::vram_fit::workspace_bytes_from_env(ws_default)?;
+        super::vram_fit::check_and_log(
+            rank,
+            embed_vp.is_some(),
+            idx_score_buf_elems,
+            ws_alloc_bytes,
+        )?;
         let d_workspace = sess.alloc_buffer(ws_alloc_bytes)?;
         let d_shared_workspace = sess.alloc_buffer(16 * 1024 * 1024)?;
         let shared_stream = Stream::new(sess, false)?;

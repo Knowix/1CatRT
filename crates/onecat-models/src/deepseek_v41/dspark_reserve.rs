@@ -23,6 +23,7 @@ use super::types::{
     DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_I32_LEN,
     DSPARK_NUM_LAYERS, DSPARK_RING_LEN,
 };
+use super::vram_fit::{MARKOV_EMBED, markov_host_on};
 
 /// Allocation slack over the planned bytes (allocator rounding of ~110 raw tensors and the dense
 /// store; the spec memory plan's S margin).
@@ -102,8 +103,17 @@ pub(super) fn dspark_kv_reserve(
         MainProjSplit::Replicated
     };
     let plan = plan_mtp_rank(&st, tp, rank % tp, split).context("DSpark reserve: load plan")?;
+    // `ONECAT_DSV41_SPEC_MARKOV_HOST=1`: the Markov table goes to host RAM (vram_fit.rs).
+    let host: u64 = if markov_host_on()? {
+        let jobs = plan.raw_jobs.iter();
+        jobs.filter(|j| j.canonical == MARKOV_EMBED)
+            .map(|j| j.device_bytes)
+            .sum()
+    } else {
+        0
+    };
     let r = DsparkReserve::from_parts(
-        plan.bytes.total(),
+        plan.bytes.total() - host,
         dspark_scratch_bytes(total_slots, hidden, tp),
     );
     info!(
