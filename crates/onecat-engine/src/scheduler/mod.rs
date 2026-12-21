@@ -12,6 +12,7 @@ mod loop_guard;
 mod pd_handoff;
 mod policy;
 pub(crate) mod prefix;
+mod prompt_lookahead;
 mod prompt_skip;
 mod spec_cost;
 mod vision_prefix;
@@ -25,6 +26,7 @@ use onecat_kv::{
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, HybridCheckpointLevel, HybridPrefixCache,
     PagedKvPool, RadixEvictionPolicy,
 };
+use onecat_models::deepseek_v41::{PromptLookahead, engram_readahead_tokens};
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
     HybridCheckpointLevelKind, ModelFamily, RadixEvictionPolicyKind, SchedulerPolicyConfig,
@@ -164,6 +166,8 @@ pub struct ScheduledStep {
     /// Optional `(mtp_slot, cached_prefix_tokens)` seeds for model-free N-gram lookup drafters
     /// when a sequence begins prefill after a prefix-cache hit (`positions[0] > 0`).
     pub ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
+    /// Prompt tokens after this prefill step (`ONECAT_DSV41_ENGRAM_READAHEAD=1`, else empty).
+    pub prompt_lookahead: Vec<PromptLookahead>,
 }
 
 pub(super) fn adapter_ids(seqs: &[ScheduledSeqMeta]) -> Vec<i32> {
@@ -253,6 +257,8 @@ pub struct ContinuousScheduler {
     /// W16 D1 guard: per running sequence id, the first row at which a state snapshot is exact again after
     /// a long-prompt skip (end of its last skip-qualified chunk + keep). Saves and split targets below it are refused.
     pub(super) prompt_skip_exact_from: HashMap<u64, usize>,
+    /// Prompt tokens sent ahead with a prefill step (`ONECAT_DSV41_ENGRAM_READAHEAD=1`), 0 = off.
+    pub(super) lookahead_tokens: usize,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -325,6 +331,7 @@ impl ContinuousScheduler {
             prefill_chunk: prefill_chunk.max(1),
             prompt_skip_keep: onecat_models::deepseek_v41::prompt_skip_keep_rows(),
             prompt_skip_exact_from: HashMap::new(),
+            lookahead_tokens: engram_readahead_tokens(),
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
@@ -1312,6 +1319,8 @@ mod hybrid_checkpoint_tests;
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
 
+#[cfg(test)]
+mod prompt_lookahead_tests;
 #[cfg(test)]
 #[path = "prompt_skip_tests.rs"]
 mod prompt_skip_tests;

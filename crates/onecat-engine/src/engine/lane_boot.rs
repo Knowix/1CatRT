@@ -693,6 +693,7 @@ mod tests {
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
+            prompt_lookahead: Vec::new(),
             penalty_csr: None,
         })
     }

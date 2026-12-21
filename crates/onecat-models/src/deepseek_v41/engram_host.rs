@@ -25,6 +25,8 @@ use super::types::{
     DSV41_IMAGE_TOKEN_ID, EngramRowCodec,
 };
 
+pub(super) mod readahead;
+
 const DSV41_ENGRAM_PINNED_TOKENS: usize = 4096;
 const DSV41_ENGRAM_PINNED_SLOTS: usize = 6;
 const DSV41_ENGRAM_DMA_SLOTS: usize = 4;
@@ -157,6 +159,7 @@ pub(super) struct SharedEngramHost {
     ram_pool: Arc<EngramRamPool>,
     cache: Mutex<EngramChannelCache>,
     late: Mutex<Option<Arc<LateRing>>>, // ONECAT_DSV41_ENGRAM_LATE=1 (engram_late.rs)
+    readahead: Mutex<Option<readahead::EngramReadahead>>, // ONECAT_DSV41_ENGRAM_READAHEAD=1
 }
 
 /// Ranks of one engine share a host. Dropping the last rank releases the
@@ -279,7 +282,9 @@ pub(super) fn load_shared_engram_host(
         ))),
         ram_pool,
         late: Mutex::new(None),
+        readahead: Mutex::new(None),
     });
+    host.start_readahead_from_env()?;
     hosts.push(Arc::downgrade(&host));
     Ok(host)
 }
@@ -524,7 +529,9 @@ impl SharedEngramHost {
             let rows_c = Arc::clone(&self.rows);
             let ticket_c = Arc::clone(&ticket);
 
+            let step_fetch = self.readahead_step_fetch(); // stops a running read-ahead; None when off
             let run_fill = move || {
+                let _step_fetch = step_fetch;
                 let res = if let (Some(arm), Some(ring)) = (late_arm, ring) {
                     ring.fill(arm, |dst| {
                         fill_engram_rows_cached(

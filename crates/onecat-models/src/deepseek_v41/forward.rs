@@ -639,6 +639,10 @@ impl ModelRunner for DeepseekV41Rank {
         self.spec_release(slots);
     }
 
+    fn prompt_lookahead(&self, next: &[super::PromptLookahead]) {
+        self.engram_read_ahead(next);
+    }
+
     fn has_mtp(&self) -> bool {
         self.spec.is_some()
     }

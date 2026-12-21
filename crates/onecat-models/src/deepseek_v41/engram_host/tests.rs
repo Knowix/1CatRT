@@ -3,14 +3,14 @@
 
 use super::*;
 
-struct TempFileGuard(PathBuf);
+pub(super) struct TempFileGuard(pub(super) PathBuf);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
 }
 
-fn make_single_token_step(token_id: i32, pos: i32, slot: i32) -> StepInput {
+pub(super) fn make_single_token_step(token_id: i32, pos: i32, slot: i32) -> StepInput {
     StepInput {
         token_ids: vec![token_id],
         positions: vec![pos],
@@ -39,7 +39,7 @@ fn make_single_token_step(token_id: i32, pos: i32, slot: i32) -> StepInput {
     }
 }
 
-fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
+pub(super) fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
     let num_rows = 64usize;
     let codec = EngramRowCodec::Fp8Rows264;
     let mut raw = vec![0u8; num_rows * codec.row_bytes()];
@@ -97,11 +97,12 @@ fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
             pinned_slots: Vec::new(),
         }),
         late: Mutex::new(None),
+        readahead: Mutex::new(None),
     };
     (host, TempFileGuard(path))
 }
 
-fn read_ticket_bytes(ticket: &EngramTicket) -> Vec<u8> {
+pub(super) fn read_ticket_bytes(ticket: &EngramTicket) -> Vec<u8> {
     let (mu, cv) = &**ticket;
     let mut st = mu.lock().unwrap();
     loop {

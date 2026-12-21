@@ -337,6 +337,9 @@ pub trait ModelRunner: Send {
     /// logical active slots back to the decoupled physical GDN pool.
     fn release_gdn_slots(&mut self, _slots: &[i32]) {}
 
+    /// The prompt tokens that follow this eager prefill step (empty unless `ONECAT_DSV41_ENGRAM_READAHEAD=1`).
+    fn prompt_lookahead(&self, _next: &[deepseek_v41::PromptLookahead]) {}
+
     /// Active acceleration profile resolved for this model runner.
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         None

@@ -243,6 +243,7 @@ impl ContinuousScheduler {
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
 
         Some(ScheduledStep {
+            prompt_lookahead: self.plan_prompt_lookahead(&seqs),
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: token_ids.len() as i32,
@@ -484,6 +485,7 @@ impl ContinuousScheduler {
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
         Some(ScheduledStep {
+            prompt_lookahead: Vec::new(),
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: token_ids.len() as i32,
@@ -742,6 +744,7 @@ impl ContinuousScheduler {
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
 
         Some(ScheduledStep {
+            prompt_lookahead: Vec::new(),
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: actual_seqs as i32,

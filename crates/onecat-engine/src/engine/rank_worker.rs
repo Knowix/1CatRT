@@ -603,6 +603,7 @@ fn execute_rank_step(
         }
         None => {
             st.runner.prepare_step(&ctx.sess, &step.input, stream)?;
+            st.runner.prompt_lookahead(&step.prompt_lookahead);
             let caps = ctx.model_cfg.family.capabilities();
             let runner_accepts_empty_logits = ctx.model_cfg.num_gdn_layers() > 0
                 || caps.uses_physical_kv_positions

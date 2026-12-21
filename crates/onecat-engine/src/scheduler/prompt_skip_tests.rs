@@ -10,7 +10,10 @@ use super::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
 use super::{ContinuousScheduler, ScheduledWork};
 use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
-fn make_req(id: u64, len: usize) -> (GenerateRequest, mpsc::UnboundedReceiver<TokenOutput>) {
+pub(super) fn make_req(
+    id: u64,
+    len: usize,
+) -> (GenerateRequest, mpsc::UnboundedReceiver<TokenOutput>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let req = GenerateRequest {
         lora_adapter: None,
@@ -34,7 +37,7 @@ fn make_req(id: u64, len: usize) -> (GenerateRequest, mpsc::UnboundedReceiver<To
     (req, rx)
 }
 
-fn dummy_tokenizer() -> Tokenizer {
+pub(super) fn dummy_tokenizer() -> Tokenizer {
     let entries: Vec<String> = (0..64u32).map(|i| format!("\"t{i}\":{i}")).collect();
     let json = format!(
         r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"t0"}}}}"#,
