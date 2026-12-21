@@ -82,6 +82,8 @@ mod exl3_gpu_check;
 #[cfg(test)]
 mod localkv_tests;
 #[cfg(test)]
+mod prompt_skip_layered_tests;
+#[cfg(test)]
 mod prompt_skip_tests;
 #[cfg(test)]
 mod tests;
@@ -99,7 +101,11 @@ pub use engram_host::readahead::{
     DSV41_ENGRAM_READAHEAD_TOKENS, ENV_ENGRAM_READAHEAD, PromptLookahead, engram_readahead_tokens,
 };
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
-pub use prompt_skip::{DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_skippable, prompt_skip_keep_rows};
+pub use prompt_skip::{
+    DSV41_PROMPT_SKIP_CUT_LAYER, DSV41_PROMPT_SKIP_KEEP_ROWS, DSV41_PROMPT_SKIP_TOP_CUT_LAYER,
+    prompt_chunk_cut_layer, prompt_chunk_skippable, prompt_cut_reach, prompt_skip_keep_rows,
+    prompt_skip_layered,
+};
 pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
     PipelineStageConfig,

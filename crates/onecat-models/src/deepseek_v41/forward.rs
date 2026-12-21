@@ -263,7 +263,7 @@ impl DeepseekV41Rank {
                 )?;
             }
             if self.prompt_skip_kv_only(sess, layer, dims, stream)? {
-                break; // W16 skip step: Layer 20 wrote KV + index keys, 21..39 not needed
+                break; // W16 skip step: the cut layer wrote its KV, the layers above are not needed
             }
 
             // ---- MLA Attention (Q/KV + Compressor + Indexer + Window Ring/DCP INT8 Attn + wo_a/wo_b) ----

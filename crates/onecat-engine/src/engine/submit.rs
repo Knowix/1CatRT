@@ -485,7 +485,7 @@ pub(crate) fn build_ngram_seed_step(seeds: &[(i32, Vec<i32>)]) -> onecat_models:
         max_q_len,
         max_kv_len: max_q_len,
         is_pure_decode: false,
-        prompt_skip_upper: false,
+        prompt_skip_cut: 0,
         mtp_shifted_tokens: Vec::new(),
         mtp_seq_slots,
         mtp_produces_output,

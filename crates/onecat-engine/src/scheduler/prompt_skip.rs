@@ -1,21 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1CatRT optb/w16-skip — scheduler side of the long-prompt skip (opt-in, default OFF).
 //
-// Marks a prefill step `StepInput::prompt_skip_upper` when every chunk in it ends at least `keep` rows
-// before its prompt end and no state checkpoint target falls in `(start, end + keep)`. The chunking is
-// not changed, so the cut is always on a chunk boundary. The model makes the final call (DeepSeek-V4.1
+// Marks a prefill step (`StepInput::prompt_skip_cut` = 20) when every chunk in it ends at least `keep` rows
+// before its prompt end and no state checkpoint target falls in `(start, end + keep)`. With
+// `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1` a chunk nearer than that stops at the first layer (21..=38) whose
+// output nothing later reads (`prompt_chunk_cut_layer`); a step takes the highest cut of its chunks.
+// The chunking is not changed, so the cut is always on a chunk boundary. The model makes the final call (DeepSeek-V4.1
 // only; every other model ignores the hint). Switch: `ONECAT_DSV41_PROMPT_SKIP=1`, single PP stage only.
 //
 // D1 guard (auditor CHECKPOINT-14 section 4): a request admitted later can add a shared-prefix split
 // target to a sequence that is still prefilling. A target below rows that were already skipped would
 // snapshot a stale state of Layers 21..39. Every skip-qualified chunk records, per sequence,
-// `exact_from = end + keep` (the first row at which a snapshot is exact again); split detection never adds
+// `exact_from = end + reach(cut)` (`keep` for cut 20; the first row at which a snapshot is exact again); split detection never adds
 // a target below it and `maybe_plan_gdn_save` refuses (and logs) any save below it. Recording happens for
 // every qualifying chunk, also in steps that end up unmarked, so the guard can only refuse more.
 
 use std::collections::HashMap;
 
-use onecat_models::deepseek_v41::{DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_skippable};
+use onecat_models::deepseek_v41::{
+    DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_cut_layer, prompt_cut_reach,
+};
 
 use super::ContinuousScheduler;
 
@@ -24,6 +28,12 @@ impl ContinuousScheduler {
     /// Clamped to at least 2,668 like the env value (CHECKPOINT-16 F3; CHECKPOINT-14: keep is not tunable).
     pub fn with_prompt_skip_keep(mut self, keep: Option<usize>) -> Self {
         self.prompt_skip_keep = keep.map(|k| k.max(DSV41_PROMPT_SKIP_KEEP_ROWS));
+        self
+    }
+
+    /// Overrides the env-derived layered switch (tests and explicit configs). No effect while the skip is off.
+    pub fn with_prompt_skip_layered(mut self, on: bool) -> Self {
+        self.prompt_skip_layered = on;
         self
     }
 
@@ -41,29 +51,35 @@ impl ContinuousScheduler {
         self.prompt_skip_exact_from.remove(&seq_id);
     }
 
-    /// Whether chunk `[start, end)` of running sequence `idx` qualifies (see `prompt_chunk_skippable`).
-    /// A qualifying chunk raises the sequence's D1 `exact_from` to `end + keep`.
-    pub(super) fn prompt_chunk_skips(&mut self, idx: usize, start: usize, end: usize) -> bool {
-        let Some(keep) = self.prompt_skip_keep.filter(|_| self.prompt_skip_enabled()) else {
-            return false;
-        };
+    /// Folds chunk `[start, end)` of running sequence `idx` into the step's cut: `None` once any chunk must
+    /// run every layer, else the highest cut so far. Each qualifying chunk raises its sequence's D1
+    /// `exact_from` to `end + reach(cut)`, also in steps that end up unmarked.
+    pub(super) fn prompt_chunk_cut(
+        &mut self,
+        step_cut: Option<u8>,
+        idx: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<u8> {
+        let keep = self
+            .prompt_skip_keep
+            .filter(|_| self.prompt_skip_enabled())?;
         let seq = &self.running[idx];
-        let ok = prompt_chunk_skippable(
+        let cut = prompt_chunk_cut_layer(
             start,
             end,
             seq.req.prompt_tokens.len(),
             keep,
+            self.prompt_skip_layered,
             &seq.checkpoint_targets,
-        );
-        if ok {
-            let seq_id = seq.req.id;
-            let running = &self.running;
-            let map = &mut self.prompt_skip_exact_from;
-            map.retain(|id, _| running.iter().any(|s| s.req.id == *id));
-            let from = map.entry(seq_id).or_insert(0);
-            *from = (*from).max(end + keep);
-        }
-        ok
+        )?;
+        let seq_id = seq.req.id;
+        let running = &self.running;
+        let map = &mut self.prompt_skip_exact_from;
+        map.retain(|id, _| running.iter().any(|s| s.req.id == *id));
+        let from = map.entry(seq_id).or_insert(0);
+        *from = (*from).max(end + prompt_cut_reach(cut, keep));
+        Some(step_cut?.max(u8::try_from(cut).ok()?))
     }
 
     /// D1 save-time guard: `false` (logged) when a state snapshot of running sequence `seq_idx` at

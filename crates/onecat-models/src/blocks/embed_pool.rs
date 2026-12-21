@@ -273,7 +273,7 @@ pub fn build_dummy_embed_step(
         max_q_len: n as i32,
         max_kv_len: n as i32,
         is_pure_decode: false,
-        prompt_skip_upper: false,
+        prompt_skip_cut: 0,
         mtp_shifted_tokens: Vec::new(),
         mtp_seq_slots: Vec::new(),
         mtp_produces_output: Vec::new(),

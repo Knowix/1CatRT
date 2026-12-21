@@ -279,32 +279,16 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_layer_attention(
+    /// MLA Q / window-KV projections and ring prep. `Ok(true)`: the indexer's Q was projected in the same launch.
+    pub(super) fn run_mla_qkv_ring_prep(
         &self,
         sess: &Session,
-        comm: Option<&Comm>,
         layer: &DeepseekV41Layer,
-        num_seqs: i32,
         num_tokens: i32,
-        max_q_len: i32,
-        max_kv_len: i32,
-        max_blocks_per_seq: i32,
-        softmax_scale: f32,
-        hidden_elems: usize,
-        skip_output_ar: bool,
-        mode_a_compacted: &mut bool,
+        direct_ring_write: bool,
         stream: OnecatStream,
-    ) -> Result<()> {
-        let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
-        let ws_bytes = self.d_workspace.len();
-        let rope_cache_ptr = if layer.ratio > 0 {
-            DevicePtr::from_buf(&self.compressed_rope_cache)
-        } else {
-            DevicePtr::from_buf(&self.window_rope_cache)
-        };
-        let direct_ring_write = max_q_len <= 16;
-
+    ) -> Result<bool> {
+        let rope_cache_ptr = self.layer_rope_cache(layer);
         // ---- MLA Q & Window KV Projections (fused wq_a+wkv & wq_b+idx.wq_b on QPN8) ----
         let idx_q_precomputed = self.run_mla_qkv_proj(
             sess,
@@ -349,6 +333,64 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        Ok(idx_q_precomputed)
+    }
+
+    fn layer_rope_cache(&self, layer: &DeepseekV41Layer) -> DevicePtr {
+        if layer.ratio > 0 {
+            DevicePtr::from_buf(&self.compressed_rope_cache)
+        } else {
+            DevicePtr::from_buf(&self.window_rope_cache)
+        }
+    }
+
+    /// Commits the last min(q_len, 128) prefill rows of `d_kv_latent` into the 144-entry FP16 window ring.
+    pub(super) fn commit_prefill_ring(
+        &self,
+        layer: &DeepseekV41Layer,
+        num_seqs: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ops_mla::attn_mla_ring_commit_fp16(
+            &OnecatMlaRingCommitDesc {
+                kv_normed_fp16: self.d_kv_latent.as_ptr(),
+                win_ring_fp16: self.win_ring_caches.mut_ptr(layer.win_cache_slot),
+                query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
+                    .as_typed_ptr::<i32>(),
+                state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
+                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                num_seqs,
+                window_size: DSV41_SLIDING_WINDOW,
+                win_ring_len: DSV41_WIN_RING_LEN,
+            },
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_layer_attention(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        layer: &DeepseekV41Layer,
+        num_seqs: i32,
+        num_tokens: i32,
+        max_q_len: i32,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        softmax_scale: f32,
+        hidden_elems: usize,
+        skip_output_ar: bool,
+        mode_a_compacted: &mut bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
+        let ws_bytes = self.d_workspace.len();
+        let rope_cache_ptr = self.layer_rope_cache(layer);
+        let direct_ring_write = max_q_len <= 16;
+
+        let idx_q_precomputed =
+            self.run_mla_qkv_ring_prep(sess, layer, num_tokens, direct_ring_write, stream)?;
 
         if let Some(comp) = &layer.compressor {
             self.run_mla_compressor(
@@ -403,23 +445,8 @@ impl DeepseekV41Rank {
             )?;
         }
 
-        // Commit last min(q_len, 128) prefill tokens into the 144-entry FP16 Window Ring.
         if !direct_ring_write {
-            ops_mla::attn_mla_ring_commit_fp16(
-                &OnecatMlaRingCommitDesc {
-                    kv_normed_fp16: self.d_kv_latent.as_ptr(),
-                    win_ring_fp16: self.win_ring_caches.mut_ptr(layer.win_cache_slot),
-                    query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                        .as_typed_ptr::<i32>(),
-                    state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
-                        .as_typed_ptr::<i32>(),
-                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                    num_seqs,
-                    window_size: DSV41_SLIDING_WINDOW,
-                    win_ring_len: DSV41_WIN_RING_LEN,
-                },
-                stream,
-            )?;
+            self.commit_prefill_ring(layer, num_seqs, stream)?;
         }
 
         // Grouped low-rank output projection: wo_a -> wo_b + TP4 FP16 AllReduce.

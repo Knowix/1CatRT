@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1CatRT optb/w16-skip — scheduler tests for the long-prompt skip hint (`StepInput::prompt_skip_upper`).
+// 1CatRT optb/w16-skip — scheduler tests for the long-prompt skip hint (`StepInput::prompt_skip_cut`).
 
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use onecat_models::deepseek_v41::DSV41_PROMPT_SKIP_KEEP_ROWS as KEEP;
@@ -46,7 +46,7 @@ pub(super) fn dummy_tokenizer() -> Tokenizer {
     Tokenizer::from_bytes(json.as_bytes()).unwrap()
 }
 
-/// One prefill step of a single sequence: `(start, end, prompt_skip_upper, saves_state)`.
+/// One prefill step of a single sequence: `(start, end, prompt_skip_cut, saves_state)`.
 type Chunk = (usize, usize, bool, bool);
 
 // The D1 tests rely on the guard after 4,096 skipped rows covering the split row 4,992.
@@ -67,7 +67,7 @@ fn run_prefill(sched: &mut ContinuousScheduler, id: u64, len: usize) -> Vec<Chun
         out.push((
             a,
             b,
-            step.input.prompt_skip_upper,
+            step.input.prompt_skip_cut != 0,
             !step.save_gdn_copies.is_empty(),
         ));
         let sampled = vec![7i32; step.seqs.len()];
@@ -126,7 +126,7 @@ fn mixed_step_with_a_finishing_sequence_is_not_marked() {
         panic!("expected a prefill step");
     };
     assert_eq!(step.input.num_seqs, 2, "both prompts share the first step");
-    assert!(!step.input.prompt_skip_upper);
+    assert!(step.input.prompt_skip_cut == 0);
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn drive(
         let Some(ScheduledWork::Standard(step)) = sched.schedule_next() else {
             break;
         };
-        if step.input.prompt_skip_upper {
+        if step.input.prompt_skip_cut != 0 {
             let n = step.input.num_seqs as usize;
             let q = &step.input.query_start_loc;
             for i in 0..n {
