@@ -6,8 +6,11 @@
 //     rounding), for the row counts of real chunks and for odd ones; rows of others are left untouched;
 //   - the gather moves every byte of every range, with one copy and with three, empty and uneven ranges included;
 //   - no word of a stage buffer is written by two ranks in one call, and no write lands outside a sender's room;
+//   - the dealt-out layout of row_owned_layout.h (proposed, not used by the engine) places every row once, keeps groups of
+//     16 together and splits every end of a step evenly;
 //   - negative controls: another adding order, and one flipped input bit, are found.
 #include "comm/nvlink_row_owned.cuh"
+#include "row_owned_layout.h"
 
 #include <atomic>
 #include <cmath>
@@ -269,6 +272,25 @@ int main() {
     size_t sum = 0;
     for (int p = 0; p < 4; ++p) sum += ro_len(p, 128, rows);
     EXPECT(sum == rows, "slices of %zu rows cover %zu", rows, sum);
+  }
+
+  {
+    using namespace ro_layout;
+    std::vector<int> seen(kRows, 0);
+    for (int r = 0; r < kRows; ++r) {
+      const int q = pos_dealt(r);
+      if (q >= 0 && q < kRows) ++seen[static_cast<size_t>(q)];
+      EXPECT(q % kGroup == r % kGroup && pos_dealt(r - r % kGroup) == q - q % kGroup, "row %d leaves its group", r);
+    }
+    for (int q = 0; q < kRows; ++q) EXPECT(seen[static_cast<size_t>(q)] == 1, "packed row %d used %d times", q, seen[static_cast<size_t>(q)]);
+    for (int end = kGroup; end <= kRows; end += kGroup)
+      for (int first = 0; first < end; first += kGroup) {
+        int n[kRanks] = {};
+        for (int r = first; r < end; ++r) ++n[owner(pos_dealt(r))];
+        int lo = n[0], hi = n[0];
+        for (int v : n) lo = v < lo ? v : lo, hi = v > hi ? v : hi;
+        EXPECT(hi - lo <= kGroup, "rows %d..%d: cards hold %d to %d", first, end, lo, hi);
+      }
   }
 
   // Row counts of real chunks at a narrow row (the full width moves the same indices further), then uneven ones.
