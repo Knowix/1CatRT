@@ -64,8 +64,7 @@ impl DeepseekV41Rank {
         super::diag_capture::check_at_load(plan.enable_cudagraph, rank)?;
         super::layer_probe::check_at_load(plan.enable_cudagraph, rank)?; // W18 probe: eager only
         super::engram_peer::maybe_start_engram_peer_server();
-        // W9 router-id log (ONECAT_DSV41_ROUTE_LOG_DIR): eager only, refused with graphs on.
-        super::route_log::check_at_load(plan.enable_cudagraph, rank, tp_size)?;
+        super::route_log::check_at_load(plan.enable_cudagraph, rank, tp_size)?; // W9: eager only
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
         let mut vt = super::vram_trace::VramTrace::new(sess, rank);

@@ -469,8 +469,7 @@ pub struct Dsv41Spec {
     pub phases: PhaseTimer,
     /// `ONECAT_DSV41_SPEC_ENGRAM_PREFETCH=1` (`spec_prefetch.rs`); off by default.
     pub engram_prefetch: bool,
-    /// `ONECAT_DSV41_SPEC_CONF` / `_WINDOW` (`spec_window.rs`); off by default.
-    pub window: SpecWindow,
+    pub window: SpecWindow, // ONECAT_DSV41_SPEC_CONF / _WINDOW (spec_window.rs); off by default
 }
 
 impl Dsv41Spec {
