@@ -10,6 +10,7 @@ mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
+mod spec_extra_capture;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;

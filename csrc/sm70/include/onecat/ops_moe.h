@@ -299,6 +299,114 @@ OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
                                      const OnecatMoeGgufDesc* desc,
                                      OnecatStream stream);
 
+// ---- EXL3 trellis (ExLlamaV3 mul1) routed-expert MoE: fused decode, zero dequant ----
+// Each projection's trellis is ExLlamaV3's native int16 [k/16, n/16, 8 * k2]
+// tile layout (no repack). All experts of one projection live in one buffer:
+// expert e starts at uint32-word offset expert_offsets[e] and is stored at
+// rate k2 = expert_k2[e] = 2 * bits in {2, 3, 4, 5} (K = 1, 1.5, 2, 2.5;
+// odd k2 = ExLlamaV3 half-integer rate). codebook uses ExLlamaV3 cb ids and
+// must be 2 (mul1). uniform_k2 = 2..5 asserts every expert of the launch has
+// that rate (expert_k2 may then be NULL); 0 reads expert_k2 per expert.
+typedef struct OnecatMoeExl3GemvDesc {
+  const void* trellis;            // uint32 words of all experts
+  const int64_t* expert_offsets;  // [num_experts] device, word offset per expert
+  const int32_t* expert_k2;       // [num_experts] device (NULL if uniform_k2 > 0)
+  const int32_t* slot_expert;     // [num_slots] device; -1 skips (per-slot mode)
+  const int32_t* group_expert;    // Optional [num_groups]: grouped (prefill) mode
+  const int32_t* group_rows;      // [num_groups * 8] slot per row or -1
+  const void* x;                  // [num_slots, k] FP16 rotated-basis input
+  float* y;                       // [ksplit, num_slots, n] FP32 partial sums
+  int32_t num_slots;
+  int32_t num_groups;
+  int32_t k;                      // multiple of 16
+  int32_t n;                      // multiple of 32
+  int32_t ksplit;                 // 1..8 (consumer sums partials in order)
+  int32_t uniform_k2;
+  int32_t codebook;
+} OnecatMoeExl3GemvDesc;
+
+OnecatStatus onecat_moe_exl3_gemv(OnecatSession sess,
+                                  const OnecatMoeExl3GemvDesc* desc,
+                                  OnecatStream stream);
+
+// Full routed MoE: pre (had128 * suh) -> gate+up gemv -> clamped SwiGLU mid
+// -> down gemv -> weighted top_k sum. w1 = gate, w3 = up (sharing offsets /
+// k2), w2 = down. suh / svh are per-expert FP16 [E, dim]. output is the
+// FP32 sum over this launch's experts (-1 ids contribute nothing).
+typedef struct OnecatMoeExl3Desc {
+  const void* hidden_states;      // [num_tokens, hidden_size] FP16
+  const int32_t* expert_ids;      // [num_tokens, top_k]; -1 = not this rank
+  const float* expert_weights;    // [num_tokens, top_k]
+  const void* w1_trellis;
+  const void* w3_trellis;
+  const void* w2_trellis;
+  const int64_t* w13_offsets;     // [num_experts]
+  const int32_t* w13_k2;          // [num_experts]
+  const int64_t* w2_offsets;      // [num_experts]
+  const int32_t* w2_k2;           // [num_experts]
+  const void* w1_suh;             // [E, hidden] FP16
+  const void* w1_svh;             // [E, inter]
+  const void* w3_suh;             // [E, hidden]
+  const void* w3_svh;             // [E, inter]
+  const void* w2_suh;             // [E, inter]
+  const void* w2_svh;             // [E, hidden]
+  float* output;                  // [num_tokens, hidden_size] FP32
+  void* workspace;                // onecat_moe_exl3_workspace_size bytes
+  size_t workspace_bytes;
+  int32_t num_tokens;
+  int32_t num_experts;
+  int32_t top_k;
+  int32_t hidden_size;            // multiple of 128
+  int32_t intermediate_size;      // multiple of 128
+  int32_t ksplit;                 // 1..8
+  int32_t uniform_k2;             // 0, or 2..5 for all three projections
+  int32_t codebook;               // 2 (mul1)
+  float swiglu_limit;             // <= 0 disables clamp (DSv4.1 uses 10.0)
+} OnecatMoeExl3Desc;
+
+OnecatStatus onecat_moe_exl3_workspace_size(const OnecatMoeExl3Desc* desc,
+                                            size_t* out_bytes);
+
+OnecatStatus onecat_moe_exl3_forward(OnecatSession sess,
+                                     const OnecatMoeExl3Desc* desc,
+                                     OnecatStream stream);
+
+// decode2 path (opt-in, kernels/moe/moe_exl3_v2.cu): bit-identical output to
+// onecat_moe_exl3_forward at the same ksplit (class-uniform lanes, constant
+// window offsets). Same workspace (onecat_moe_exl3_workspace_size); hidden
+// and intermediate multiples of 128. expert_map (optional, [E_global]):
+// expert_ids are global router ids, mapped in-kernel to local ids (-1 =
+// other rank). flags: ONECAT_MOE_EXL3_F2_GROUP decodes each expert once for
+// up to 8 of its slots (same bits as per-slot; used when 1 < slots <= 256).
+#define ONECAT_MOE_EXL3_F2_GROUP 1
+OnecatStatus onecat_moe_exl3_forward2(OnecatSession sess,
+                                      const OnecatMoeExl3Desc* desc,
+                                      const int32_t* expert_map, int32_t flags,
+                                      OnecatStream stream);
+// Gemv of the decode2 path (tests / benchmarks): x in decode2 pair-permuted
+// order per 16-element k-tile (half2 pairs 0,4,1,5,2,6,3,7); n multiple of
+// 128; per-slot mode only (group_expert must be NULL); flags as above.
+OnecatStatus onecat_moe_exl3_gemv2(OnecatSession sess,
+                                   const OnecatMoeExl3GemvDesc* desc,
+                                   const int32_t* expert_map, int32_t flags,
+                                   OnecatStream stream);
+
+// Prefill variant of onecat_moe_exl3_forward (same desc, same output): slots
+// are grouped per local expert so each decoded tile serves all of an
+// expert's tokens. Each output row is meant to be bit-identical to the
+// per-slot path (same k-split, k order, mma and reductions). Syncs `stream`
+// once per token range to size the rows: NOT graph capturable (returns
+// ONECAT_ERR_UNSUPPORTED while capturing). Any workspace that holds the index
+// arrays plus one token's rows works (larger ranges are halved to fit);
+// onecat_moe_exl3_grouped_workspace_size gives the no-halving size (every
+// slot local).
+OnecatStatus onecat_moe_exl3_grouped_workspace_size(const OnecatMoeExl3Desc* desc,
+                                                    size_t* out_bytes);
+
+OnecatStatus onecat_moe_exl3_forward_grouped(OnecatSession sess,
+                                             const OnecatMoeExl3Desc* desc,
+                                             OnecatStream stream);
+
 // ---- Wave-2.2.1 Native NVFP4 Skinny & Grouped MoE (Decode + Prefill) ----
 typedef struct OnecatMoeNvfp4PrepackDesc {
   const void* raw_codes;   // [num_experts, n_rows, k_cols/2] uint8 RAW E2M1

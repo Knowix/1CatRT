@@ -1132,10 +1132,23 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_ERR_UNSUPPORTED;
   }
 
+  // Prefill-sized calls (count > kOneShotMaxElems): pipelined pair-first path,
+  // same rank-order arithmetic as RS+AG below; UNSUPPORTED -> unchanged path.
+  if (comm->p2p_group && comm->p2p_group->pcomm.mode != PcMode::OFF) {
+    const OnecatStatus ps =
+        prefill_bulk_all_reduce(comm, send_buf, recv_buf, count, dtype, stream);
+    if (ps != ONECAT_ERR_UNSUPPORTED) return ps;
+  }
+
   auto& g = *comm->p2p_group;
   if (!g.has_device_comm()) {
     return p2p_all_reduce_non_p2p_fallback(comm, send_buf, recv_buf, count,
                                            dtype, stream);
+  }
+  if (g.hier.mode != HierTp4Mode::OFF) {
+    const OnecatStatus hs =
+        hier_tp4_all_reduce(comm, send_buf, recv_buf, count, dtype, stream);
+    if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
   }
 
   detail::ScopedDevice sd(comm->device_id);
@@ -1253,6 +1266,22 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t send_count,
                             OnecatDtype dtype, OnecatStream stream) {
+  // Pair-first path first (bytes only, identical result); UNSUPPORTED -> flat.
+  if (send_count != 0 && comm->p2p_group &&
+      comm->p2p_group->hgather.mode != HierGatherMode::OFF) {
+    const size_t eb = dtype_element_bytes(dtype);
+    if (eb != 0) {
+      const OnecatStatus hs =
+          hier_tp4_all_gather(comm, send_buf, recv_buf, send_count * eb, stream);
+      if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
+    }
+  }
+  return p2p_all_gather_flat(comm, send_buf, recv_buf, send_count, dtype, stream);
+}
+
+OnecatStatus p2p_all_gather_flat(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t send_count,
+                                 OnecatDtype dtype, OnecatStream stream) {
   if (send_count == 0) {
     return ONECAT_OK;
   }
@@ -1261,6 +1290,13 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
     detail::set_last_error("onecat_comm_all_gather: unsupported dtype %d",
                            static_cast<int>(dtype));
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  // Prefill-sized slices: pipelined pair-first path (bytes only, identical
+  // output); UNSUPPORTED -> unchanged path below.
+  if (comm->p2p_group && comm->p2p_group->pcomm.mode != PcMode::OFF) {
+    const OnecatStatus ps =
+        prefill_bulk_all_gather(comm, send_buf, recv_buf, send_count * elem_bytes, stream);
+    if (ps != ONECAT_ERR_UNSUPPORTED) return ps;
   }
 
   auto& g = *comm->p2p_group;
@@ -1296,8 +1332,11 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }
-    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4) {
+    // Host-mapped PCIe: skip the 32x256 per-word LL spin grid (every thread
+    // polls its own 16-byte packet in pinned host RAM); the 1-shot stage +
+    // flag-barrier + bulk-read path below is ~7x faster there on SM70 TP4.
+    if (!g.host_mapped && (W == 2 || W == 4) && slice_bytes >= 8u &&
+        (slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= kAgLlChanU4) {
       if (W == 4) p2p_allgather_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       else p2p_allgather_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());
