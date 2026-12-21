@@ -22,7 +22,8 @@ use crate::blocks::require_comm;
 use super::DeepseekV41Rank;
 use super::engram_dump;
 use super::engram_full::{engram_full_active, engram_full_assemble, engram_full_slot};
-use super::engram_host::wait_engram_ticket_and_upload;
+use super::engram_host::order::FetchAfter;
+use super::engram_host::{EngramTicket, wait_engram_ticket_and_upload};
 use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, EngramRowCodec};
 use onecat_weights::{SafetensorsSource, SourceDtype, WeightSource};
 
@@ -304,17 +305,35 @@ impl DeepseekV41Rank {
         async_bg: bool,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.prepare_engram_rows_ordered(input, padded_tokens, async_bg, false, stream)
+    }
+
+    /// `in_order`: each channel's fetch starts when the one before it is done (`engram_host/order.rs`).
+    pub(super) fn prepare_engram_rows_ordered(
+        &self,
+        input: &StepInput,
+        padded_tokens: usize,
+        async_bg: bool,
+        in_order: bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
         self.engram_late_check()?;
+        let mut after = None;
         for channel in &self.engram_channels {
             // Reclaim finished pinned DMA buffers before acquiring the next step's pinned slot.
             channel.dma_ring.drain_ready()?;
-            let ticket = channel.host.start_fetch_for_step(
+            let (ticket, _) = channel.host.start_fetch(
                 self.rank,
                 self.tp_size,
                 input,
                 padded_tokens,
                 async_bg,
+                false,
+                after.as_ref(),
             )?;
+            if in_order {
+                after = Some(FetchAfter::new(&channel.host, EngramTicket::clone(&ticket)));
+            }
             let mut pending = channel
                 .pending
                 .lock()

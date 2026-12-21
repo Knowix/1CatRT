@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::super::super::engram_late::new_late_ring;
 use super::super::super::types::EngramRowCodec;
+use super::super::order::FetchAfter;
 use super::super::tests::{TempFileGuard, read_ticket_bytes, verify_step};
 use super::super::{EngramTicket, EngramTicketState, SharedEngramHost};
 use super::readahead_tests::{ROWS, ahead, cached_rows, chunk, host, prompt, wait_idle};
@@ -178,9 +179,16 @@ fn random_schedules_of_four_ranks_and_two_channels() {
                             if !first[k].swap(true, Ordering::AcqRel) && rank != 0 {
                                 others_first.fetch_add(1, Ordering::Relaxed);
                             }
+                            // Every second schedule: channel 1 after channel 0 (ONECAT_DSV41_ENGRAM_L1_FIRST).
+                            let mut after = None;
                             for (h, _) in hosts {
                                 let bg = rng.below(8) != 0;
-                                let t = h.start_fetch_for_step(rank, 4, step, b - a, bg).unwrap();
+                                let (t, _) = h
+                                    .start_fetch(rank, 4, step, b - a, bg, false, after.as_ref())
+                                    .unwrap();
+                                if schedule % 2 == 1 {
+                                    after = Some(FetchAfter::new(h, EngramTicket::clone(&t)));
+                                }
                                 tickets.push((*a, *b, t));
                             }
                             if rank == 0 {
@@ -255,7 +263,7 @@ fn the_late_ring_holds_the_same_bytes() {
         let got: Vec<_> = (0..tp)
             .map(|r| {
                 let r = (r0 + r) % tp;
-                let (t, arm) = on.start_fetch(r, tp, &step, pad, true, true).unwrap();
+                let (t, arm) = on.start_fetch(r, tp, &step, pad, true, true, None).unwrap();
                 (r, t, arm.expect("late arm"))
             })
             .collect();

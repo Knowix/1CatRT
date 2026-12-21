@@ -22,6 +22,7 @@ use crate::{
 };
 
 use super::DeepseekV41Rank;
+use super::engram_host::order::l1_first;
 use super::types::{
     DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
 };
@@ -427,7 +428,8 @@ impl DeepseekV41Rank {
         // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
         // ONECAT_DSV41_HOSTGAP=1: every step (decode too) waits for its rows at the Engram layer instead.
         let async_engram = input.num_tokens > 32 || self.hostgap;
-        self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
+        let (rows, in_order) = (input.num_tokens as usize, l1_first(input));
+        self.prepare_engram_rows_ordered(input, rows, async_engram, in_order, stream)?;
         self.localkv_prepare(input, stream)?;
         self.upload_step_noting_skip(input, stream)
     }
