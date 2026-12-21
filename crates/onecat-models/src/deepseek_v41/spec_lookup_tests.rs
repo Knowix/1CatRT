@@ -221,4 +221,14 @@ fn ab_switch_changes_with_every_request() {
         arms.push(ab.arm());
     }
     assert_eq!(arms, [0, 1, 2, 0]);
+    // A prompt behind a cached prefix: the engine sends the cached part first (seed step, from 0),
+    // then the prompt's own piece. One request, and none without the seed step.
+    let mut ab = AbSwitch::parse(Some("012")).unwrap().unwrap();
+    for i in 0..3 {
+        ab.observe_prefill(&step((0..16).collect()));
+        ab.observe_prefill(&step((16..20).collect()));
+        assert_eq!((ab.arm(), ab.request()), (i as u8, i + 1));
+    }
+    ab.observe_prefill(&step((16..20).collect()));
+    assert_eq!((ab.arm(), ab.request()), (2, 3));
 }
