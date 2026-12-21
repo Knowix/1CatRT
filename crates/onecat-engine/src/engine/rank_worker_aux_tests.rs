@@ -84,7 +84,7 @@ fn scheduler(woken: bool) -> ContinuousScheduler {
             usable_gdn_slots: 32,
             num_gdn_prefix_slots: 8,
             gdn_prefix_slot_start: 33,
-            graph_max_kv_len: 16_384,
+            graph_max_kv_len: Default::default(),
             kv_host_bytes_per_block: 0,
             gdn_host_bytes_per_slot: 0,
             supports_embeddings: false,
