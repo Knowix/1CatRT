@@ -10,8 +10,9 @@ use anyhow::{Context, Result, bail};
 use onecat_kv::{HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCachePrefetchOp};
 use onecat_models::blocks::{GraphBucketPolicy, PagedKvArena};
 use onecat_models::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
-    build_model_runner, spec_graph_key, start_rank_sidecar_prefetch,
+    GraphKvLimits, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
+    boot_graph_keys, build_model_runner, is_long_graph_key, prepare_keyed_capture, spec_graph_key,
+    start_rank_sidecar_prefetch,
 };
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
@@ -21,10 +22,11 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
-use super::sampler::SamplerBuffers;
+use super::spec_extra_capture::capture_extra_verify_widths;
 use super::types::{
     OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
 };
+use super::{local_copy, park_host::RankHostTier, sampler::SamplerBuffers};
 
 pub(super) const MTP_GRAPH_BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
 const MAX_RECYCLED_GDN_HOST_BUFS: usize = 32;
@@ -242,7 +244,7 @@ impl Drop for RankHiCacheHost {
 pub(super) struct ActiveRankState {
     pub(super) graph_cache: GraphCache,
     pub(super) overlap: OverlapRankState,
-    pub(super) hicache_host: Option<RankHiCacheHost>,
+    pub(super) hicache_host: Option<RankHostTier>,
     pub(super) sampler_bufs: SamplerBuffers,
     pub(super) runner: Box<dyn ModelRunner>,
     pub(super) captured_decode_buckets: HashSet<usize>,
@@ -284,7 +286,7 @@ pub(super) fn query_used_vram(device_id: i32) -> u64 {
         .map_or(0, |i| i.total_vram_bytes.saturating_sub(i.free_vram_bytes))
 }
 
-/// Captures one decode bucket `bucket` in TP lockstep (warmup -> barrier -> capture -> barrier).
+/// Captures one decode graph (key `bucket`) in TP lockstep (warmup -> barrier -> capture -> barrier).
 /// Every rank executes all barrier waits unconditionally even on warmup/capture error.
 pub(super) fn capture_decode_bucket_lockstep(
     ctx: &RankCtx,
@@ -295,7 +297,7 @@ pub(super) fn capture_decode_bucket_lockstep(
     stream: OnecatStream,
 ) -> Result<bool> {
     let prep_res = (|| -> Result<onecat_models::GraphCaptureDims> {
-        let dims = runner.prepare_graph_capture(&ctx.sess, bucket, stream)?;
+        let dims = prepare_keyed_capture(runner, &ctx.sess, bucket, stream)?;
         runner.forward_prepared(&ctx.sess, ctx.comm.as_ref(), dims, None, stream)?;
         stream_sync(stream)?;
         Ok(dims)
@@ -311,7 +313,7 @@ pub(super) fn capture_decode_bucket_lockstep(
         let res = (|| -> Result<()> {
             graph_cache.begin_capture(stream)?;
             let fwd = runner.forward_prepared(&ctx.sess, ctx.comm.as_ref(), dims, None, stream);
-            let end = graph_cache.end_capture(bucket as u64, stream);
+            let end = graph_cache.end_capture(local_copy::capture_key(runner, bucket), stream);
             fwd?;
             end?;
             Ok(())
@@ -345,11 +347,11 @@ pub(super) fn capture_decode_bucket_lockstep(
         }
         return Ok(false);
     }
-    Ok(true)
+    local_copy::capture_copy_graph(ctx, runner, graph_cache, bucket, strict_fail, stream)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_mtp_phase(
+pub(super) fn capture_mtp_phase(
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,
     graph_barrier: &Barrier,
@@ -490,6 +492,9 @@ pub(super) fn capture_mtp_bucket_lockstep(
         }
         return Ok(false);
     }
+    if k == max_k {
+        capture_extra_verify_widths(ctx, runner, graph_cache, b, k, stream)?;
+    }
     Ok(true)
 }
 
@@ -555,14 +560,13 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let has_recurrent_prefix_state = ctx
-            .model_cfg
-            .has_recurrent_prefix_state(runner.num_gdn_prefix_slots());
-        let hicache_host = RankHiCacheHost::alloc(
+        let has_recurrent_prefix_state = ctx.model_cfg.has_recurrent_prefix_state();
+        let hicache_host = RankHostTier::alloc(
             &ctx.sess,
             ctx.rank,
             ctx.world_size,
             &ctx.plan,
+            ctx.model_cfg.family,
             has_recurrent_prefix_state,
             runner.as_ref(),
         )?;
@@ -617,6 +621,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
     let mut failed_decode_buckets = HashSet::new();
     let eager_decode = GraphBucketPolicy::priority_eager_with_lazy(max_batch)
         .select_eager_buckets(&ctx.plan.graph_buckets);
+    let eager_decode = boot_graph_keys(eager_decode, runner.long_graph_max_kv_len());
     if ctx.plan.enable_cudagraph {
         for bucket in eager_decode {
             let ok = capture_decode_bucket_lockstep(
@@ -631,7 +636,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
                 failed_decode_buckets.insert(bucket);
                 break;
             }
-            captured_buckets.push(bucket);
+            captured_buckets.extend((!is_long_graph_key(bucket)).then_some(bucket));
             captured_decode_buckets.insert(bucket);
         }
     }
@@ -747,7 +752,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),
         gdn_prefix_slot_start: runner.gdn_prefix_slot_start(),
-        graph_max_kv_len: runner.graph_max_kv_len(),
+        graph_max_kv_len: GraphKvLimits::of(runner.as_ref()),
         kv_host_bytes_per_block: runner.kv_host_bytes_per_block(),
         gdn_host_bytes_per_slot: runner.gdn_host_bytes_per_slot(),
         supports_embeddings: runner.supports_embeddings(),
