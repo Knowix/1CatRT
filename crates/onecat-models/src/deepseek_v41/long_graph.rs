@@ -83,6 +83,7 @@ impl DeepseekV41Rank {
         // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
         super::engram_dump::note_graph_capture();
         self.localkv.reset_step();
+        self.localcopy.prepare_capture(bucket_size, stream)?;
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,

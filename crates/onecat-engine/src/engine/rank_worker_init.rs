@@ -22,12 +22,11 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
-use super::park_host::RankHostTier;
-use super::sampler::SamplerBuffers;
 use super::spec_extra_capture::capture_extra_verify_widths;
 use super::types::{
     OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
 };
+use super::{local_copy, park_host::RankHostTier, sampler::SamplerBuffers};
 
 pub(super) const MTP_GRAPH_BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
 const MAX_RECYCLED_GDN_HOST_BUFS: usize = 32;
@@ -314,7 +313,7 @@ pub(super) fn capture_decode_bucket_lockstep(
         let res = (|| -> Result<()> {
             graph_cache.begin_capture(stream)?;
             let fwd = runner.forward_prepared(&ctx.sess, ctx.comm.as_ref(), dims, None, stream);
-            let end = graph_cache.end_capture(bucket as u64, stream);
+            let end = graph_cache.end_capture(local_copy::capture_key(runner, bucket), stream);
             fwd?;
             end?;
             Ok(())
@@ -348,7 +347,7 @@ pub(super) fn capture_decode_bucket_lockstep(
         }
         return Ok(false);
     }
-    Ok(true)
+    local_copy::capture_copy_graph(ctx, runner, graph_cache, bucket, strict_fail, stream)
 }
 
 #[allow(clippy::too_many_arguments)]

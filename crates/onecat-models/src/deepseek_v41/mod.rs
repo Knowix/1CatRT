@@ -36,6 +36,8 @@ mod forward;
 mod host_park;
 mod init;
 mod layer_probe;
+mod localcopy;
+mod localcopy_plan;
 mod localidx;
 mod localkv;
 mod localkv_plan;
@@ -84,6 +86,8 @@ mod engram_v9c_check;
 mod engram_wkv_tests;
 #[cfg(test)]
 mod exl3_gpu_check;
+#[cfg(test)]
+mod localcopy_tests;
 #[cfg(test)]
 mod localkv_tests;
 #[cfg(test)]
@@ -267,6 +271,7 @@ pub struct DeepseekV41Rank {
     d_dcp_q_ag: DeviceBuffer,             // [dcp_size, dcp_chunk_rows, local_q_heads * 512] FP16
     d_dcp_o_lse_send: DeviceBuffer,       // [dcp_size * dcp_slot_bytes]
     d_dcp_o_lse_recv: DeviceBuffer,       // [dcp_size * dcp_size * dcp_slot_bytes]
+    localcopy: localcopy::LocalCopy, // KV copies of active requests (ONECAT_DSV41_LOCALCOPY, default off)
     localkv: localkv::LocalKv, // W13 lever 3 prefill shadow (ONECAT_PREFILL_LOCALKV, default off)
     localidx: localidx::LocalIdx, // W13 #5 index-key shadow (ONECAT_PREFILL_LOCALIDX, default off)
     d_router_logits: DeviceBuffer, // [max_tokens, 384] FP32

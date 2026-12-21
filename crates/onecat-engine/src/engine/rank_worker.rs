@@ -599,7 +599,7 @@ fn execute_rank_step(
         Some(bucket) => {
             st.runner
                 .prepare_graph_replay(&ctx.sess, &step.input, key_bucket(bucket), stream)?;
-            st.graph_cache.launch(bucket as u64, stream)?;
+            super::local_copy::launch_decode_graph(ctx.comm.as_ref(), st, bucket, stream)?;
         }
         None => {
             st.runner.prepare_step(&ctx.sess, &step.input, stream)?;

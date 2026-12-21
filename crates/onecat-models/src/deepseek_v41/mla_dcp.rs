@@ -534,7 +534,20 @@ impl DeepseekV41Rank {
             (DevicePtr::null(), DevicePtr::null(), false)
         };
 
-        let use_dcp = has_comp && self.dcp_size > 1;
+        // Copy graph (ONECAT_DSV41_LOCALCOPY): the whole KV of every row is local, so dcp_size 1.
+        let copy = self
+            .localcopy
+            .view(layer.comp_cache_slot.filter(|_| has_comp));
+        let use_dcp = has_comp && self.dcp_size > 1 && copy.is_none();
+        let (comp_i8_ptr, comp_sc_ptr, block_table_ptr, phys_dummy) = match copy {
+            Some(v) => (v.kv_i8, v.scales, v.block_table, v.phys_dummy),
+            None => (
+                comp_i8_ptr,
+                comp_sc_ptr,
+                DevicePtr::from_buf(&self.step_io.d_block_table),
+                self.phys_dummy_kv_block,
+            ),
+        };
         let active_dcp = if use_dcp { self.dcp_size } else { 1 };
         let active_rank = if use_dcp { self.dcp_rank } else { 0 };
         let group2_layout = i32::from(
@@ -720,8 +733,7 @@ impl DeepseekV41Rank {
                     kv_normed_fp16: kv_normed_ptr,
                     comp_cache_i8: comp_i8_ptr.as_ptr(),
                     comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
-                    block_table: DevicePtr::from_buf(&self.step_io.d_block_table)
-                        .as_typed_ptr::<i32>(),
+                    block_table: block_table_ptr.as_typed_ptr::<i32>(),
                     token_to_seq: t2s_chunk.as_typed_ptr::<i32>(),
                     query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
                         .as_typed_ptr::<i32>(),
@@ -751,7 +763,7 @@ impl DeepseekV41Rank {
                     dcp_size: active_dcp as i32,
                     dcp_rank: active_rank as i32,
                     virtual_dummy_block: self.dummy_kv_block,
-                    phys_dummy_block: self.phys_dummy_kv_block,
+                    phys_dummy_block: phys_dummy,
                     softmax_scale,
                 },
                 stream,

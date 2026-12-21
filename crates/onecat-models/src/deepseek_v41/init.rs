@@ -788,6 +788,18 @@ impl DeepseekV41Rank {
             cnt_b,
             stream,
         )?;
+        let mut localcopy = super::localcopy::LocalCopy::init(
+            sess,
+            rank,
+            plan,
+            &comp_cache_ratios,
+            dcp_size,
+            pp_size,
+            max_batch,
+            max_blocks_per_seq_cap,
+            stream,
+        )?;
+        let headroom_bytes = headroom_bytes + localcopy.graph_reserve_bytes();
         let pre_ring_info = device_query(sess.device_id())?;
         // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
         // without any prefix reuse, `ModelConfig::allows_kv_prefix_reuse`). Default: on.
@@ -852,6 +864,13 @@ impl DeepseekV41Rank {
         super::nodcp::check_pool(rank, nodcp, usable_kv_blocks, block_size, plan.max_context)?;
         onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
         let dummy_kv_block = usable_kv_blocks as i32;
+        localcopy.finish_init(
+            block_size,
+            dummy_kv_block,
+            max_batch,
+            usable_kv_blocks,
+            stream,
+        )?;
         let phys_usable_blocks = usable_kv_blocks / dcp_size;
         let phys_dummy_kv_block = phys_usable_blocks as i32;
         let total_phys_blocks = phys_usable_blocks + 1;
@@ -1059,6 +1078,7 @@ impl DeepseekV41Rank {
             d_dcp_q_ag,
             d_dcp_o_lse_send,
             d_dcp_o_lse_recv,
+            localcopy,
             localkv,
             localidx,
             d_router_logits,
