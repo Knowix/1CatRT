@@ -377,6 +377,53 @@ pub fn all_to_all(
     Ok(())
 }
 
+/// Whether the row-owned residual transports can run on this communicator (TP4 over host-mapped PCIe, flat path).
+/// Also loads their kernels, so call it before the first collective of a run.
+pub fn row_owned_ready(comm: &Comm) -> Result<bool> {
+    let mut ready = 0i32;
+    check(unsafe { ffi::onecat_comm_row_owned_ready(comm.raw(), &mut ready) })?;
+    Ok(ready != 0)
+}
+
+/// Sums `buf` (`num_rows * row_elems`) over the four ranks in place, but only the rows this rank owns
+/// (`slice_rows` per rank, from `rank * slice_rows`). Same bits as [`all_reduce`] for those rows.
+pub fn reduce_scatter_rows(
+    comm: &Comm,
+    buf: DeviceMutPtr,
+    num_rows: usize,
+    slice_rows: usize,
+    row_elems: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_reduce_scatter_rows(
+            comm.raw(),
+            buf.as_mut_ptr().cast_const(),
+            buf.as_mut_ptr(),
+            num_rows as i64,
+            slice_rows as i64,
+            row_elems as i64,
+            dtype,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// In-place all-gather of consecutive byte ranges: rank `p` owns `[byte_off[p], byte_off[p + 1])` of `buf`.
+pub fn all_gather_ranges(
+    comm: &Comm,
+    buf: DeviceMutPtr,
+    byte_off: &[i64; 5],
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_all_gather_ranges(comm.raw(), buf.as_mut_ptr(), byte_off.as_ptr(), stream)
+    })?;
+    Ok(())
+}
+
 /// Pair-first DCP O+LSE hop on the switch-aware gather path (see
 /// `onecat_comm_hier_pf_exchange`). `Ok(false)` = not taken (path off or call not
 /// eligible, nothing launched): the caller keeps its all_to_all path.

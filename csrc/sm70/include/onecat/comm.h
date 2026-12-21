@@ -102,6 +102,22 @@ OnecatStatus onecat_comm_all_to_all(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t slice_count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// Row-owned residual transports (ONECAT_DSV41_ROW_OWNED; comm/nvlink_row_owned.cuh). TP4 over host-mapped PCIe
+// only. `ready` = 1 when the two calls below may be used; the query also loads their kernels on this device.
+OnecatStatus onecat_comm_row_owned_ready(OnecatComm comm, int32_t* out_ready);
+
+// Rank p owns rows [p * slice_rows, (p + 1) * slice_rows) of the `num_rows` rows. Writes the sum over all ranks of
+// this rank's own rows into the same place of `recv_buf` (may be `send_buf`); other rows are left as they are.
+// Same bits as onecat_comm_all_reduce for these rows. FP16 or FP32.
+OnecatStatus onecat_comm_reduce_scatter_rows(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                             int64_t num_rows, int64_t slice_rows, int64_t row_elems,
+                                             OnecatDtype dtype, OnecatStream stream);
+
+// In-place all-gather of consecutive ranges: rank p owns bytes [byte_off[p], byte_off[p + 1]) of `buf`
+// (world_size + 1 offsets, equal on every rank, multiples of 16, at most 16 MiB in all).
+OnecatStatus onecat_comm_all_gather_ranges(OnecatComm comm, void* buf, const int64_t* byte_off,
+                                           OnecatStream stream);
+
 // 1-hop bidirectional NVLink P2P pair exchange (`self <-> peer_rank`).
 // When `self_dst != NULL && self_dst != send_buf`, copies `send_buf` into
 // `self_dst` in the same register pass as the NVLink push (zero extra reads).

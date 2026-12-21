@@ -1073,6 +1073,7 @@ impl DeepseekV41Rank {
             idx_topk_flags,
             hostgap,
             prompt_skip: super::prompt_skip::PromptSkip::new(start_layer, end_layer, total_layers),
+            row_owned: super::row_owned::RowOwned::from_env(),
             d_idx_pairs_local,
             d_idx_pairs_ag,
             d_idx_topk,

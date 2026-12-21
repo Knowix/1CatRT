@@ -20,6 +20,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::row_owned::RowSpan;
 use super::types::{
     DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_META_OFF_ANCHORS,
     DSPARK_META_OFF_MARKOV_PREV, DSPARK_META_OFF_POSITIONS, DSPARK_META_OFF_SLOTS,
@@ -214,12 +215,7 @@ impl DeepseekV41Rank {
         let mut attn_mhc_precomputed = false;
         for (li, layer) in dspark.layers.iter().enumerate() {
             if !attn_mhc_precomputed {
-                self.run_mhc_mixes(
-                    &layer.hc_attn,
-                    DeviceMutPtr::from_buf(&self.d_pre_b),
-                    t,
-                    stream,
-                )?;
+                self.run_mhc_mixes(&layer.hc_attn, &self.d_pre_b, RowSpan::all(t), stream)?;
                 ops_mhc::hc_collapse_norm_fp16(
                     &OnecatHcCollapseExpandDesc {
                         hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
@@ -310,12 +306,12 @@ impl DeepseekV41Rank {
 
             self.run_mhc_transition(
                 fused_ar_comm,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
-                DevicePtr::from_buf(&self.d_pre_b),
+                &self.d_block_out_fp16,
+                &self.d_pre_b,
                 layer.ffn_norm,
                 &layer.hc_ffn,
-                DeviceMutPtr::from_buf(&self.d_pre_a),
-                t,
+                &self.d_pre_a,
+                RowSpan::all(t),
                 false,
                 stream,
             )?;
@@ -339,12 +335,12 @@ impl DeepseekV41Rank {
                 let next_layer = &dspark.layers[li + 1];
                 self.run_mhc_transition(
                     fuse_moe_ar.then_some(tp_comm).flatten(),
-                    DevicePtr::from_buf(&self.d_block_out_fp32),
-                    DevicePtr::from_buf(&self.d_pre_a),
+                    &self.d_block_out_fp32,
+                    &self.d_pre_a,
                     next_layer.attn_norm,
                     &next_layer.hc_attn,
-                    DeviceMutPtr::from_buf(&self.d_pre_b),
-                    t,
+                    &self.d_pre_b,
+                    RowSpan::all(t),
                     true,
                     stream,
                 )?;

@@ -7,11 +7,34 @@
 use anyhow::{Result, bail};
 
 /// `(switch A, switch B, reason)`.
-const REFUSED: [(&str, &str, &str); 1] = [(
-    "ONECAT_FLAT_ONCE",
-    "ONECAT_PREFILL_COMM",
-    "the pair prefill path and the write-once flat path were never checked together on one communicator",
-)];
+const REFUSED: [(&str, &str, &str); 5] = [
+    (
+        "ONECAT_FLAT_ONCE",
+        "ONECAT_PREFILL_COMM",
+        "the pair prefill path and the write-once flat path were never checked together on one communicator",
+    ),
+    (
+        "ONECAT_DSV41_ROW_OWNED",
+        "ONECAT_PREFILL_COMM",
+        "the row-owned residual sums through the flat stage buffers only",
+    ),
+    (
+        "ONECAT_DSV41_ROW_OWNED",
+        "ONECAT_DSV41_PROBE_DIR",
+        ROW_OWNED_DUMP,
+    ),
+    (
+        "ONECAT_DSV41_ROW_OWNED",
+        "ONECAT_DSV41_MOE_DUMP_DIR",
+        ROW_OWNED_DUMP,
+    ),
+    (
+        "ONECAT_DSV41_ROW_OWNED",
+        "ONECAT_DSV41_ENGRAM_DUMP_DIR",
+        ROW_OWNED_DUMP,
+    ),
+];
+const ROW_OWNED_DUMP: &str = "the dump reads residual rows that this rank no longer computes";
 
 fn is_on(v: Option<String>) -> bool {
     !matches!(v.as_deref().map(str::trim), None | Some("" | "0" | "off"))
