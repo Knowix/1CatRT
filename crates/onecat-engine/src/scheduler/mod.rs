@@ -17,6 +17,7 @@ mod prompt_lookahead;
 mod prompt_skip;
 mod shared_wait;
 mod spec_cost;
+mod spec_solo;
 mod vision_prefix;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -289,6 +290,8 @@ pub struct ContinuousScheduler {
     pub(super) allow_jump_forward: bool,
     pub(super) mtp_steps: usize,
     pub(super) mtp_max_batch: usize,
+    /// W27 solo drafting (spec_solo.rs); `None` = off.
+    pub(super) spec_solo: Option<onecat_models::SpecSolo>,
     pub(super) adaptive_spec: AdaptiveSpecController,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
@@ -375,6 +378,7 @@ impl ContinuousScheduler {
             allow_jump_forward: true,
             mtp_steps,
             mtp_max_batch,
+            spec_solo: None,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
@@ -697,7 +701,7 @@ impl ContinuousScheduler {
         if self.mtp_steps == 0 {
             return self.free_mtp_slots.pop_front().unwrap_or(-1);
         }
-        let cap = self.mtp_max_batch.max(1);
+        let cap = self.mtp_slot_cap();
         while let Some(slot) = self.free_mtp_slots.pop_front() {
             if slot >= 0 && (slot as usize) < cap {
                 return slot;
@@ -711,7 +715,7 @@ impl ContinuousScheduler {
         if slot < 0 {
             return;
         }
-        if self.mtp_steps > 0 && (slot as usize) >= self.mtp_max_batch.max(1) {
+        if self.mtp_steps > 0 && (slot as usize) >= self.mtp_slot_cap() {
             return;
         }
         if !self.free_mtp_slots.contains(&slot) {
@@ -1386,3 +1390,11 @@ mod prefill_sim_tests;
 #[cfg(test)]
 #[path = "prefill_order_tests.rs"]
 mod prefill_order_tests;
+
+#[cfg(test)]
+#[path = "spec_solo_tests.rs"]
+mod spec_solo_tests;
+
+#[cfg(test)]
+#[path = "spec_solo_sim_tests.rs"]
+mod spec_solo_sim_tests;

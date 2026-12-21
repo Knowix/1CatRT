@@ -6,7 +6,8 @@
 // graph per bucket is captured at MAX_CONTEXT, so it holds the pruning algorithm, and the engine replays it for steps
 // above 16,384 tokens, where eager prunes too. Same kernels and weights as eager; no new device buffers (the score
 // buffer already fits MAX_CONTEXT). Plain decode only: with drafting on the switch is ignored and logged, because the
-// verify graphs are still limited to 16,384 tokens (`spec_graph.rs`).
+// verify graphs are still limited to 16,384 tokens (`spec_graph.rs`). Exception (W27): with `ONECAT_DSV41_SPEC_SOLO`
+// the scheduler runs no round above the verify graphs' length, so those steps are plain and the long graphs stay on.
 
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceMutPtr, OnecatStream, mem as ops_mem};
@@ -52,7 +53,10 @@ pub(super) fn resolve_capture_lens(rank: usize, max_context: usize) -> Result<(i
         "DeepSeek-V4.1 graph capture kv_len={short} (decode steps above it run eager)"
     );
     let on = parse_long_graphs(std::env::var(ENV_LONG_GRAPHS).ok().as_deref())?;
-    let drafting = on && SpecConfig::from_env()?.mode != SpecMode::Off;
+    // W27: solo drafting runs no round above the verify-graph length; long steps are plain (spec_solo.rs).
+    let drafting = on
+        && SpecConfig::from_env()?.mode != SpecMode::Off
+        && super::spec_solo::spec_solo_from_env()?.is_none();
     let long = long_graph_kv_len(on, drafting, max_context);
     if long > 0 {
         info!(

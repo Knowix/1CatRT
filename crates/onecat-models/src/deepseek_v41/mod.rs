@@ -61,6 +61,7 @@ mod spec_graph;
 mod spec_lookup;
 mod spec_phase;
 mod spec_prefetch;
+pub mod spec_solo;
 mod spec_stats;
 mod spec_window;
 mod stage_graph;

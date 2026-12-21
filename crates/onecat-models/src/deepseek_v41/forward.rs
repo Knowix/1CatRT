@@ -659,7 +659,24 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn mtp_max_batch(&self) -> usize {
-        self.spec.as_ref().map_or(0, |s| s.max_batch)
+        self.spec
+            .as_ref()
+            .map_or(0, |s| super::spec_solo::draft_batch(s.solo, s.max_batch))
+    }
+
+    fn spec_solo(&self) -> Option<crate::SpecSolo> {
+        let s = self.spec.as_ref()?;
+        let mode = s.solo?;
+        // Graph rounds stop at the verify graphs' capture length; eager rounds (spec graphs off) have no cap.
+        let max_kv = if s.graphs.is_some() {
+            super::spec_graph::spec_graph_kv_cap(self.graph_max_kv_len).max(0) as usize
+        } else {
+            usize::MAX
+        };
+        Some(crate::SpecSolo {
+            lean: mode.lean(),
+            max_kv,
+        })
     }
 
     fn spec_capture_widths(&self) -> Vec<usize> {

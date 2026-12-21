@@ -44,6 +44,18 @@ pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
 
+/// W27 solo drafting (`ONECAT_DSV41_SPEC_SOLO`, DeepSeek-V4.1 only, off by default): the runner drafts for one
+/// writing chat at a time and keeps every chat's drafter context over plain steps, so the scheduler may run a
+/// draft round for a chat whose last steps were plain ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecSolo {
+    /// `true`: plain steps with 2 or more rows write no drafter context (the drafter of a chat that is alone
+    /// again starts from a partly stale context: fewer accepted drafts, never other tokens).
+    pub lean: bool,
+    /// Rounds only while `kv_len + K + 1 <= max_kv` (the verify graphs' capture length); longer chats decode plain.
+    pub max_kv: usize,
+}
+
 /// Key base of the decode graphs that read local KV copies (`LocalCopyGraphs`): `base | key` of the decode
 /// graph they replace. Above every other key of the shared `GraphCache` (the range below it, from
 /// `0x40000`, is left to other decode-graph sets).
@@ -420,6 +432,12 @@ pub trait ModelRunner: Send {
     /// Maximum batch size supported by MTP speculative decoding.
     fn mtp_max_batch(&self) -> usize {
         0
+    }
+
+    /// W27 solo drafting: `Some` when this runner drafts for one writing chat at a time and its plain steps
+    /// keep the drafter context (see [`SpecSolo`]). Every other runner: `None`, nothing changes.
+    fn spec_solo(&self) -> Option<SpecSolo> {
+        None
     }
 
     /// Discrete speculative draft widths (`k`, sorted descending starting with `mtp_steps()`)

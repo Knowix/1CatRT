@@ -44,7 +44,7 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
-use self::pd_api::intersect_captured_spec_ks;
+use self::pd_api::{agree_spec_solo, intersect_captured_spec_ks};
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 pub use self::telemetry::{
@@ -284,6 +284,7 @@ impl OnecatEngine {
             Vec::new()
         };
         let captured_spec_ks = intersect_captured_spec_ks(&reports, active_mtp_steps);
+        let spec_solo = agree_spec_solo(&reports, active_mtp_steps);
         let (limiting_rank, usable_kv_blocks) = reports
             .iter()
             .min_by_key(|r| r.usable_kv_blocks)
@@ -377,7 +378,8 @@ impl OnecatEngine {
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
             )
-            .with_captured_spec_ks(captured_spec_ks);
+            .with_captured_spec_ks(captured_spec_ks)
+            .with_spec_solo(spec_solo);
 
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);

@@ -652,6 +652,7 @@ impl ContinuousScheduler {
         query_start_loc.push(0);
         let mut max_kv_len = 0i32;
         let mut max_blocks = 1usize;
+        let keep_mtp_ready = self.plain_step_keeps_mtp_ready();
 
         for &idx in rows {
             let seq_id = self.running[idx].req.id;
@@ -671,8 +672,11 @@ impl ContinuousScheduler {
             {
                 let seq = &mut self.running[idx];
                 seq.kv_len = pos + 1;
-                // Standard 1-token decode advances target KV without updating MTP KV.
-                seq.mtp_ready = false;
+                // Standard 1-token decode advances target KV without updating MTP KV, except with W27
+                // solo drafting, whose runner keeps the drafter context over plain steps.
+                if !keep_mtp_ready {
+                    seq.mtp_ready = false;
+                }
 
                 let last_tok = *seq
                     .generated_tokens

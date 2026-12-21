@@ -424,6 +424,13 @@ impl DeepseekV41Rank {
             self.spec_drop_prefill_capture();
             return Ok(());
         }
+        // W27 `SPEC_SOLO=lean`: a plain step of 2+ rows writes no drafter context (spec_solo.rs).
+        let solo = self.spec.as_ref().and_then(|s| s.solo);
+        let rows = mapped.num_seqs.max(0) as usize;
+        if !super::spec_solo::step_commits_ctx(solo, mapped.is_pure_decode, rows) {
+            self.spec_drop_prefill_capture();
+            return Ok(());
+        }
         let ctx = self.dspark_prepare_prefill_aux(mapped, stream)?;
         if let Some(s) = self.spec.as_mut() {
             s.pending_prefill_ctx = (!ctx.0.is_empty()).then_some(ctx);

@@ -810,7 +810,7 @@ impl ContinuousScheduler {
         if self.mtp_steps == 0
             || !seq.mtp_ready
             || seq.mtp_slot < 0
-            || seq.mtp_slot as usize >= self.mtp_max_batch
+            || seq.mtp_slot as usize >= self.mtp_slot_cap()
             || !Self::supports_spec_request(&seq.req)
         {
             return false;
@@ -830,6 +830,7 @@ impl ContinuousScheduler {
             self.mtp_steps
         };
         seq.kv_len.saturating_add(min_width + 1) <= self.max_context
+            && self.solo_kv_fits(seq.kv_len, min_width)
             && seq
                 .req
                 .sampling
@@ -907,7 +908,9 @@ impl ContinuousScheduler {
             let mut available = self.kv_pool.free_blocks();
             for &idx in rows {
                 let seq = &self.running[idx];
-                if seq.kv_len.saturating_add(k + 1) > self.max_context {
+                if seq.kv_len.saturating_add(k + 1) > self.max_context
+                    || !self.solo_kv_fits(seq.kv_len, k)
+                {
                     return false;
                 }
                 let need = self.extra_kv_blocks_needed(seq.req.id, seq.kv_len, k + 1);
@@ -932,6 +935,11 @@ impl ContinuousScheduler {
             } else {
                 ordinary.push(idx);
             }
+        }
+        // W27 solo drafting: two or more writers share one plain step; their draft state stays (spec_solo.rs).
+        if let Some(rows) = self.solo_plain_rows(&draft, &ordinary) {
+            self.policy.ordinary_due = false;
+            return self.build_decode_step(&rows).map(ScheduledWork::Standard);
         }
         // Do not advance ordinary tokens on synchronized rows alongside an incompatible
         // request: that would irreversibly invalidate their draft state.

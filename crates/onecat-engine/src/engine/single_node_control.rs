@@ -20,8 +20,8 @@ use super::lane_boot::{drain_any_lane_chunk, recreate_lane_runners_after_wake};
 use super::lane_worker::LaneWorkerPool;
 use super::types::{
     ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
-    SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, intersect_captured_spec_ks,
-    reject_incoming_fast, take_control_cmd,
+    SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, agree_spec_solo,
+    intersect_captured_spec_ks, reject_incoming_fast, take_control_cmd,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +372,7 @@ pub(super) fn apply_wake_reports(
         .min()
         .unwrap_or(0);
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
+    let spec_solo = agree_spec_solo(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         (a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active)
             || spec_lookup_requested(sched_cfg.model_family)
@@ -388,7 +389,8 @@ pub(super) fn apply_wake_reports(
             gdn_host_bps,
         )
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
-        .with_captured_spec_ks(captured_spec_ks);
+        .with_captured_spec_ks(captured_spec_ks)
+        .with_spec_solo(spec_solo);
 }
 
 /// Runs real GPU last-layer hidden-state extraction for one batched `ControlCmd::Embed` using
