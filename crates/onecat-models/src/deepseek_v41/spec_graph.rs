@@ -187,7 +187,8 @@ impl DeepseekV41Rank {
             .ok_or_else(|| anyhow!("DSV41 spec graphs are off ({ENV_SPEC_GRAPHS})"))?;
         let k = g.capture_k;
         ensure!(
-            (1..=DSPARK_BLOCK_SIZE).contains(&k)
+            // k = 0: the 1-row verify graph of the scripted debug rounds.
+            k <= DSPARK_BLOCK_SIZE
                 && (1..=DSPARK_MAX_DRAFT_BATCH).contains(&bucket)
                 && bucket * (k + 1) <= DSPARK_AUX_MAX_TOKS,
             "DSV41 spec graph tier: bucket {bucket} x K={k}"

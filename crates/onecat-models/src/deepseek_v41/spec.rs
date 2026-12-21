@@ -329,7 +329,7 @@ pub fn build_verify_step(
     let k = round.mtp_steps.max(0) as usize;
     let k1 = k + 1;
     let mbs = round.max_blocks_per_seq.max(0) as usize;
-    ensure!(b > 0 && k > 0, "verify step: {b} seqs x K={k}");
+    ensure!(b > 0, "verify step: {b} seqs x K={k}");
     ensure!(
         drafts.len() == b * k
             && round.last_accepted_tokens.len() == b

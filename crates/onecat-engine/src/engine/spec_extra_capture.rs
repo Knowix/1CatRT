@@ -18,6 +18,7 @@ use onecat_ops::{GraphCache, OnecatStream, stream_sync};
 use super::rank_worker_init::{RankCtx, capture_mtp_phase};
 
 /// Widths below `max_k` advertised by the runner (Track A only; Track B captures full tiers).
+/// Width 0 (one verify row) is advertised only by the scripted debug rounds of DeepSeek-V4.1.
 pub(super) fn extra_verify_widths(
     runner_widths: &[usize],
     max_k: usize,
@@ -29,7 +30,7 @@ pub(super) fn extra_verify_widths(
     let mut w: Vec<usize> = runner_widths
         .iter()
         .copied()
-        .filter(|&k| (1..max_k).contains(&k))
+        .filter(|&k| k < max_k)
         .collect();
     w.sort_unstable_by(|a, b| b.cmp(a));
     w.dedup();
@@ -105,7 +106,7 @@ mod tests {
         assert!(extra_verify_widths(&[], 4, false).is_empty());
         assert_eq!(
             extra_verify_widths(&[4, 1, 3, 3, 0, 9, 2], 4, false),
-            vec![3, 2, 1]
+            vec![3, 2, 1, 0]
         );
         assert!(
             extra_verify_widths(&[4, 3, 2], 4, true).is_empty(),

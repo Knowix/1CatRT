@@ -46,6 +46,9 @@ pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
 pub const fn spec_graph_key(base: u64, bucket_size: usize, k: usize, max_k: usize) -> u64 {
     if k == max_k {
         base + bucket_size as u64
+    } else if k == 0 {
+        // Debug only (scripted 1-row rounds): `k << 8` would be 0, the key of the `max_k` tier.
+        base + (0xFF << 8) + bucket_size as u64
     } else {
         base + ((k as u64) << 8) + bucket_size as u64
     }

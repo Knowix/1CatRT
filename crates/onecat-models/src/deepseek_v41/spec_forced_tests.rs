@@ -61,7 +61,7 @@ fn requests_advance_in_order_and_rounds_match_by_position_and_token() {
 
 #[test]
 fn outputs_accept_exactly_the_scripted_prefix() {
-    for w in 1..=4usize {
+    for w in 0..=4usize {
         for n in 1..=w + 1 {
             let r = ForcedRound {
                 pos: 10,
@@ -89,7 +89,12 @@ fn bad_scripts_fail() {
     assert!(one(r#"{"pos":3,"last":1,"drafts":[1],"out":[1,2,3]}"#).is_err());
     assert!(one(r#"{"pos":3,"last":1,"drafts":[1,2,3,4,5],"out":[1]}"#).is_err());
     assert!(one(r#"{"pos":3,"last":1,"drafts":[-1],"out":[1]}"#).is_err());
-    assert!(one(r#"{"pos":3,"last":1,"drafts":[],"out":[1]}"#).is_err());
+    assert!(
+        one(r#"{"pos":3,"last":1,"drafts":[],"out":[1]}"#).is_ok(),
+        "a 1-row round"
+    );
+    assert!(one(r#"{"pos":3,"last":1,"drafts":[],"out":[1,2]}"#).is_err());
+    assert!(one(r#"{"pos":3,"last":1,"drafts":[],"out":[]}"#).is_err());
     assert!(one(r#"{"pos":3,"last":1,"drafts":[1],"out":[1],"poison":4}"#).is_err());
     assert!(parse_script(r#"{"requests":[]}"#, 4).is_err());
 }

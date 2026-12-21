@@ -71,6 +71,30 @@ fn flags_are_off_by_default_and_strict() {
     );
 }
 
+/// The 1-row verify graph: only with the debug script, never picked by the window, own graph key.
+#[test]
+fn width_zero_is_for_scripted_rounds_only() {
+    let on = [
+        (ENV_SPEC_WINDOW, "p:0.5"),
+        (ENV_SPEC_WINDOW_MIN, "0"),
+        (super::super::spec_forced::ENV_SPEC_FORCED, "s.json"),
+    ];
+    assert!(WindowConfig::parse(env(&on[..2]), 4).is_err());
+    let c = WindowConfig::parse(env(&on), 4).unwrap();
+    assert_eq!(c.extra_widths(4), vec![3, 2, 1, 0]);
+    assert_eq!(cut_width(&[0.0; 4], c.policy, c.min_w, 4), 1);
+    let keys: Vec<u64> = (0..=4)
+        .map(|w| crate::spec_graph_key(crate::MTP_VERIFY_GRAPH_BASE, 1, w, 4))
+        .collect();
+    for (i, a) in keys.iter().enumerate() {
+        assert!((0x20000..0x30000).contains(a));
+        assert!(
+            keys[i + 1..].iter().all(|b| a != b),
+            "width {i} shares a graph key"
+        );
+    }
+}
+
 #[test]
 fn window_turns_conf_on_and_lists_widths() {
     let c = WindowConfig::parse(env(&[(ENV_SPEC_WINDOW, " p:0.6 ")]), 4).unwrap();
@@ -116,7 +140,9 @@ fn cut_round_keeps_the_first_rows_of_each_sequence() {
     assert_eq!(c.out_state_slots, vec![10, 11, 14, 15]);
     assert_eq!(c.last_accepted_tokens, r.last_accepted_tokens);
     assert_eq!(c.base_kv_lens, r.base_kv_lens);
-    assert!(cut_round(&r, 0).is_err());
+    let one = cut_round(&r, 0).unwrap();
+    assert_eq!((one.mtp_steps, one.verify_slot_mapping), (0, vec![0, 4]));
+    assert!(cut_drafts(&[1, 2, 3, 4, 5, 6], 2, 3, 0).is_empty());
     assert!(cut_round(&r, 4).is_err());
     assert_eq!(cut_drafts(&[1, 2, 3, 4, 5, 6], 2, 3, 2), vec![1, 2, 4, 5]);
 }

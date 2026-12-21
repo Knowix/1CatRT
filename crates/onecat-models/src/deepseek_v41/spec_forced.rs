@@ -12,7 +12,8 @@
 // "out", "poison"}]}]}`. Requests are taken in order: a round at `pos == prompt_len` whose last
 // token is `first` starts the next one. A round runs scripted when its position and last token
 // match; else it runs as usual (rank 0 warns, and the dump has no line for it).
-//   drafts  1..=K tokens to verify (fewer than K needs the window's narrower verify graphs)
+//   drafts  0..=K tokens to verify (fewer than K needs the window's narrower verify graphs; 0 = a
+//           true 1-row round, needs ONECAT_DSV41_SPEC_WINDOW_MIN=0 so that its graph is captured)
 //   out     1..=drafts+1 tokens to commit; the engine accepts `out.len() - 1` drafts
 //   poison  overwrite before the verify: 0 nothing; 1 finite garbage / 2 NaN on the window ring,
 //           compressed KV and index-key entries of positions `pos..=pos+K` (what a rejected row may
@@ -21,8 +22,10 @@
 //
 // Dump: `<dir>/forced_r<rank>.jsonl`, one line per scripted round: the state entering the round
 // (hashes per layer / cache over valid positions, the c2 partial states as bytes in
-// `c2_r<rank>.bin`), then per verify row the rank's logits hash, top-20 FP16 bit patterns with
-// ids, log-sum-exp, final hidden hash, Engram row hashes, and the model's own argmax.
+// `c2_r<rank>.bin`; `*_last`: the newest `LAST` positions one by one, oldest first, so that two
+// runs with other round widths can be compared at one position; compressed entries as KV and index
+// key), then per verify row the rank's logits hash, top-20 FP16 bit patterns with ids, log-sum-exp,
+// final hidden hash, Engram row hashes, and the model's own argmax.
 
 use std::collections::{HashMap, hash_map::DefaultHasher};
 use std::fs::{File, OpenOptions};
@@ -47,6 +50,8 @@ pub const ENV_SPEC_FORCED: &str = "ONECAT_DSV41_SPEC_FORCED";
 pub const ENV_SPEC_FORCED_DUMP: &str = "ONECAT_DSV41_SPEC_FORCED_DUMP";
 
 const TOP: usize = 20;
+/// Newest positions (and compressed entries) hashed one by one.
+const LAST: i32 = 6;
 const RING_ROW_BYTES: usize = 512 * 2;
 const C2_SLOT_BYTES: usize = 2 * 512 * 4;
 /// Positions the window attention of a row can read: `pos - 127 ..= pos`.
@@ -128,7 +133,7 @@ fn parse_script(text: &str, k: usize) -> Result<Vec<ForcedReq>> {
                 poison: x.get("poison").and_then(Value::as_u64).unwrap_or(0) as u8,
             };
             ensure!(
-                (1..=k).contains(&f.w())
+                f.w() <= k
                     && (1..=f.w() + 1).contains(&f.out.len())
                     && f.drafts.iter().chain(&f.out).all(|&t| t >= 0)
                     && f.pos > 0
@@ -318,18 +323,25 @@ impl DeepseekV41Rank {
         s: OnecatStream,
     ) -> Result<(Value, Vec<u8>)> {
         let ring_bytes = DSV41_WIN_RING_LEN as usize * RING_ROW_BYTES;
-        let mut ring = Vec::new();
+        let (mut ring, mut ring_last) = (Vec::new(), Vec::new());
+        let row = |p: i32| {
+            let o = (p % DSV41_WIN_RING_LEN) as usize * RING_ROW_BYTES;
+            o..o + RING_ROW_BYTES
+        };
         for layer in 0..self.win_ring_caches.len() {
             let at = self.win_ring_caches.dev(layer, slot as usize * ring_bytes);
             let raw = self.read_bytes(at, ring_bytes, s)?;
             let mut h = DefaultHasher::new();
             for p in (pos - WINDOW + 1).max(0)..pos {
-                let o = (p % DSV41_WIN_RING_LEN) as usize * RING_ROW_BYTES;
-                h.write(&raw[o..o + RING_ROW_BYTES]);
+                h.write(&raw[row(p)]);
             }
             ring.push(format!("{:016x}", h.finish()));
+            let last: Vec<_> = ((pos - LAST).max(0)..pos)
+                .map(|p| hash(&raw[row(p)]))
+                .collect();
+            ring_last.push(last);
         }
-        let mut kv = Vec::new();
+        let (mut kv, mut kv_last) = (Vec::new(), Vec::new());
         for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
             let per_block = self.block_size / ratio.max(1);
             let (n, mut e) = (valid_entries(pos, ratio), 0);
@@ -350,13 +362,28 @@ impl DeepseekV41Rank {
                 e += run as i32;
             }
             kv.push(hs.map(|h| format!("{:016x}", h.finish())).join("."));
+            let mut last = Vec::new();
+            for e in (n - LAST).max(0)..n {
+                let parts = self
+                    .comp_entry(i, e, table)
+                    .ok_or_else(|| anyhow!("forced round: entry {e} has no KV block"))?;
+                let mut each = Vec::new();
+                for (buf, off, len) in parts {
+                    each.push(self.read_bytes(DevicePtr::from_buf_offset(buf, off), len, s)?);
+                }
+                // [compressed KV, index key], each codes + scales.
+                last.push([hash(&each[..2].concat()), hash(&each[2..].concat())]);
+            }
+            kv_last.push(last);
         }
         let mut c2 = Vec::new();
         for buf in &self.c2_partial_states {
             let at = DevicePtr::from_buf_offset(buf, slot as usize * C2_SLOT_BYTES);
             c2.extend(self.read_bytes(at, C2_SLOT_BYTES, s)?);
         }
-        let v = json!({"ring": ring, "kv": kv, "c2": hash(&c2), "c2_bytes": c2.len()});
+        let v = json!({"ring": ring, "kv": kv, "c2": hash(&c2), "c2_bytes": c2.len(),
+            "c2_each": c2.chunks(C2_SLOT_BYTES).map(hash).collect::<Vec<_>>(),
+            "ring_last": ring_last, "kv_last": kv_last, "ratios": self.comp_cache_ratios});
         Ok((v, c2))
     }
 

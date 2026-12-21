@@ -62,7 +62,7 @@ pub struct WindowConfig {
     /// Compute (and log) the drafter's top-1 probability per draft.
     pub conf: bool,
     pub policy: WindowPolicy,
-    /// Drafts always verified (1..=K).
+    /// Drafts always verified (1..=K; 0 only with `ONECAT_DSV41_SPEC_FORCED`).
     pub min_w: usize,
 }
 
@@ -99,9 +99,11 @@ impl WindowConfig {
                 (2..=MAX_SPEC_K).contains(&k),
                 "{ENV_SPEC_WINDOW}: needs ONECAT_DSV41_SPEC_K in 2..={MAX_SPEC_K} (got {k})"
             );
+            // 0 = also capture the 1-row verify graph, for scripted debug rounds; `cut_width` never picks it.
+            let lowest = usize::from(get(super::spec_forced::ENV_SPEC_FORCED).is_none());
             ensure!(
-                (1..k).contains(&min_w),
-                "{ENV_SPEC_WINDOW_MIN}={min_w}: must be 1..{k} (K = {k})"
+                (lowest..k).contains(&min_w),
+                "{ENV_SPEC_WINDOW_MIN}={min_w}: must be {lowest}..{k} (K = {k})"
             );
         }
         Ok(Self {
@@ -169,7 +171,8 @@ pub fn cut_round(round: &MtpRoundInput, w: usize) -> Result<MtpRoundInput> {
     let k = round.mtp_steps.max(0) as usize;
     let (k1, w1) = (k + 1, w + 1);
     ensure!(
-        (1..=k).contains(&w)
+        w <= k
+            && k > 0
             && round.verify_slot_mapping.len() == b * k1
             && round.out_state_slots.len() == b * k1,
         "window cut: {b} seqs x K={k} to w={w} ({} slot maps, {} candidates)",
