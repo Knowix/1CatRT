@@ -197,6 +197,9 @@ impl EngramRowCodec {
 
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
+/// Verify rows per slot the c2 rollback history holds (`c2_slot_hists`): 8 for the rounds of
+/// `ONECAT_DSV41_SPEC_LOOKUP`, else at most `DSPARK_VERIFY_K` are used.
+pub const SPEC_HIST_ROWS: usize = 8;
 pub const PP_RING_SLOTS: usize = 2;
 pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;

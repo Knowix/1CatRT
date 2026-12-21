@@ -29,8 +29,8 @@ use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_PRUNE_MIN_COMP,
     DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
     DSV41_INDEX_TOPK, DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_TOPK_FLAG_DETERMINISTIC,
-    DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig, dsv41_engram_channel,
-    dsv41_graph_max_kv_len, resolve_dsv41_prefix_snapshot_slots,
+    DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig, SPEC_HIST_ROWS,
+    dsv41_engram_channel, dsv41_graph_max_kv_len, resolve_dsv41_prefix_snapshot_slots,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::win_rings::{
@@ -434,7 +434,7 @@ impl DeepseekV41Rank {
             c2_verify_hists.push(sess.alloc_zeroed(max_verify_tokens * 2 * 512 * 4, stream)?);
             // Only active sequence slots `[0..=dummy_state_slot]` use verify rollback history.
             c2_slot_hists.push(
-                sess.alloc_zeroed(active_state_slots * DSPARK_VERIFY_K * 2 * 512 * 4, stream)?,
+                sess.alloc_zeroed(active_state_slots * SPEC_HIST_ROWS * 2 * 512 * 4, stream)?,
             );
         }
         let max_kv_copy_pairs = (max_batch * 2).max(16);

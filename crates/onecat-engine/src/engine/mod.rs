@@ -345,8 +345,9 @@ impl OnecatEngine {
         // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available;
         // a model with such state and 0 slots runs without any prefix reuse (`build`).
         let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
-        let uses_ngram_drafter =
-            plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
+        let uses_ngram_drafter = (plan.accel.spec.policy == SpecAccelPolicy::NgramLookup
+            && plan.accel.spec.active)
+            || onecat_models::deepseek_v41::spec_lookup_requested(model_cfg.family);
         let sched_cfg = SchedulerRebuildConfig {
             block_size: plan.block_size,
             max_concurrency: plan.max_concurrency,
