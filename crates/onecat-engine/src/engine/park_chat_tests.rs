@@ -8,13 +8,13 @@ use super::*;
 
 const MODES: [(usize, usize); 4] = [(1, 0), (4, 0), (1, 4), (4, 4)];
 
-fn message(seed: usize, len: usize) -> Vec<i32> {
+pub(super) fn message(seed: usize, len: usize) -> Vec<i32> {
     (0..len)
         .map(|i| ((i * 31 + seed * 7 + i * i * seed) % 59 + 1) as i32)
         .collect()
 }
 
-fn layout(kv: usize, states: usize, shards: usize) -> Option<ParkLayout> {
+pub(super) fn layout(kv: usize, states: usize, shards: usize) -> Option<ParkLayout> {
     Some(ParkLayout {
         kv_slots_per_shard: kv / shards,
         state_slots: states,
@@ -24,11 +24,11 @@ fn layout(kv: usize, states: usize, shards: usize) -> Option<ParkLayout> {
 
 /// Pool sizes of a case. `ram` = (KV blocks, snapshots) in host RAM, `None` = parking off.
 #[derive(Clone, Copy)]
-struct Size {
-    blocks: usize,
-    snapshots: usize,
-    ram: Option<(usize, usize)>,
-    max_conc: usize,
+pub(super) struct Size {
+    pub(super) blocks: usize,
+    pub(super) snapshots: usize,
+    pub(super) ram: Option<(usize, usize)>,
+    pub(super) max_conc: usize,
 }
 
 fn sim(z: Size, (dcp, k): (usize, usize), fault: Fault) -> Sim {
@@ -42,6 +42,8 @@ fn sim(z: Size, (dcp, k): (usize, usize), fault: Fault) -> Sim {
         state_slots: 8,
         chunk: 32,
         context: 4_096,
+        copy_blocks: None,
+        graph_max: 0,
         fault,
     })
 }
@@ -66,7 +68,7 @@ fn check(z: Size, faults: &[Fault], play: impl Fn(&mut Sim)) -> Vec<Counts> {
 }
 
 /// One turn at a time. Returns the finished request.
-fn turn(sim: &mut Sim, chat: usize, text: &mut Vec<i32>, answer: usize) -> Finished {
+pub(super) fn turn(sim: &mut Sim, chat: usize, text: &mut Vec<i32>, answer: usize) -> Finished {
     let id = sim.submit(chat, text.clone(), answer);
     sim.drain();
     let done = sim.done.remove(&id).unwrap();
@@ -75,14 +77,19 @@ fn turn(sim: &mut Sim, chat: usize, text: &mut Vec<i32>, answer: usize) -> Finis
 }
 
 /// Last snapshot of a prompt: the last block boundary that leaves one token to compute.
-fn replay(prompt: usize) -> usize {
+pub(super) fn replay(prompt: usize) -> usize {
     (prompt - 1) / BS * BS
 }
 
 /// Rotates `chats` conversations, all starting with the same `shared` tokens, for `rounds` turns.
 /// Returns (turns that started cold, turns that did not start at the snapshot of the turn before,
 /// tokens read again), all after the first round.
-fn rotate(sim: &mut Sim, shared: usize, chats: usize, rounds: usize) -> (usize, usize, usize) {
+pub(super) fn rotate(
+    sim: &mut Sim,
+    shared: usize,
+    chats: usize,
+    rounds: usize,
+) -> (usize, usize, usize) {
     let mut texts: Vec<Vec<i32>> = (0..chats)
         .map(|c| [message(777, shared), message(c + 1, 200 + 11 * c - shared)].concat())
         .collect();
@@ -107,13 +114,13 @@ fn rotate(sim: &mut Sim, shared: usize, chats: usize, rounds: usize) -> (usize, 
 }
 
 /// The GPU pool holds one conversation (40 blocks), host RAM all of them.
-const ONE_FITS: Size = Size {
+pub(super) const ONE_FITS: Size = Size {
     blocks: 40,
     snapshots: 5,
     ram: Some((400, 48)),
     max_conc: 1,
 };
-const OTHER_CHAT: [Fault; 2] = [Fault::OtherChatKv, Fault::OtherChatState];
+pub(super) const OTHER_CHAT: [Fault; 2] = [Fault::OtherChatKv, Fault::OtherChatState];
 
 #[test]
 fn idle_conversations_return_from_host_ram_with_exactly_their_own_state() {
@@ -192,7 +199,7 @@ fn a_conversation_parked_twice_returns_with_its_longer_copy() {
 }
 
 /// Two requests at a time out of six conversations; the second one arrives `round` steps later.
-fn pairs(sim: &mut Sim, shared: usize, rounds: usize) {
+pub(super) fn pairs(sim: &mut Sim, shared: usize, rounds: usize) {
     let mut texts: Vec<Vec<i32>> = (0..6)
         .map(|c| [message(777, shared), message(c + 1, 200 + 11 * c - shared)].concat())
         .collect();
@@ -218,7 +225,7 @@ fn pairs(sim: &mut Sim, shared: usize, rounds: usize) {
     }
 }
 
-const TWO_FIT: Size = Size {
+pub(super) const TWO_FIT: Size = Size {
     blocks: 64,
     snapshots: 6,
     ram: Some((600, 60)),
@@ -243,7 +250,7 @@ fn two_active_requests_never_read_each_other() {
 
 /// Every conversation is stopped in some turns, `at` steps after it was sent; the user then sends the same
 /// text again or goes on from the part of the answer that was shown. `peers`: another request runs beside.
-fn stopped(sim: &mut Sim, shared: usize, at: usize, peers: bool) {
+pub(super) fn stopped(sim: &mut Sim, shared: usize, at: usize, peers: bool) {
     let mut texts: Vec<Vec<i32>> = (0..4)
         .map(|c| [message(777, shared), message(c + 1, 200 + 11 * c - shared)].concat())
         .collect();
@@ -307,7 +314,7 @@ fn a_stopped_request_leaves_nothing_wrong_behind() {
 }
 
 /// Everything at once, drawn from `seed`.
-fn mixed(sim: &mut Sim, seed: u64, max_conc: usize) {
+pub(super) fn mixed(sim: &mut Sim, seed: u64, max_conc: usize) {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut draw = |n: usize| {
         x ^= x << 13;
@@ -398,6 +405,8 @@ fn the_prefill_shadow_never_holds_another_prompt() {
                     state_slots: max_conc + seed as usize % 3,
                     chunk: 32,
                     context: 4_096,
+                    copy_blocks: None,
+                    graph_max: 0,
                     fault,
                 });
                 mixed(&mut s, seed, max_conc);

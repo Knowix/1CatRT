@@ -2,9 +2,9 @@
 // 1CatRT optb/kv-park — whole conversations through the real scheduler, against simulated memory of four
 // ranks (GPU blocks, state slots, pinned slabs). No GPU. Tests: `park_chat_tests.rs`.
 //
-// Every KV row and state holds a hash of the exact token prefix it stands for. Memory starts as garbage.
-// Before every step each rank checks all rows and the state that the step reads. A `Fault` puts one
-// wrong copy in on purpose: a test is worth something only if its checks then report wrong rows.
+// Every KV row and state holds a hash of the token prefix it stands for; memory starts as garbage. Before
+// every step each rank checks all rows and the state it reads. A `Fault` puts one wrong copy in on purpose:
+// a test is worth something only if its checks then report wrong rows.
 
 use std::collections::BTreeMap;
 
@@ -13,6 +13,7 @@ use onecat_models::StepInput;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
 
+use super::copy_sim::{CopyMem, DecodeRow};
 use super::shadow_sim::ShadowMem;
 use super::*;
 use crate::engine::single_node_control::requeue_unexecuted_step_ops;
@@ -48,6 +49,12 @@ pub(super) enum Fault {
     CommitAborted,
     /// A prompt that starts at a snapshot takes over the prefill shadow of the prompt before it.
     OtherChatShadow,
+    /// The local copies are not dropped when blocks come back from host RAM.
+    NoPoolRefill,
+    /// They are dropped only by a step that restores a snapshot; blocks may come back ahead of it.
+    RefillNotedAtRestore,
+    /// A local copy is filled from another conversation's block.
+    OtherChatCopy,
 }
 
 /// One KV block: its place in the text, who wrote it, its rows.
@@ -85,6 +92,7 @@ pub(super) struct RankMem {
     host_kv: Vec<Block>,
     host_states: Vec<State>,
     shadow: Option<ShadowMem>,
+    pub(super) copy: Option<CopyMem>,
 }
 
 /// One request. `text` = prompt and answer so far.
@@ -126,6 +134,15 @@ pub(super) struct Counts {
     /// Prefill steps that read earlier rows from the shadow (times ranks), and wrong rows among those.
     pub(super) shadow_reads: usize,
     pub(super) shadow_wrong: usize,
+    /// Decode steps on local copies, on the pool, and blocks fetched for the former.
+    pub(super) copy_steps: usize,
+    pub(super) pool_steps: usize,
+    pub(super) fetched: usize,
+    /// KV blocks to and from host RAM (each once, whoever owns it).
+    pub(super) kv_out: usize,
+    pub(super) kv_in: usize,
+    /// Restored blocks that rank 0 owns.
+    pub(super) kv_in_rank0: usize,
 }
 
 pub(super) struct Setup {
@@ -139,6 +156,9 @@ pub(super) struct Setup {
     pub(super) state_slots: usize,
     pub(super) chunk: usize,
     pub(super) context: usize,
+    /// Blocks of the local-copy buffer (`None`: switched off) and the longest KV of a decode graph.
+    pub(super) copy_blocks: Option<usize>,
+    pub(super) graph_max: usize,
     pub(super) fault: Fault,
 }
 
@@ -148,6 +168,10 @@ pub(super) struct Sim {
     pub(super) dcp: usize,
     k: usize,
     fault: Fault,
+    graph_max: usize,
+    /// One line per decode step on copies that fetched, or that changed the path.
+    pub(super) log: Vec<String>,
+    last_path: Option<&'static str>,
     tok: Tokenizer,
     next_id: u64,
     pub(super) live: BTreeMap<u64, Live>,
@@ -168,6 +192,9 @@ impl RankMem {
         fault: Fault,
         n: &mut Counts,
     ) {
+        if let Some(c) = self.copy.as_mut().filter(|_| !prefetch.is_empty()) {
+            c.kv_refilled = true;
+        }
         for c in self.slots.plan(evict, prefetch).unwrap() {
             match c {
                 ParkCopy::KvOut { block, kv } if owns(block) => self.host_kv[kv] = self.kv[block],
@@ -306,6 +333,7 @@ impl Sim {
                 host_kv: vec![NO_BLOCK; shape.kv_slots_per_shard],
                 host_states: vec![NO_STATE; shape.state_slots],
                 shadow: (p.dcp == 4 && p.k == 0).then(ShadowMem::new),
+                copy: p.copy_blocks.map(CopyMem::new),
             })
             .collect();
         Self {
@@ -314,6 +342,9 @@ impl Sim {
             dcp: p.dcp,
             k,
             fault: p.fault,
+            graph_max: p.graph_max,
+            log: Vec::new(),
+            last_path: None,
             tok: test_tokenizer(),
             next_id: 1,
             live: BTreeMap::new(),
@@ -392,10 +423,24 @@ impl Sim {
         let (dcp, fault) = (self.dcp, self.fault);
         let (evict, prefetch) = (&step.hicache_evict_ops, &step.hicache_prefetch_ops);
         let refilled: Vec<i32> = prefetch.iter().map(|o| o.dst_l1_block_id as i32).collect();
+        self.n.kv_out += evict
+            .iter()
+            .filter(|o| o.l1_block_id != HICACHE_SKIP_KV_EVICT_L1_BLOCK)
+            .count();
+        self.n.kv_in += prefetch.len();
+        let rank0 = |o: &&HiCachePrefetchOp| owns(dcp, 0, o.dst_l1_block_id);
+        self.n.kv_in_rank0 += prefetch.iter().filter(rank0).count();
         for (r, m) in self.ranks.iter_mut().enumerate() {
+            if let Some(c) = m.copy.as_mut() {
+                c.release(&step.released_gdn_slots);
+            }
             m.copy_host(|b| owns(dcp, r, b), evict, prefetch, fault, &mut self.n);
             if let Some(s) = m.shadow.as_mut() {
                 s.note_refilled(&refilled);
+            }
+            if let Some(c) = m.copy.as_mut() {
+                let at_restore = !step.restore_gdn_copies.is_empty();
+                self.n.faults += usize::from(c.note_refilled(at_restore, fault));
             }
             for &(src, dst) in &step.restore_gdn_copies {
                 m.states[dst as usize] = m.states[src as usize];
@@ -413,6 +458,7 @@ impl Sim {
     fn forward(&mut self, rows: &[StepRow<'_>], decode: bool, half: bool) {
         let dcp = self.dcp;
         self.n.widest = self.n.widest.max(rows.len());
+        let on_copies = self.plan_copies(rows, decode);
         let mut wrong = 0;
         for (r, m) in self.ranks.iter_mut().enumerate() {
             if let (Fault::OtherChatShadow, Some(s)) = (self.fault, m.shadow.as_mut()) {
@@ -438,6 +484,18 @@ impl Sim {
                 let (past, slot) = (&l.text[..w.first], w.slot as usize);
                 assert_eq!(w.tokens, &l.text[w.first..w.first + w.tokens.len()]);
                 wrong += m.wrong_past(|b| owns(dcp, r, b), past, w.table, w.slot);
+                if on_copies {
+                    let want: Vec<u64> = past
+                        .iter()
+                        .scan(EMPTY, |h, &t| {
+                            *h = mix(*h, t);
+                            Some(*h)
+                        })
+                        .collect();
+                    let c = m.copy.as_mut().unwrap();
+                    wrong += c.wrong_rows(w.slot, &want);
+                    c.write(w.slot, w.first, mix(m.states[slot].hash, w.tokens[0]));
+                }
                 for (i, &t) in w.tokens.iter().enumerate() {
                     let p = w.first + i;
                     let hash = if half {
@@ -455,6 +513,70 @@ impl Sim {
             }
         }
         self.report(wrong, "a step");
+    }
+
+    /// Every rank plans the copies of the step and takes the same path; then the missing blocks are
+    /// fetched from the ranks that own them. Returns whether the step reads the copies.
+    fn plan_copies(&mut self, rows: &[StepRow<'_>], decode: bool) -> bool {
+        if self.ranks[0].copy.is_none() {
+            return false;
+        }
+        if !decode || rows.iter().any(|w| w.first >= self.graph_max) {
+            for c in self.ranks.iter_mut().filter_map(|m| m.copy.as_mut()) {
+                rows.iter()
+                    .for_each(|w| c.note(w.table, w.first, w.tokens.len()));
+            }
+            return false;
+        }
+        let rows: Vec<DecodeRow<'_>> = rows
+            .iter()
+            .map(|w| DecodeRow {
+                slot: w.slot,
+                pos: w.first,
+                table: w.table,
+            })
+            .collect();
+        let mut plans: Vec<_> = self
+            .ranks
+            .iter_mut()
+            .filter_map(|m| m.copy.as_mut())
+            .map(|c| c.plan(&rows))
+            .collect();
+        let plan = plans.pop().unwrap();
+        assert!(plans.iter().all(|p| *p == plan), "one path on all ranks");
+        let pos: Vec<usize> = rows.iter().map(|r| r.pos).collect();
+        let slots: Vec<i32> = rows.iter().map(|r| r.slot).collect();
+        let path = plan.as_ref().err().copied();
+        let blocks = plan.as_ref().map_or(0, Vec::len);
+        if path != self.last_path || blocks > 0 {
+            let how = path.unwrap_or("copies");
+            self.log.push(format!(
+                "{how}: fetch {blocks}, slots {slots:?}, positions {pos:?}"
+            ));
+        }
+        self.last_path = path;
+        let Ok(fetch) = plan else {
+            self.n.pool_steps += 1;
+            return false;
+        };
+        self.n.copy_steps += 1;
+        self.n.fetched += fetch.len();
+        for (vb, cb) in fetch {
+            let owner = &self.ranks[vb as usize % self.dcp];
+            let mut b = owner.kv[vb as usize];
+            if self.fault == Fault::OtherChatCopy {
+                let other = owner
+                    .kv
+                    .iter()
+                    .find(|o| o.at == b.at && o.who != b.who && o.rows != b.rows);
+                self.n.faults += usize::from(other.is_some());
+                b = *other.unwrap_or(&b);
+            }
+            for c in self.ranks.iter_mut().filter_map(|m| m.copy.as_mut()) {
+                c.fill(cb, b);
+            }
+        }
+        true
     }
 
     fn after_forward(&mut self, step: &ScheduledStep) {

@@ -384,6 +384,15 @@ mod chat_sim;
 #[path = "park_chat_tests.rs"]
 mod chat_tests;
 #[cfg(test)]
+#[path = "park_copy_sim_tests.rs"]
+mod copy_sim;
+#[cfg(test)]
+#[path = "park_copy_tests.rs"]
+mod copy_tests;
+#[cfg(test)]
+#[path = "park_rehearsal_tests.rs"]
+mod rehearsal;
+#[cfg(test)]
 #[path = "park_shadow_sim_tests.rs"]
 mod shadow_sim;
 #[cfg(test)]
