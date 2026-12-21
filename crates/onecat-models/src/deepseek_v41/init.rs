@@ -301,7 +301,7 @@ impl DeepseekV41Rank {
             };
         let max_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        super::flag_combos::check(|k| std::env::var(k).ok())?;
+        super::flag_combos::check(plan.hicache_cpu_gb, |k| std::env::var(k).ok())?;
         let (graph_max_kv_len, long_graph_max_kv_len) =
             super::long_graph::resolve_capture_lens(rank, plan.max_context)?;
         let max_comp_cap = plan.max_context.max(32768);
