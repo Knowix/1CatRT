@@ -286,6 +286,8 @@ pub struct DeviceBuffer {
     ptr: *mut c_void,
     nbytes: usize,
     device_id: i32,
+    /// Set for a part of another allocation (`carve`): the memory is freed with the last holder of it.
+    parent: Option<std::sync::Arc<DeviceBuffer>>,
 }
 
 /// Bytes currently held by live `DeviceBuffer`s, per CUDA device (diagnostics only: lets a
@@ -357,6 +359,7 @@ impl DeviceBuffer {
                 ptr: ptr::null_mut(),
                 nbytes: 0,
                 device_id: -1,
+                parent: None,
             });
         }
         let mut ptr: *mut c_void = ptr::null_mut();
@@ -368,6 +371,36 @@ impl DeviceBuffer {
             ptr,
             nbytes,
             device_id,
+            parent: None,
+        })
+    }
+
+    /// `nbytes` of `parent` from `offset` on, used like a buffer of its own. It keeps `parent` alive, frees
+    /// nothing itself, and is not counted in the live bytes (`parent` is, as a whole).
+    pub fn carve(
+        parent: &std::sync::Arc<DeviceBuffer>,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Self> {
+        if offset
+            .checked_add(nbytes)
+            .is_none_or(|end| end > parent.nbytes)
+        {
+            return Err(OnecatError::InvalidArg(format!(
+                "carve: {nbytes} bytes at {offset} exceed a DeviceBuffer of {}",
+                parent.nbytes
+            )));
+        }
+        let ptr = match nbytes {
+            0 => ptr::null_mut(),
+            _ => parent.offset_mut_ptr(offset),
+        };
+        Ok(Self {
+            sess_raw: parent.sess_raw,
+            ptr,
+            nbytes,
+            device_id: parent.device_id,
+            parent: Some(std::sync::Arc::clone(parent)),
         })
     }
 
@@ -453,7 +486,7 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if !self.ptr.is_null() && self.parent.is_none() {
             unsafe { ffi::onecat_vram_free(self.sess_raw, self.ptr) };
             self.ptr = ptr::null_mut();
             if let Some(a) = live_bytes_slot(self.device_id) {

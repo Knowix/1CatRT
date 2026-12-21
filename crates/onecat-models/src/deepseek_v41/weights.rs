@@ -26,12 +26,13 @@ use super::EngramChannel;
 use super::dense_fmt::DenseStore;
 use super::engram::{engram_prepack_wkv_qpn8, load_engram_gpu_weights};
 use super::engram_full::load_engram_peers;
-use super::moe_exl3::load_exl3_layer_experts;
+use super::moe_exl3::load_exl3_layer_experts_placed;
 use super::types::{
     CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
     MoeWeights, dsv41_compress_ratio, dsv41_is_index_source, dsv41_is_kv_source,
     dsv41_kv_source_of, dsv41_uses_cand_pruning, prepack_fp8_qpn8_in_place,
 };
+use super::weight_block::WeightBlocks;
 
 /// `ONECAT_EXL3_DIR`: an EXL3 checkpoint (index + shards) to read routed experts from.
 /// `ONECAT_EXL3_EXPERT_SPLIT=ep` selects whole-expert placement (required for TP4).
@@ -254,6 +255,7 @@ pub(super) fn bind_stage_layers(
     engram_channels: &[EngramChannel],
     exl3_src: Option<&Exl3Source>,
     nodcp_pack_dir: Option<&Path>,
+    mut blocks: Option<&mut WeightBlocks>,
     comp_cache_ratios: &mut Vec<i32>,
     kv_source_to_slot: &mut Vec<(usize, usize)>,
     stream: OnecatStream,
@@ -437,21 +439,19 @@ pub(super) fn bind_stage_layers(
                     rank,
                     split: *split,
                 };
-                let ne = num_experts as usize;
-                Some(match placement {
-                    // W9/W10: an explicit map (`ONECAT_EXL3_PLACEMENT`): owners and sources.
-                    Some((m, packs)) => super::moe_exl3::load_exl3_layer_experts_placed(
-                        sess,
-                        st,
-                        lins,
-                        l,
-                        ne,
-                        slice,
-                        Some((m, packs.as_slice())),
-                        stream,
-                    )?,
-                    None => load_exl3_layer_experts(sess, st, lins, l, ne, slice, stream)?,
-                })
+                // W9/W10: an explicit map (`ONECAT_EXL3_PLACEMENT`): owners and sources.
+                let map = placement.as_ref().map(|(m, packs)| (m, packs.as_slice()));
+                Some(load_exl3_layer_experts_placed(
+                    sess,
+                    st,
+                    lins,
+                    l,
+                    num_experts as usize,
+                    slice,
+                    map,
+                    blocks.as_deref_mut(),
+                    stream,
+                )?)
             }
             None => None,
         };
