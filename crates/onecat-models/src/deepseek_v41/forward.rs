@@ -265,6 +265,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
             self.probe_attn_out(layer, fuse_ll_ar_mhc, stream)?; // W18 probe (layer_probe.rs)
+            self.topk_dump_layer(sess, layer, stream)?; // W24 dump (topk_dump.rs), reads only
 
             if let Some(split) = split {
                 self.sum_owned_rows(comm, split, li, false, stream)?;
@@ -404,6 +405,7 @@ impl DeepseekV41Rank {
         super::engram_dump::note_step(self.rank, input);
         self.step_image_runs.clear();
         super::route_log::note_step(self.rank, &input.token_ids, &input.positions)?;
+        super::topk_dump::note_step(self.rank, input)?; // W24 dump, off unless armed
         if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
             let mut run_start = 0i32;
             let mut run_img = input.token_ids[0] == DSV41_IMAGE_TOKEN_ID;

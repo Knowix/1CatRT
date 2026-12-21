@@ -65,6 +65,7 @@ impl DeepseekV41Rank {
         super::layer_probe::check_at_load(plan.enable_cudagraph, rank)?; // W18 probe: eager only
         super::engram_peer::maybe_start_engram_peer_server();
         super::route_log::check_at_load(plan.enable_cudagraph, rank, tp_size)?; // W9: eager only
+        super::topk_dump::check_at_load(rank, DSV41_INDEX_TOPK)?; // W24: graphs allowed (captures skipped)
         let dcp_size = plan.dcp_size.max(1).min(tp_size);
         let dcp_rank = plan.dcp_rank(rank);
         let mut vt = super::vram_trace::VramTrace::new(sess, rank);
