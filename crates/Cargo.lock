@@ -1301,6 +1301,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "onecat-exl3"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+]
+
+[[package]]
 name = "onecat-kv"
 version = "2.0.0"
 dependencies = [
@@ -1312,6 +1320,7 @@ name = "onecat-models"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "onecat-exl3",
  "onecat-ops",
  "onecat-plan",
  "onecat-vision",
