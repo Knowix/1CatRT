@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::localcopy_plan::{
     CopyTable, Decision, EVICT_IDLE_STEPS, FETCH_MAX_BLOCKS, FETCH_MIN_BLOCKS, Planner, Row,
-    fetch_rounds, parse_switch,
+    fetch_rounds, graph_reserve, parse_switch,
 };
 use super::localkv_plan::{shadow_cap_blocks, shadow_slot_bytes};
 
@@ -52,6 +52,27 @@ fn switched_off_it_reserves_nothing_and_leaves_the_attention_alone() {
     let lc = super::localcopy::LocalCopy::default();
     assert!(!lc.is_on() && lc.view(Some(0)).is_none());
     assert_eq!(lc.graph_reserve_bytes(), 0);
+}
+
+/// A parked conversation comes back from host RAM (`host_park.rs`) into pool blocks that a copy still
+/// tracks, for the same state slot. No step wrote those blocks, so the plan alone would keep the stale copy;
+/// `pool_refilled` drops every copy (`Planner::reset`), and the next step fetches all of them.
+#[test]
+fn blocks_refilled_from_host_ram_are_fetched_again() {
+    let mut p = Planner::new(BS, DUMMY, 64);
+    assert_eq!(fetched(one(&mut p, 1, 100, 160)), 10);
+    p.release(&[1]);
+    assert_eq!(fetched(one(&mut p, 1, 100, 161)), 0, "unseen by the plan");
+    p.reset();
+    p.check();
+    assert_eq!(fetched(one(&mut p, 1, 100, 161)), 11);
+}
+
+#[test]
+fn long_graphs_reserve_their_own_set_and_twin() {
+    assert_eq!(graph_reserve(4, false), 48 << 20);
+    assert_eq!(graph_reserve(4, true), 144 << 20);
+    assert_eq!(graph_reserve(0, true), 0);
 }
 
 #[test]

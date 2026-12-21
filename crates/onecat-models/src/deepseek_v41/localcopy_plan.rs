@@ -28,7 +28,14 @@ pub(super) const FETCH_MAX_BLOCKS: usize = 256;
 pub(super) const FETCH_MIN_BLOCKS: usize = 8;
 /// KV-pool bytes left free per decode bucket for the second graph set. Saved loads grew by 10 MiB for one
 /// bucket and by 22 MiB for two.
-pub(super) const GRAPH_RESERVE_BYTES_PER_BUCKET: u64 = 12 << 20;
+const GRAPH_RESERVE_BYTES_PER_BUCKET: u64 = 12 << 20;
+
+/// KV-pool bytes left free for the graph sets on top of the first one: the copy twin, and with long graphs
+/// (`ONECAT_DSV41_LONG_GRAPHS`) also the long set and its own twin.
+pub(super) fn graph_reserve(buckets: usize, long_graphs: bool) -> u64 {
+    let sets = if long_graphs { 3 } else { 1 };
+    buckets as u64 * sets * GRAPH_RESERVE_BYTES_PER_BUCKET
+}
 
 /// `"1"` / `"on"` = on; unset, empty, `"0"`, `"off"` = off; anything else is refused.
 pub(super) fn parse_switch(v: Option<&str>) -> Option<bool> {

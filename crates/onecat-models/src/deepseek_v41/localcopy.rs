@@ -27,9 +27,9 @@ use crate::{LOCAL_COPY_GRAPH_BASE, LocalCopyGraphs, StepInput};
 
 use super::DeepseekV41Rank;
 use super::localcopy_plan::{
-    CopyTable, Decision, FETCH_MAX_BLOCKS, FetchRound, GRAPH_RESERVE_BYTES_PER_BUCKET,
-    LOCALCOPY_DEFAULT_MIB, LOCALCOPY_ENV, LOCALCOPY_MIB_ENV, LOCALCOPY_VERIFY_ENV, Planner, Row,
-    fetch_rounds, parse_switch,
+    CopyTable, Decision, FETCH_MAX_BLOCKS, FetchRound, LOCALCOPY_DEFAULT_MIB, LOCALCOPY_ENV,
+    LOCALCOPY_MIB_ENV, LOCALCOPY_VERIFY_ENV, Planner, Row, fetch_rounds, graph_reserve,
+    parse_switch,
 };
 use super::localkv_plan::{COMP_ROW_BYTES, shadow_cap_blocks, shadow_slot_bytes};
 
@@ -98,6 +98,7 @@ impl LocalCopy {
         pp_size: usize,
         max_batch: usize,
         stride: usize,
+        long_graphs: bool,
         stream: OnecatStream,
     ) -> Result<Self> {
         let raw = std::env::var(LOCALCOPY_ENV).ok();
@@ -143,7 +144,7 @@ impl LocalCopy {
             d_table: sess.alloc_zeroed(max_batch * stride * 4, stream)?,
             d_list: sess.alloc_zeroed((1 + dcp_size) * FETCH_MAX_BLOCKS * 4, stream)?,
             slot_bytes,
-            graph_reserve: buckets.count() as u64 * GRAPH_RESERVE_BYTES_PER_BUCKET,
+            graph_reserve: graph_reserve(buckets.count(), long_graphs),
             capturing: false,
             pending: None,
             verify_every: env_number(LOCALCOPY_VERIFY_ENV, 0)?,
@@ -200,6 +201,15 @@ impl LocalCopy {
     pub(super) fn release(&mut self, slots: &[i32]) {
         if let Some(a) = self.0.as_deref_mut() {
             a.planner.release(slots);
+        }
+    }
+
+    /// Pool blocks were refilled from host RAM (`host_park.rs`) under ids that a copy may still track for
+    /// another conversation: every copy is dropped and fetched again from the pool.
+    pub(super) fn pool_refilled(&mut self) {
+        if let Some(a) = self.0.as_deref_mut() {
+            a.pending = None;
+            a.planner.reset();
         }
     }
 

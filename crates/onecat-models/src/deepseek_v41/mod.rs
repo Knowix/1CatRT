@@ -32,6 +32,7 @@ mod engram_io;
 mod engram_late;
 mod engram_peer;
 mod exl3_dense;
+mod flag_combos;
 mod forward;
 mod host_park;
 mod init;

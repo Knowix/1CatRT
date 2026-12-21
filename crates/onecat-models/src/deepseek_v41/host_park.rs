@@ -251,10 +251,12 @@ impl DeepseekV41Rank {
 
     /// Before a state restore. The prefill KV shadow (`ONECAT_PREFILL_LOCALKV`, DCP only) is tracked by
     /// block ids; blocks refilled from host RAM may reuse the ids of the tracked prompt, so its track is
-    /// dropped and the prompt tail takes the path of every other prefix hit.
+    /// dropped and the prompt tail takes the path of every other prefix hit. The decode copies
+    /// (`ONECAT_DSV41_LOCALCOPY`) are tracked by the same ids and are dropped too.
     pub(super) fn park_before_restore(&mut self) {
         if take_kv_restored() {
             self.localkv.begin_forward(1, 0, i32::MAX);
+            self.localcopy.pool_refilled();
         }
     }
 }

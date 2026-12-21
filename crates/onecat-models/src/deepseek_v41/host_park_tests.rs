@@ -202,3 +202,19 @@ fn a_host_restore_is_reported_once() {
     assert!(take_kv_restored());
     assert!(!take_kv_restored());
 }
+
+/// Blocks refilled from host RAM are written outside a step, so every structure that tracks pool blocks by
+/// id must be told in `park_before_restore`. Those fields own device buffers and cannot be built here, so
+/// this reads the source; `localcopy_tests.rs` shows that a copy goes stale without the notice.
+#[test]
+fn a_restore_drops_every_track_of_pool_blocks() {
+    let src = include_str!("host_park.rs");
+    let (_, body) = src.split_once("fn park_before_restore").unwrap();
+    let (body, _) = body.split_once("\n    }\n").unwrap();
+    for call in [
+        "self.localkv.begin_forward(",
+        "self.localcopy.pool_refilled(",
+    ] {
+        assert!(body.contains(call), "{call} missing in park_before_restore");
+    }
+}
