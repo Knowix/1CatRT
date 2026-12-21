@@ -13,13 +13,13 @@ use super::*;
 use crate::StepInput;
 
 /// Table rows of the test hosts: 24 heads x 600 (each head has its own prime below that).
-const ROWS: usize = 24 * 600;
+pub(super) const ROWS: usize = 24 * 600;
 const PRIMES: [i64; 24] = [
     401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491, 499, 503, 509,
     521, 523, 541, 547, 557,
 ];
 
-fn host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
+pub(super) fn host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
     let (mut h, guard) = make_synthetic_host(&format!("ahead_{tag}"));
     let rb = h.codec.row_bytes();
     let raw: Vec<u8> = (0..ROWS * rb)
@@ -36,7 +36,7 @@ fn host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
 }
 
 /// Token 300 is outside the token map (hashes as the pad id), 200 is the image token.
-fn prompt(n: usize) -> Vec<i32> {
+pub(super) fn prompt(n: usize) -> Vec<i32> {
     (0..n)
         .map(|i| match i % 97 {
             13 => 300,
@@ -51,7 +51,7 @@ fn before(p: &[i32], start: usize) -> [i32; 3] {
 }
 
 /// The prefill step of rows `[a, b)` on slot 3, with the scheduler's prefix seed.
-fn chunk(p: &[i32], a: usize, b: usize) -> StepInput {
+pub(super) fn chunk(p: &[i32], a: usize, b: usize) -> StepInput {
     let mut s = make_single_token_step(p[a], a as i32, 3);
     s.token_ids = p[a..b].to_vec();
     s.positions = (a as i32..b as i32).collect();
@@ -67,7 +67,7 @@ fn chunk(p: &[i32], a: usize, b: usize) -> StepInput {
     s
 }
 
-fn ahead(p: &[i32], a: usize, b: usize) -> PromptLookahead {
+pub(super) fn ahead(p: &[i32], a: usize, b: usize) -> PromptLookahead {
     PromptLookahead {
         before: before(p, a),
         tokens: p[a..b].to_vec(),
@@ -82,7 +82,7 @@ fn step_bytes(h: &SharedEngramHost, s: &StepInput) -> Vec<u8> {
     read_ticket_bytes(&t)
 }
 
-fn wait_idle(h: &SharedEngramHost) -> ReadaheadStats {
+pub(super) fn wait_idle(h: &SharedEngramHost) -> ReadaheadStats {
     h.readahead.lock().unwrap().as_ref().unwrap().wait_idle()
 }
 
@@ -94,7 +94,7 @@ fn hold(h: &SharedEngramHost) -> StepFetchGuard {
     h.readahead_step_fetch().unwrap()
 }
 
-fn cached_rows(h: &SharedEngramHost) -> usize {
+pub(super) fn cached_rows(h: &SharedEngramHost) -> usize {
     let cache = h.ram_cache.lock().unwrap();
     (0..ROWS as u64).filter(|&r| cache.get(r).is_some()).count()
 }

@@ -2,9 +2,10 @@
 // Scheduler tests for the prompt tokens sent ahead with a prefill step (`prompt_lookahead.rs`).
 
 use onecat_kv::PagedKvPool;
+use onecat_models::deepseek_v41::DSV41_PROMPT_SKIP_KEEP_ROWS as KEEP;
 use tokenizers::Tokenizer;
 
-use super::prompt_skip_tests::{dummy_tokenizer, make_req};
+use super::prompt_skip_tests::{dummy_tokenizer, hybrid_sched, make_req, plain_sched};
 use super::{ContinuousScheduler, ScheduledStep, ScheduledWork};
 
 fn sched(tokens: usize) -> ContinuousScheduler {
@@ -171,4 +172,131 @@ fn pipeline_stages_send_nothing() {
     let (a, _ra) = make_req(1, 3_000);
     s.enqueue(a);
     assert!(next(&mut s).unwrap().prompt_lookahead.is_empty());
+}
+
+/// What a run of several requests did (CHECKPOINT-21 T5).
+#[derive(Default)]
+struct Trace {
+    /// Every step's input and state saves, as text.
+    steps: Vec<String>,
+    skipped: usize,
+    /// Prefill steps that carried tokens, and those that did while a request had started to decode.
+    carried: usize,
+    carried_beside_decode: usize,
+    /// First prefill row of each request.
+    starts: Vec<usize>,
+}
+
+/// A request: prompt, max_tokens, and when it is admitted: once the one before it has this many prompt rows
+/// done (`None`: once everything before it has finished).
+type Req = (Vec<i32>, usize, Option<usize>);
+
+/// Runs `reqs` to their end. Checks every token sent ahead against the prompt.
+fn trace(mut s: ContinuousScheduler, reqs: &[Req]) -> Trace {
+    let tok = dummy_tokenizer();
+    let mut out = Trace::default();
+    let (mut done, mut rx) = (vec![0usize; reqs.len()], Vec::new());
+    let mut seen = vec![false; reqs.len()];
+    loop {
+        let n = rx.len();
+        let idle = s.running.is_empty() && s.waiting.is_empty();
+        if n < reqs.len() && (idle || reqs[n].2.is_some_and(|r| done[n - 1] >= r)) {
+            let (mut r, x) = make_req(n as u64 + 1, 1);
+            r.prompt_tokens.clone_from(&reqs[n].0);
+            r.sampling.max_tokens = reqs[n].1;
+            s.enqueue(r);
+            rx.push(x);
+        }
+        let Some(step) = next(&mut s) else {
+            if rx.len() == reqs.len() {
+                return out;
+            }
+            continue;
+        };
+        out.steps
+            .push(format!("{:?} {:?}", step.input, step.pending_gdn_saves));
+        out.skipped += usize::from(step.input.prompt_skip_upper);
+        let decodes = (0..rx.len()).any(|i| {
+            done[i] >= reqs[i].0.len() && s.running.iter().any(|q| q.req.id == i as u64 + 1)
+        });
+        let q = &step.input.query_start_loc;
+        for (k, m) in step.seqs.iter().enumerate() {
+            let i = m.seq_id as usize - 1;
+            let from = step.input.positions[q[k] as usize] as usize;
+            if !seen[i] {
+                seen[i] = true;
+                out.starts.push(from);
+            }
+            done[i] = from + (q[k + 1] - q[k]) as usize;
+        }
+        let sent = &step.prompt_lookahead;
+        out.carried += usize::from(!sent.is_empty());
+        out.carried_beside_decode += usize::from(!sent.is_empty() && decodes);
+        for l in sent {
+            assert!(
+                step.seqs.iter().any(|m| {
+                    let i = m.seq_id as usize - 1;
+                    let (p, end) = (&reqs[i].0, done[i]);
+                    p[end..].starts_with(&l.tokens) && p[end - 3..end] == l.before
+                }),
+                "tokens sent ahead are not the ones after the step's rows"
+            );
+        }
+        commit(&mut s, &step, &tok);
+    }
+}
+
+fn prompt(id: u64, len: usize) -> Vec<i32> {
+    make_req(id, len).0.prompt_tokens
+}
+
+/// T5: with the long-prompt skip on, the read-ahead changes no step and no skip mark.
+#[test]
+fn prompt_skip_steps_are_the_same_with_and_without() {
+    let reqs = [(prompt(1, 7_588), 3, None)];
+    let run = |tokens| trace(plain_sched(Some(KEEP)).with_lookahead_tokens(tokens), &reqs);
+    let (off, on) = (run(0), run(1_024));
+    assert_eq!(off.steps, on.steps);
+    assert_eq!((on.skipped, off.carried, on.carried), (9, 0, 14));
+}
+
+/// T5: a request that starts at a cached prefix: its first step carries the tokens after its own rows,
+/// seeded with the three before them; steps and state saves are the same as without.
+#[test]
+fn a_prefix_hit_sends_the_tokens_after_its_first_rows() {
+    let a = prompt(1, 7_588);
+    let mut b = prompt(2, 5_000);
+    let mut c = prompt(3, 6_000);
+    b[..3_000].copy_from_slice(&a[..3_000]);
+    c[..3_000].copy_from_slice(&a[..3_000]);
+    let reqs = [(a, 2, None), (b, 2, Some(1_024)), (c, 2, None)];
+    let run = |tokens| {
+        trace(
+            hybrid_sched(Some(KEEP)).with_lookahead_tokens(tokens),
+            &reqs,
+        )
+    };
+    let (off, on) = (run(0), run(1_024));
+    assert_eq!(off.steps, on.steps);
+    assert_eq!(off.starts, [0, 0, 2_992]);
+    assert_eq!(on.starts, off.starts);
+    assert!(on.skipped > 0 && on.carried > 10);
+    assert_eq!(on.carried_beside_decode, 0);
+}
+
+/// T5: `MAX_CONC=2`, one request decodes while the other one's prompt runs: the same steps, nothing is
+/// sent while it decodes, and tokens are sent again once it has finished.
+#[test]
+fn two_requests_one_decoding() {
+    let two = |tokens| {
+        let kv = PagedKvPool::new(4_096, 16, false);
+        ContinuousScheduler::new(kv, 16, 2, 512, 65_536, false, 0, 0, vec![63])
+            .with_prompt_skip_keep(Some(KEEP))
+            .with_lookahead_tokens(tokens)
+    };
+    let reqs = [(prompt(1, 700), 4, None), (prompt(2, 7_588), 3, Some(700))];
+    let (off, on) = (trace(two(0), &reqs), trace(two(1_024), &reqs));
+    assert_eq!(off.steps, on.steps);
+    assert_eq!((off.carried, on.carried_beside_decode), (0, 0));
+    assert!(on.carried > 5, "{} steps carried tokens", on.carried);
 }

@@ -76,7 +76,7 @@ fn run_prefill(sched: &mut ContinuousScheduler, id: u64, len: usize) -> Vec<Chun
     out
 }
 
-fn plain_sched(keep: Option<usize>) -> ContinuousScheduler {
+pub(super) fn plain_sched(keep: Option<usize>) -> ContinuousScheduler {
     let kv = PagedKvPool::new(4_096, 16, false);
     ContinuousScheduler::new(kv, 16, 4, 512, 65_536, false, 0, 0, vec![63])
         .with_prompt_skip_keep(keep)
@@ -161,7 +161,7 @@ fn hybrid_checkpoints_are_never_taken_inside_the_skip_guard() {
     }
 }
 
-fn hybrid_sched(keep: Option<usize>) -> ContinuousScheduler {
+pub(super) fn hybrid_sched(keep: Option<usize>) -> ContinuousScheduler {
     let kv = PagedKvPool::new(8_192, 16, true);
     ContinuousScheduler::new(kv, 16, 4, 512, 262_144, true, 0, 0, vec![63])
         .with_hybrid_prefix_cache(16, 64)

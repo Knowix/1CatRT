@@ -464,5 +464,8 @@ impl DeepseekV41Rank {
 }
 
 #[cfg(test)]
+#[path = "readahead_race_tests.rs"]
+mod readahead_race_tests;
+#[cfg(test)]
 #[path = "readahead_tests.rs"]
 mod readahead_tests;

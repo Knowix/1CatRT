@@ -14,7 +14,7 @@ use super::{ContinuousScheduler, ScheduledSeqMeta};
 impl ContinuousScheduler {
     /// Overrides the env-derived window (0 = off). Used by tests.
     #[cfg(test)]
-    pub(super) fn with_lookahead_tokens(mut self, tokens: usize) -> Self {
+    pub(crate) fn with_lookahead_tokens(mut self, tokens: usize) -> Self {
         self.lookahead_tokens = tokens;
         self
     }

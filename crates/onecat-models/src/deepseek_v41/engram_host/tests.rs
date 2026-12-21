@@ -180,7 +180,7 @@ fn fifo_queue_prevents_tp_desync_when_rank0_runs_next_microbatch_before_rank3() 
     assert_eq!(&st.rank_seq[..tp], [3, 3, 3, 3].as_slice());
 }
 
-fn verify_step(tokens: &[i32], pos: i32, slot: i32) -> StepInput {
+pub(super) fn verify_step(tokens: &[i32], pos: i32, slot: i32) -> StepInput {
     let n = tokens.len() as i32;
     let mut s = make_single_token_step(tokens[0], pos, slot);
     s.token_ids = tokens.to_vec();
