@@ -85,9 +85,11 @@ struct Rng {
     return z ^ (z >> 31);
   }
   double uni() { return (next() >> 11) * (1.0 / 9007199254740992.0); }
+  // Irwin-Hall (12 uniforms - 6): no libm call, so every machine draws the same rows (the lab check compares hashes).
   double gauss() {
-    const double u = uni() + 1e-300, v = uni();
-    return std::sqrt(-2.0 * std::log(u)) * std::cos(6.283185307179586 * v);
+    double a = 0.0;
+    for (int i = 0; i < 12; ++i) a += uni();
+    return a - 6.0;
   }
 };
 
@@ -101,7 +103,7 @@ void gen_row(Rng& r, int kind, uint16_t* row) {
   // per-row draws for the boundary shapes 12 and 13
   const int bk = static_cast<int>(r.next() % 9) - 4, bj = static_cast<int>(r.next() % 8), bn = static_cast<int>(r.next() % 5) - 2;
   for (int b = 0; b < dim / blk; ++b) {
-    const double bs = std::exp(1.5 * r.gauss());  // per-block spread
+    const double bs = std::ldexp(1.0 + r.uni(), static_cast<int>(r.next() % 13) - 6);  // per-block spread, 2^-6..2^7
     for (int i = 0; i < blk; ++i) {
       uint16_t h;
       const int j = b * blk + i;
