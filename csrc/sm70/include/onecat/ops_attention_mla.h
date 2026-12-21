@@ -49,6 +49,25 @@ typedef struct OnecatMlaRingCommitDesc {
 OnecatStatus onecat_attn_mla_ring_commit_fp16(
     const OnecatMlaRingCommitDesc* desc, OnecatStream stream);
 
+// ---- DeepSeek-V4.1 KV format emulation (ONECAT_DSV41_KV_FP4_EMUL, T1): in-place FP16 rounding ----
+// kind 0: FP4 E2M1 + E4M3 scale per block (latent, block 16); 1: FP4 E2M1 + E8M0 scale (index k/q,
+// block 32); 2: FP8 E4M3 + E8M0 scale (window KV, block 32). ring_len > 0: rows are tokens and each
+// token's row sits in a window ring at (state_slots[token_to_seq[t]], positions[t] % ring_len).
+typedef struct OnecatKvQuantEmulDesc {
+  void* x_fp16;                    // [rows, dim] FP16, or [slots, ring_len, dim] in ring mode
+  const int32_t* token_to_seq;     // ring mode: [rows]
+  const int32_t* state_slots;      // ring mode: [num_seqs]
+  const int32_t* positions;        // ring mode: [rows]
+  int32_t rows;
+  int32_t dim;                     // multiple of block
+  int32_t block;                   // 16 or 32
+  int32_t kind;
+  int32_t ring_len;                // 0 = row mode
+} OnecatKvQuantEmulDesc;
+
+OnecatStatus onecat_dsv41_kv_quant_emul_fp16(const OnecatKvQuantEmulDesc* desc,
+                                             OnecatStream stream);
+
 // ---- Per-64-Group Symmetric INT8 Paged Latent Write & Byte Block Copy ----
 
 typedef struct OnecatPagedLatentInt8WriteDesc {

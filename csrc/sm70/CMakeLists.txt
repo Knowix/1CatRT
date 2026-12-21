@@ -213,6 +213,20 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fp16_rows_bits.cu")
   target_link_libraries(test_fp16_rows_bits PRIVATE 1cat_sm70 CUDA::cudart pthread m)
 endif()
 
+# Manual single-GPU bit test of ONECAT_DSV41_KV_FP4_EMUL (not a CTest: GPU, lab lock + pre-flight): the library
+# kernel, row and ring mode, against the host build of dsv41_kv_quant_emul.cuh. The host side alone is checked
+# against W10's oracle off the lab (lab-notes optb/kv-fp4/kvq_check.py, g++ -DKVQ_HOST_ONLY).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kv_quant_emul.cu")
+  add_executable(test_kv_quant_emul "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kv_quant_emul.cu")
+  target_include_directories(test_kv_quant_emul PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/kernels/attention")
+  target_compile_options(test_kv_quant_emul PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(test_kv_quant_emul PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(test_kv_quant_emul PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
 # Manual programs of ONECAT_DSV41_ROW_OWNED (not CTests: GPU, lab lock + pre-flight). test_row_owned_bits: one GPU,
 # mHC update of all rows against four calls of 128 packed rows. bench_row_owned, test_row_owned_chain: four GPUs over host memory,
 # the transports alone and between the flat collectives.

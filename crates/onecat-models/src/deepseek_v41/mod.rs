@@ -36,6 +36,7 @@ mod flag_combos;
 mod forward;
 mod host_park;
 mod init;
+mod kv_fp4_emul;
 mod layer_probe;
 mod localcopy;
 mod localcopy_plan;
@@ -234,6 +235,7 @@ pub struct DeepseekV41Rank {
     h_kv_copy_src: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     verify_save_c2: bool,
+    kv_emul: kv_fp4_emul::KvEmul, // ONECAT_DSV41_KV_FP4_EMUL (T1, default off)
     dspark: Option<DsparkDrafter>,
     /// Single-node speculative decoding (`ONECAT_DSV41_SPEC`, off by default).
     spec: Option<spec::Dsv41Spec>,

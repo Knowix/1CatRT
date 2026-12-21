@@ -5370,6 +5370,38 @@ impl Default for OnecatMlaRingPrepDesc {
     }
 }
 
+/// DeepSeek-V4.1 KV format emulation (`ONECAT_DSV41_KV_FP4_EMUL`): in-place FP16 rounding onto the
+/// official grids. `kind` 0 = FP4 E2M1 + E4M3 scale, 1 = FP4 E2M1 + E8M0 scale, 2 = FP8 E4M3 + E8M0 scale.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatKvQuantEmulDesc {
+    pub x_fp16: *mut c_void,
+    pub token_to_seq: *const i32,
+    pub state_slots: *const i32,
+    pub positions: *const i32,
+    pub rows: i32,
+    pub dim: i32,
+    pub block: i32,
+    pub kind: i32,
+    pub ring_len: i32,
+}
+
+impl Default for OnecatKvQuantEmulDesc {
+    fn default() -> Self {
+        Self {
+            x_fp16: std::ptr::null_mut(),
+            token_to_seq: std::ptr::null(),
+            state_slots: std::ptr::null(),
+            positions: std::ptr::null(),
+            rows: 0,
+            dim: 0,
+            block: 32,
+            kind: 0,
+            ring_len: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatMlaRingCommitDesc {
@@ -7564,6 +7596,10 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_attn_mla_ring_commit_fp16(
         desc: *const OnecatMlaRingCommitDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dsv41_kv_quant_emul_fp16(
+        desc: *const OnecatKvQuantEmulDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_attn_paged_latent_write_int8(

@@ -72,6 +72,12 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        if self.kv_emul.query {
+            let rows = num_tokens * self.local_idx_heads; // official: fp4_act_quant(q, 32) after RoPE
+            let x = DeviceMutPtr::from_buf(&self.d_idx_q);
+            let k = super::kv_fp4_emul::KIND_FP4_E8M0;
+            super::kv_fp4_emul::round_rows(x, rows, self.idx_dim, 32, k, stream)?;
+        }
 
         let ratio = layer.ratio.max(1);
         let page_size_comp = self.block_size / ratio;

@@ -1047,6 +1047,7 @@ impl DeepseekV41Rank {
             h_kv_copy_src,
             h_kv_copy_dst,
             verify_save_c2: false,
+            kv_emul: super::kv_fp4_emul::KvEmul::from_env(rank)?,
             dspark: None,
             spec,
             d_hidden_fp32,
