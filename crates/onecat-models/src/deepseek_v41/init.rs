@@ -122,7 +122,13 @@ impl DeepseekV41Rank {
         // dense tensors of this rank are inserted first, unchanged; the EXL3 loader then skips every prefix
         // already in the store (`DenseStore::contains`).
         let dense_format = Dsv41DenseFormat::from_env()?;
-        let mut dense_store = DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS);
+        // W20 `ONECAT_DSV41_LMHEAD_MAIN` (lm_head_main.rs): checked here, before any weight is read.
+        let head_main = super::lm_head_main::from_env(
+            super::spec::SpecConfig::from_env()?.mode == super::spec::SpecMode::Off,
+        )?;
+        let head_int8 = head_main == super::lm_head_main::HeadMain::Int8;
+        let mut dense_store =
+            DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS).with_head_int8(head_int8);
         let mut blocks = super::weight_block::WeightBlocks::from_env()?;
         if let Dsv41DenseSource::Official(dir) = Dsv41DenseSource::from_env()? {
             if arena.has(&format!("layers.{start_layer}.attn.wq_a.weight")) {
@@ -265,31 +271,64 @@ impl DeepseekV41Rank {
             .get_opt("norm.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
         // EXL3 checkpoints: the FP16 head shard comes from the dense store, not the arena.
+        // `ONECAT_DSV41_LMHEAD_MAIN=int8`: the store holds it as INT8-QPN8 and kept no FP16 copy.
         let head_src = match (arena.get_opt("lm_head.weight"), dense.get("lm_head")) {
+            (Some(_), _) if head_int8 => bail!(
+                "{}=int8: this checkpoint's lm_head lies in the .1cw arena; only the EXL3 dense store converts it",
+                super::lm_head_main::ENV
+            ),
             (Some((meta, p)), _) => Some((
-                DevicePtr::from_raw(p),
+                LmHeadWeight::RawFp16(DevicePtr::from_raw(p)),
                 meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32,
             )),
-            (None, Some(LinearWeight::Fp16 { weight, n, .. })) => Some((*weight, *n)),
-            (None, Some(other)) => {
-                bail!("lm_head from the EXL3 dense store must be FP16, got {other:?}")
+            (None, Some(LinearWeight::Fp16 { weight, n, .. })) if !head_int8 => {
+                Some((LmHeadWeight::RawFp16(*weight), *n))
             }
+            (
+                None,
+                Some(
+                    w @ LinearWeight::Int8Qpn8 {
+                        n, k, block_rows, ..
+                    },
+                ),
+            ) if head_int8 => {
+                if *block_rows != *n || *k != hidden_size {
+                    bail!(
+                        "lm_head INT8-QPN8: expected one scale block of [{n}, {hidden_size}], got {w:?}"
+                    );
+                }
+                let (f16, codes, scales) =
+                    super::lm_head_main::head_bytes(*n as usize, *k as usize);
+                info!(
+                    rank,
+                    rows = *n,
+                    cols = *k,
+                    int8_mib = format!("{:.1}", (codes + scales) as f64 / 1048576.0),
+                    fp16_mib_not_kept = format!("{:.1}", f16 as f64 / 1048576.0),
+                    "W20 lm_head main int8: the INT8-QPN8 head computes every logit, the FP16 shard was freed"
+                );
+                Some((LmHeadWeight::Linear(*w), *n))
+            }
+            (None, Some(other)) => bail!(
+                "lm_head from the EXL3 dense store must be {}, got {other:?}",
+                if head_int8 { "INT8-QPN8" } else { "FP16" }
+            ),
             (None, None) => None,
         };
-        let (lm_head_ptr, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
+        let (lm_head_weight, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
             match head_src {
-                Some((ptr, n)) => {
+                Some((w, n)) => {
                     if n == vocab_size {
-                        (ptr, vocab_size, 0, false)
+                        (w, vocab_size, 0, false)
                     } else if n > 0 && n * (tp_size as i32) == vocab_size {
-                        (ptr, n, (rank as i32) * n, true)
+                        (w, n, (rank as i32) * n, true)
                     } else {
                         bail!(
                             "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
                         );
                     }
                 }
-                None => (DevicePtr::null(), 0, 0, false),
+                None => (LmHeadWeight::Inactive, 0, 0, false),
             };
 
         let max_batch = resolve_max_batch(plan);
@@ -648,7 +687,7 @@ impl DeepseekV41Rank {
             }
             None => None,
         };
-        let has_lm_head = !lm_head_ptr.is_null();
+        let has_lm_head = lm_head_weight.is_active();
         let mut lm_head = UnifiedLmHead::new(
             sess,
             LmHeadConfig {
@@ -670,11 +709,7 @@ impl DeepseekV41Rank {
                 },
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,
-                weight: if has_lm_head {
-                    LmHeadWeight::RawFp16(lm_head_ptr)
-                } else {
-                    LmHeadWeight::Inactive
-                },
+                weight: lm_head_weight,
             },
             stream,
         )?;
