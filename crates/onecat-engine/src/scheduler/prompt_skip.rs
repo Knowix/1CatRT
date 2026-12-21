@@ -18,8 +18,17 @@
 // Rows of a chunk (`ONECAT_DSV41_ROW_TAIL=1`): a step of one chunk also carries the distance to the next state that is read
 // (`PromptSkipHint::state_gap`), planned snapshot or prompt end. The model then leaves out rows that only an earlier
 // snapshot would read. So such a step raises `exact_from` to that planned state, also when it runs every layer.
+//
+// Periodic marks (W26, `ONECAT_DSV41_PROMPT_SKIP_MARKS=turns|all`, default unset = every target guards the skip): a periodic
+// snapshot mark (`periodic_checkpoints`, every 8,192 rows or more) still ends a chunk where it does today, so the chunk plan
+// and every row count stay those of the switch-off run. It no longer stops the chunks before it from being cut. The cut then
+// raises `exact_from` past the mark, and the D1 save check refuses its snapshot, which would hold stale rings; nothing else
+// reads it. `turns` applies this only to requests that restored a prefix (a new turn of a chat, whose earlier turn already
+// left a restore point at its end); `all` to every request. Split targets (shared beginnings) and the replay end always guard.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use onecat_models::deepseek_v41::{
     DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_cut_layer, prompt_cut_reach, prompt_state_end,
@@ -28,7 +37,54 @@ use onecat_models::deepseek_v41::{
 
 use onecat_models::PromptSkipHint;
 
-use super::ContinuousScheduler;
+use super::{ActiveSequence, ContinuousScheduler};
+
+/// Which periodic snapshot marks may lie inside a cut chunk's guard (`ONECAT_DSV41_PROMPT_SKIP_MARKS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptSkipMarks {
+    /// Every checkpoint target guards the skip (switch unset: the behaviour before W26).
+    #[default]
+    Keep,
+    /// Periodic marks of a request that restored a prefix (a new turn) do not stop the skip.
+    Turns,
+    /// Periodic marks of every request do not stop the skip.
+    All,
+}
+
+/// Pure parser behind [`prompt_skip_marks_from_env`]: unset, empty, `0` or `keep` = [`PromptSkipMarks::Keep`]; any other
+/// value than `turns` or `all` is an error (the caller logs it and keeps the default).
+pub fn parse_prompt_skip_marks(v: Option<&str>) -> Result<PromptSkipMarks, String> {
+    match v.map(str::trim) {
+        None | Some("" | "0" | "keep") => Ok(PromptSkipMarks::Keep),
+        Some("turns") => Ok(PromptSkipMarks::Turns),
+        Some("all") => Ok(PromptSkipMarks::All),
+        Some(other) => Err(format!(
+            "ONECAT_DSV41_PROMPT_SKIP_MARKS={other:?} is not one of keep, turns, all"
+        )),
+    }
+}
+
+/// `ONECAT_DSV41_PROMPT_SKIP_MARKS`, read once. A malformed value logs an error and keeps the default.
+pub(super) fn prompt_skip_marks_from_env() -> PromptSkipMarks {
+    static MARKS: OnceLock<PromptSkipMarks> = OnceLock::new();
+    *MARKS.get_or_init(|| {
+        let v = std::env::var("ONECAT_DSV41_PROMPT_SKIP_MARKS").ok();
+        match parse_prompt_skip_marks(v.as_deref()) {
+            Ok(PromptSkipMarks::Keep) => PromptSkipMarks::Keep,
+            Ok(m) => {
+                tracing::info!(
+                    mode = ?m,
+                    "W26 periodic snapshot marks do not stop the prompt skip (ONECAT_DSV41_PROMPT_SKIP_MARKS)"
+                );
+                m
+            }
+            Err(e) => {
+                tracing::error!("{e}; periodic marks keep guarding the prompt skip");
+                PromptSkipMarks::Keep
+            }
+        }
+    })
+}
 
 impl ContinuousScheduler {
     /// Overrides the env-derived keep row count (`None` = off). Used by tests and explicit configs.
@@ -42,6 +98,36 @@ impl ContinuousScheduler {
     pub fn with_prompt_skip_layered(mut self, on: bool) -> Self {
         self.prompt_skip_layered = on;
         self
+    }
+
+    /// Overrides the env-derived periodic-mark mode (tests and explicit configs). No effect while the skip is off.
+    pub fn with_prompt_skip_marks(mut self, marks: PromptSkipMarks) -> Self {
+        self.prompt_skip_marks = marks;
+        self
+    }
+
+    /// Whether the periodic marks of `seq` stop the skip no longer (W26): `turns` = the request restored a prefix.
+    pub(super) fn prompt_marks_free(&self, seq: &ActiveSequence) -> bool {
+        match self.prompt_skip_marks {
+            PromptSkipMarks::Keep => false,
+            PromptSkipMarks::All => true,
+            PromptSkipMarks::Turns => seq.initial_uncached_tokens < seq.req.prompt_tokens.len(),
+        }
+    }
+
+    /// The targets that guard a cut chunk of `seq`: all of them, or (W26) all but its periodic marks.
+    pub(super) fn prompt_guard_targets<'a>(&self, seq: &'a ActiveSequence) -> Cow<'a, [usize]> {
+        if !self.prompt_marks_free(seq) || seq.periodic_checkpoints.is_empty() {
+            return Cow::Borrowed(&seq.checkpoint_targets);
+        }
+        let periodic = &seq.periodic_checkpoints;
+        Cow::Owned(
+            seq.checkpoint_targets
+                .iter()
+                .copied()
+                .filter(|t| periodic.binary_search(t).is_err())
+                .collect(),
+        )
     }
 
     /// Overrides the env-derived switch for leaving rows out (tests). No effect while the layered skip is off.
@@ -79,15 +165,18 @@ impl ContinuousScheduler {
             .prompt_skip_keep
             .filter(|_| self.prompt_skip_enabled())?;
         let seq = &self.running[idx];
+        let guard = self.prompt_guard_targets(seq);
         let cut = prompt_chunk_cut_layer(
             start,
             end,
             seq.req.prompt_tokens.len(),
             keep,
             self.prompt_skip_layered,
-            &seq.checkpoint_targets,
+            &guard,
         )?;
-        self.raise_exact_from(seq.req.id, end + prompt_cut_reach(cut, keep));
+        let seq_id = seq.req.id;
+        drop(guard);
+        self.raise_exact_from(seq_id, end + prompt_cut_reach(cut, keep));
         Some(step_cut?.max(u8::try_from(cut).ok()?))
     }
 
@@ -135,7 +224,23 @@ impl ContinuousScheduler {
     /// D1 save-time guard: `false` (logged) when a state snapshot of running sequence `seq_idx` at
     /// `end_len` would lie below its `exact_from`.
     pub(super) fn prompt_skip_save_allowed(&self, seq_idx: usize, end_len: usize) -> bool {
-        let seq_id = self.running[seq_idx].req.id;
+        let seq = &self.running[seq_idx];
+        let seq_id = seq.req.id;
+        // W26: a periodic mark that a cut ran through is expected to be stale. Same decision as the D1 check below,
+        // logged as planned instead of as a refusal.
+        if self.prompt_marks_free(seq)
+            && seq.periodic_checkpoints.binary_search(&end_len).is_ok()
+            && let Some(&from) = self.prompt_skip_exact_from.get(&seq_id)
+            && end_len < from
+        {
+            tracing::info!(
+                seq_id,
+                target = end_len,
+                exact_from = from,
+                "W26 periodic mark not saved: the prompt skip ran through it"
+            );
+            return false;
+        }
         prompt_skip_target_allowed(&self.prompt_skip_exact_from, seq_id, end_len, "state save")
     }
 }

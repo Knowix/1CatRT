@@ -54,6 +54,7 @@ pub use self::policy::{
     AdmissionWatermark, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
 };
 pub(crate) use self::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
+pub use self::prompt_skip::{PromptSkipMarks, parse_prompt_skip_marks};
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.
 pub type TempEmbedAlloc = (u64, i32, Vec<i32>, Vec<i32>, Vec<HiCacheEvictOp>);
@@ -262,6 +263,8 @@ pub struct ContinuousScheduler {
     pub(super) prompt_skip_layered: bool,
     /// `ONECAT_DSV41_ROW_TAIL=1`: steps tell the model how far the next state is, and it leaves unread rows out.
     pub(super) prompt_row_tail: bool,
+    /// W26 `ONECAT_DSV41_PROMPT_SKIP_MARKS`: whether periodic snapshot marks still stop the skip (default `Keep`).
+    pub(super) prompt_skip_marks: prompt_skip::PromptSkipMarks,
     /// W16 D1 guard: per running sequence id, the first row at which a state snapshot is exact again after a long-prompt
     /// skip (`end + reach(cut)`) or a step that left rows out (the planned state). Saves and split targets below it are refused.
     pub(super) prompt_skip_exact_from: HashMap<u64, usize>,
@@ -358,6 +361,7 @@ impl ContinuousScheduler {
             prompt_skip_keep: onecat_models::deepseek_v41::prompt_skip_keep_rows(),
             prompt_skip_layered: onecat_models::deepseek_v41::prompt_skip_layered(),
             prompt_row_tail: onecat_models::deepseek_v41::prompt_row_tail(),
+            prompt_skip_marks: prompt_skip::prompt_skip_marks_from_env(),
             prompt_skip_exact_from: HashMap::new(),
             lookahead_tokens: engram_readahead_tokens(),
             lookahead_writers: engram_readahead_writers(),
@@ -1371,6 +1375,9 @@ mod prompt_lookahead_tests;
 #[cfg(test)]
 #[path = "prompt_skip_layered_tests.rs"]
 mod prompt_skip_layered_tests;
+#[cfg(test)]
+#[path = "prompt_skip_marks_tests.rs"]
+mod prompt_skip_marks_tests;
 #[cfg(test)]
 #[path = "prompt_skip_tests.rs"]
 mod prompt_skip_tests;
