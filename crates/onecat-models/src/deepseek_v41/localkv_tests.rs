@@ -580,3 +580,18 @@ fn localkv_verify_helpers() {
     let d: Vec<(usize, usize)> = (0..4).map(|s| slot_diffs(&a, &b, 48, 32, 8, s)).collect();
     assert_eq!(d, vec![(0, 0), (1, 0), (0, 1), (0, 0)]);
 }
+
+/// A returning chat brings its blocks back from host RAM while another prompt is being read: that prompt keeps
+/// its shadow. A shadow whose own blocks were refilled goes.
+#[test]
+fn a_refill_drops_only_the_shadow_of_those_blocks() {
+    let track = Some(Track {
+        state_slot: 1,
+        prefix: vec![8, 5, 6],
+        covered: 48,
+    });
+    assert_eq!(keep_after_refill(track.clone(), &[]), track);
+    assert_eq!(keep_after_refill(track.clone(), &[7, 9, 0]), track);
+    assert_eq!(keep_after_refill(track, &[7, 6]), None);
+    assert_eq!(keep_after_refill(None, &[7]), None);
+}

@@ -48,7 +48,7 @@ pub(super) struct LocalKv {
     shadow_sc: Vec<DeviceBuffer>, // per comp cache slot: [cap_blocks + 1, comp_bs, 8] FP32
     pub(super) d_table: Option<DeviceBuffer>, // [max_blocks_per_seq_cap] INT32 remapped row
     h_table: Vec<i32>,
-    track: Option<Track>,
+    pub(super) track: Option<Track>,
     pending: Option<StepPlan>,
     pub(super) active: Option<StepPlan>,
     last_fallback: Option<&'static str>,

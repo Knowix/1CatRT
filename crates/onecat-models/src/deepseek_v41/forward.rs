@@ -441,6 +441,7 @@ impl ModelRunner for DeepseekV41Rank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.park_note_refilled();
         self.spec_phase_no_gap();
         match self.spec_map_step(input)? {
             Some(mapped) => self.spec_prepare_step(&mapped, stream),
@@ -473,6 +474,7 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.park_note_refilled();
         self.spec_phase_no_gap();
         let mapped = self.spec_map_step(input)?;
         let input = mapped.as_ref().unwrap_or(input);
@@ -625,7 +627,7 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
-        self.park_before_restore();
+        self.park_note_refilled();
         let copies = self.spec_map_copies(copies, true)?;
         self.copy_prefix_state_slots(&copies, stream)
     }

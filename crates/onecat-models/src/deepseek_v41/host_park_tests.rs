@@ -196,25 +196,36 @@ fn drafting_mode_slots_map_to_the_physical_snapshot_slots() {
 }
 
 #[test]
-fn a_host_restore_is_reported_once() {
-    assert!(!take_kv_restored());
-    KV_RESTORED.with(|c| c.set(true));
-    assert!(take_kv_restored());
-    assert!(!take_kv_restored());
+fn refilled_blocks_are_reported_once() {
+    assert!(take_kv_refilled().is_empty());
+    KV_REFILLED.with_borrow_mut(|v| v.extend([7, 3]));
+    assert_eq!(take_kv_refilled(), [7, 3]);
+    assert!(take_kv_refilled().is_empty());
 }
 
-/// Blocks refilled from host RAM are written outside a step, so every structure that tracks pool blocks by
-/// id must be told in `park_before_restore`. Those fields own device buffers and cannot be built here, so
-/// this reads the source; `localcopy_tests.rs` shows that a copy goes stale without the notice.
+/// The body of `fn name` in `src`.
+fn body<'a>(src: &'a str, name: &str) -> &'a str {
+    let (_, rest) = src.split_once(&format!("fn {name}(")).unwrap();
+    rest.split_once("\n    }\n").unwrap().0
+}
+
+/// Blocks refilled from host RAM are written outside a step, and also ahead of a step that restores no state,
+/// so everything that tracks pool blocks by id must hear of them before any step. The tracks own device
+/// buffers and cannot be built here, so this reads the source; `park_chat_tests.rs` of the engine crate runs
+/// the scheduler.
 #[test]
-fn a_restore_drops_every_track_of_pool_blocks() {
-    let src = include_str!("host_park.rs");
-    let (_, body) = src.split_once("fn park_before_restore").unwrap();
-    let (body, _) = body.split_once("\n    }\n").unwrap();
-    for call in [
-        "self.localkv.begin_forward(",
-        "self.localcopy.pool_refilled(",
+fn every_step_first_tells_the_block_tracks_what_was_refilled() {
+    let note = body(include_str!("host_park.rs"), "park_note_refilled");
+    assert!(note.contains("self.localkv.track = keep_after_refill("));
+    assert!(note.contains("self.localcopy.pool_refilled("));
+    let forward = include_str!("forward.rs");
+    for (name, first_use) in [
+        ("prepare_step", "self.prepare_step_phys("),
+        ("prepare_graph_replay", "self.localcopy.plan_step("),
+        ("restore_gdn_states", "self.copy_prefix_state_slots("),
     ] {
-        assert!(body.contains(call), "{call} missing in park_before_restore");
+        let b = body(forward, name);
+        let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("{s} missing in {name}"));
+        assert!(at("self.park_note_refilled()") < at(first_use), "{name}");
     }
 }

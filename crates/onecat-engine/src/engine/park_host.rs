@@ -17,7 +17,7 @@ use onecat_models::ModelRunner;
 use onecat_models::blocks::PagedKvArena;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Event, OnecatStream, PinnedBuf, Session, Stream};
-use onecat_plan::{ModelFamily, SM70ExecutionPlan};
+use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
 use tracing::{info, warn};
 
 use super::rank_worker_init::RankHiCacheHost;
@@ -330,13 +330,13 @@ impl RankHostTier {
         rank: usize,
         world_size: usize,
         plan: &SM70ExecutionPlan,
-        family: ModelFamily,
-        has_recurrent_prefix_state: bool,
+        model_cfg: &ModelConfig,
         runner: &dyn ModelRunner,
     ) -> Result<Option<Self>> {
-        if family.uses_host_park_layout() {
+        if model_cfg.family.uses_host_park_layout() {
             return Ok(
-                ParkHost::alloc(sess, rank, world_size, plan, family, runner)?.map(Self::Park),
+                ParkHost::alloc(sess, rank, world_size, plan, model_cfg.family, runner)?
+                    .map(Self::Park),
             );
         }
         Ok(RankHiCacheHost::alloc(
@@ -344,7 +344,7 @@ impl RankHostTier {
             rank,
             world_size,
             plan,
-            has_recurrent_prefix_state,
+            model_cfg.has_recurrent_prefix_state(),
             runner,
         )?
         .map(Self::HiCache))
@@ -377,6 +377,15 @@ impl Drop for ParkHost {
     }
 }
 
+#[cfg(test)]
+#[path = "park_chat_sim_tests.rs"]
+mod chat_sim;
+#[cfg(test)]
+#[path = "park_chat_tests.rs"]
+mod chat_tests;
+#[cfg(test)]
+#[path = "park_shadow_sim_tests.rs"]
+mod shadow_sim;
 #[cfg(test)]
 #[path = "park_host_tests.rs"]
 mod tests;
