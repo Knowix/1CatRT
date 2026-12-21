@@ -396,7 +396,7 @@ impl SM70ExecutionPlan {
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg
             .family
-            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+            .resolve_hicache_cpu_gb(config.hicache_cpu_gb, config.pp_size);
         if let Some(note) = hicache_note {
             warn!("{note}");
         }
