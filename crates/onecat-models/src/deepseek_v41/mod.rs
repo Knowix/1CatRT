@@ -33,6 +33,7 @@ mod engram_late;
 mod engram_peer;
 mod exl3_dense;
 mod forward;
+mod host_park;
 mod init;
 mod layer_probe;
 mod localidx;

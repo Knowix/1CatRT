@@ -21,6 +21,7 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
+use super::park_host::RankHostTier;
 use super::sampler::SamplerBuffers;
 use super::spec_extra_capture::capture_extra_verify_widths;
 use super::types::{
@@ -243,7 +244,7 @@ impl Drop for RankHiCacheHost {
 pub(super) struct ActiveRankState {
     pub(super) graph_cache: GraphCache,
     pub(super) overlap: OverlapRankState,
-    pub(super) hicache_host: Option<RankHiCacheHost>,
+    pub(super) hicache_host: Option<RankHostTier>,
     pub(super) sampler_bufs: SamplerBuffers,
     pub(super) runner: Box<dyn ModelRunner>,
     pub(super) captured_decode_buckets: HashSet<usize>,
@@ -560,11 +561,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
         let has_recurrent_prefix_state = ctx.model_cfg.has_recurrent_prefix_state();
-        let hicache_host = RankHiCacheHost::alloc(
+        let hicache_host = RankHostTier::alloc(
             &ctx.sess,
             ctx.rank,
             ctx.world_size,
             &ctx.plan,
+            ctx.model_cfg.family,
             has_recurrent_prefix_state,
             runner.as_ref(),
         )?;

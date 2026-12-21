@@ -5,6 +5,7 @@
 mod lane_boot;
 mod lane_worker;
 mod lora;
+mod park_host;
 mod pd_api;
 mod pp_loop;
 mod rank_worker;

@@ -229,6 +229,13 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Enables the L2 host tier with the exact park layout (`onecat_kv::ParkLayout`).
+    pub fn enable_park(&mut self, layout: onecat_kv::ParkLayout, bytes_per_block: usize) {
+        if self.allow_prefix_reuse && bytes_per_block > 0 {
+            self.kv_pool.enable_park(layout, bytes_per_block);
+        }
+    }
+
     /// Attaches a GPU state prefix-snapshot checkpoint cache covering dedicated slots
     /// `[slot_start .. slot_start + num_prefix_slots)` disjoint from active slots, and enables
     /// FlashStates Unit Eviction + Orphan-First KV eviction on `PagedKvPool`.
