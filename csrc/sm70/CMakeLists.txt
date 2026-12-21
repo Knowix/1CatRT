@@ -198,6 +198,19 @@ endif()
 onecat_add_test_if_exists(test_hier_tp4_cap "tests/test_hier_tp4_cap")
 onecat_add_test_if_exists(test_hier_multirow_plan "tests/test_hier_multirow_plan")
 onecat_add_test_if_exists(test_hier_pf_plan "tests/test_hier_pf_plan")
+onecat_add_test_if_exists(test_fp16_rows_route "tests/test_fp16_rows_route")
+
+# Manual single-GPU row-count identity + timing test of the FP16 GEMMs of a DeepSeek-V4.1 decode step
+# (not a CTest: GPU, lab lock + pre-flight; lab-notes optb/w20-spec/rollback/ROWS.md).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fp16_rows_bits.cu")
+  add_executable(test_fp16_rows_bits "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fp16_rows_bits.cu")
+  target_include_directories(test_fp16_rows_bits PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(test_fp16_rows_bits PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(test_fp16_rows_bits PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(test_fp16_rows_bits PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
 
 # Manual single-GPU lever-3 kernel test (auditor L3-2; not a CTest: it uses a GPU and runs only
 # under the lab GPU lock with the pre-flight; see lab-notes optb/prefill-comm/LEVER3-RUNLIST.md).
