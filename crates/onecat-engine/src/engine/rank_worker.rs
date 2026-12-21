@@ -18,9 +18,9 @@ use tracing::info;
 
 use crate::request::TokenLogprobInfo;
 
+use super::graph_boot::capture_on_first_use;
 use super::rank_worker_init::{
-    ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
-    query_used_vram, rank_worker_init,
+    ActiveRankState, RankCtx, capture_mtp_bucket_lockstep, query_used_vram, rank_worker_init,
 };
 use super::sampler::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
@@ -567,23 +567,8 @@ fn execute_rank_step(
     if allow_decode_graph
         && let Some(bucket) = step.graph_bucket
         && ctx.plan.enable_cudagraph
-        && !ctx.graph_abort.load(Ordering::Acquire)
-        && !st.captured_decode_buckets.contains(&bucket)
-        && !st.failed_decode_buckets.contains(&bucket)
     {
-        let ok = capture_decode_bucket_lockstep(
-            ctx,
-            st.runner.as_mut(),
-            &st.graph_cache,
-            bucket,
-            false,
-            stream,
-        )?;
-        if ok {
-            st.captured_decode_buckets.insert(bucket);
-        } else {
-            st.failed_decode_buckets.insert(bucket);
-        }
+        capture_on_first_use(ctx, st, bucket, stream)?;
     }
 
     let replay_bucket = if allow_decode_graph {

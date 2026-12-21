@@ -11,8 +11,7 @@ use onecat_kv::{HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCachePrefetchO
 use onecat_models::blocks::{GraphBucketPolicy, PagedKvArena};
 use onecat_models::{
     GraphKvLimits, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
-    boot_graph_keys, build_model_runner, is_long_graph_key, prepare_keyed_capture, spec_graph_key,
-    start_rank_sidecar_prefetch,
+    build_model_runner, prepare_keyed_capture, spec_graph_key, start_rank_sidecar_prefetch,
 };
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
@@ -22,6 +21,7 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
+use super::graph_boot::capture_boot_graphs;
 use super::spec_extra_capture::capture_extra_verify_widths;
 use super::types::{
     OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
@@ -249,6 +249,7 @@ pub(super) struct ActiveRankState {
     pub(super) runner: Box<dyn ModelRunner>,
     pub(super) captured_decode_buckets: HashSet<usize>,
     pub(super) failed_decode_buckets: HashSet<usize>,
+    pub(super) long_fail_soft: bool,
     pub(super) spec_capture_widths: Vec<usize>,
     pub(super) captured_mtp_tiers: HashSet<(usize, usize)>,
     pub(super) failed_mtp_tiers: HashSet<(usize, usize)>,
@@ -616,30 +617,8 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
     // 1. Priority Eager capture ONLY [1, 2, 4] at boot; larger buckets capture lazily on first use.
     let before_graph = query_used_vram(ctx.sess.device_id());
     let t_graph = Instant::now();
-    let mut captured_buckets = Vec::new();
-    let mut captured_decode_buckets = HashSet::new();
-    let mut failed_decode_buckets = HashSet::new();
-    let eager_decode = GraphBucketPolicy::priority_eager_with_lazy(max_batch)
-        .select_eager_buckets(&ctx.plan.graph_buckets);
-    let eager_decode = boot_graph_keys(eager_decode, runner.long_graph_max_kv_len());
-    if ctx.plan.enable_cudagraph {
-        for bucket in eager_decode {
-            let ok = capture_decode_bucket_lockstep(
-                ctx,
-                runner.as_mut(),
-                &graph_cache,
-                bucket,
-                ctx.config.strict_plan,
-                stream,
-            )?;
-            if !ok {
-                failed_decode_buckets.insert(bucket);
-                break;
-            }
-            captured_buckets.extend((!is_long_graph_key(bucket)).then_some(bucket));
-            captured_decode_buckets.insert(bucket);
-        }
-    }
+    let boot = capture_boot_graphs(ctx, runner.as_mut(), &graph_cache, max_batch, stream)?;
+    let captured_buckets = boot.short;
     let lazy_buckets = if ctx.plan.enable_cudagraph && !ctx.graph_abort.load(Ordering::Acquire) {
         ctx.plan.graph_buckets.clone()
     } else {
@@ -764,8 +743,9 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         hicache_host,
         sampler_bufs,
         runner,
-        captured_decode_buckets,
-        failed_decode_buckets,
+        captured_decode_buckets: boot.captured,
+        failed_decode_buckets: boot.failed,
+        long_fail_soft: boot.long_fail_soft,
         spec_capture_widths,
         captured_mtp_tiers,
         failed_mtp_tiers,
