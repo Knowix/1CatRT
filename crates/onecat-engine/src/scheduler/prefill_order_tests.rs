@@ -272,6 +272,9 @@ fn a_shared_beginning_is_exact_when_steps_leave_rows_out() {
         (8_192, 64, false, 8_192 + 5 * 64),
         (2_048, 600, false, 2_048 + 5 * 600),
         (2_048, 600, true, 5 * 2_648),
+        // Here only the bound of ROW_TAIL refuses the late snapshot, not the one of the layered skip.
+        (592, 64, true, 5 * 656),
+        (912, 100, true, 5 * 1_012),
     ] {
         let mut s = wait_sched()
             .with_prompt_skip_keep(Some(0))
