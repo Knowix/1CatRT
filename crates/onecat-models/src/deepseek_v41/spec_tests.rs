@@ -137,7 +137,7 @@ fn sync_input(accept: &[i32], k: usize, mtp: &[i32]) -> MtpSyncInput {
     }
 }
 
-fn empty_step() -> StepInput {
+pub(in super::super) fn empty_step() -> StepInput {
     StepInput {
         token_ids: Vec::new(),
         positions: Vec::new(),
