@@ -6,15 +6,17 @@
 // uses the queue gate that `n > 1` siblings already have. The reader gets the shared end as a checkpoint
 // target, which it gets today as well when the second request is admitted.
 //
-// The wait only starts, and only goes on, while it is shorter than reading the beginning again. Both are
-// counted in prompt tokens: tokens read since the wait began + tokens still to read until the snapshot must
-// not exceed the tokens saved. A waiting request keeps its place: it counts against `max_concurrency`.
+// A request waits only while the other prompt is read before it anyway (arrival order, or switch A of
+// `prefill_order.rs`), so its own reading would not have begun yet: the wait costs it nothing. It keeps its
+// place: it counts against `max_concurrency` and is read before every prompt that arrived after it.
 // In DCP mode a restored prompt reads its rest off the fast path (`prefill_order.rs`), so there the rest must
 // be at most two thirds of what the wait saves.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::Instant;
 
+use super::prefill_order::may_be_overtaken;
 use super::vision_prefix::common_multimodal_prefix_len;
 use super::{ActiveSequence, ContinuousScheduler, WaitingRequest};
 
@@ -35,8 +37,6 @@ pub(super) struct SharedWait {
     /// Shared tokens, a whole number of blocks: the reader's snapshot position.
     boundary: usize,
     saved: usize,
-    /// `prefill_rows_read` when the wait began.
-    since: u64,
 }
 
 impl ActiveSequence {
@@ -82,6 +82,9 @@ impl ContinuousScheduler {
             return;
         }
         let before = std::mem::take(&mut self.shared_waits);
+        let waiting = &self.waiting;
+        self.shared_waited
+            .retain(|id| waiting.iter().any(|w| w.req.id == *id));
         if self.waiting.is_empty()
             || self.hybrid_cache.is_none()
             || !self.allow_prefix_reuse
@@ -109,7 +112,19 @@ impl ContinuousScheduler {
                 );
             }
             self.shared_waits.insert(id, wait);
+            self.shared_waited.insert(id);
         }
+    }
+
+    /// Where request `id` goes in `running` at admission: after a wait, before every prompt still being read
+    /// that arrived later (they came in while it waited), else at the end.
+    pub(super) fn admission_place(&mut self, id: u64, arrived: Instant) -> usize {
+        let end = self.running.len();
+        if !self.shared_waited.remove(&id) {
+            return end;
+        }
+        let later = |s: &ActiveSequence| s.is_prefilling() && s.admitted_at > arrived;
+        self.running.iter().position(later).unwrap_or(end)
     }
 
     /// The reader (index in `running`) that will have `w`'s beginning soonest, if waiting for it pays.
@@ -127,7 +142,7 @@ impl ContinuousScheduler {
         {
             return None;
         }
-        let mut cached = None;
+        let cached = std::cell::LazyCell::new(|| self.reusable_prefix_tokens(&w.req));
         let mut best: Option<(usize, usize, SharedWait)> = None;
         let mut ahead = 0usize;
         for &idx in order {
@@ -148,26 +163,28 @@ impl ContinuousScheduler {
             {
                 continue;
             }
-            let wait = match before.filter(|b| b.reader == peer.req.id) {
-                Some(b) => SharedWait { boundary, ..*b },
-                None => {
-                    let has = *cached.get_or_insert_with(|| self.reusable_prefix_tokens(&w.req));
-                    SharedWait {
-                        reader: peer.req.id,
-                        boundary,
-                        saved: boundary.saturating_sub(has),
-                        since: self.prefill_rows_read,
-                    }
-                }
+            // Would `w`, admitted now, be read before `peer`?
+            let left = prompt.len().saturating_sub(*cached);
+            let fast = self.prefill_fast_track.map(|(id, _)| id);
+            let short = self.prefill_short_first;
+            if left <= short
+                && fast != Some(peer.req.id)
+                && may_be_overtaken(peer, short, &self.prefill_overtaken)
+            {
+                continue;
+            }
+            let saved = before
+                .filter(|b| b.reader == peer.req.id && b.boundary == boundary)
+                .map_or_else(|| boundary.saturating_sub(*cached), |b| b.saved);
+            let wait = SharedWait {
+                reader: peer.req.id,
+                boundary,
+                saved,
             };
             let to_read = first + boundary - peer.prompt_processed;
-            let waited = (self.prefill_rows_read - wait.since) as usize;
             let rest = prompt.len() - boundary;
             let dcp_slow_rest = self.kv_pool.dcp_size() > 1 && self.prefill_fast_rows > 0;
-            if wait.saved < MIN_SAVED_TOKENS
-                || waited + to_read > wait.saved
-                || (dcp_slow_rest && 3 * rest > 2 * wait.saved)
-            {
+            if saved < MIN_SAVED_TOKENS || (dcp_slow_rest && 3 * rest > 2 * saved) {
                 continue;
             }
             if best.as_ref().is_none_or(|b| to_read < b.0) {

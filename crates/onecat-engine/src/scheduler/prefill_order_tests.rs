@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1CatRT optb/w20-prefill-share — cancel, pause (KV push-out), re-admission and limits of the W20 switches.
 
-use std::collections::HashSet;
-
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use tokio::sync::mpsc;
 
@@ -239,7 +237,7 @@ fn the_second_chat_waits_then_restores_the_shared_beginning() {
 }
 
 /// W13's case: with the layered skip on, five chats that arrive together read the beginning once. When the
-/// skip's guard refuses the snapshot, because the others came too late, nobody waits.
+/// skip's guard refuses the first chat's snapshot, because the others came too late, they share the second's.
 #[test]
 fn five_chats_with_one_beginning_read_it_once_with_the_layered_skip_on() {
     let rows = |shared: usize, own: usize, late: usize| {
@@ -261,7 +259,7 @@ fn five_chats_with_one_beginning_read_it_once_with_the_layered_skip_on() {
     };
     assert_eq!(rows(8_192, 64, 0), (8_192 + 5 * 64, true));
     assert_eq!(rows(2_048, 600, 0), (2_048 + 5 * 600, true));
-    assert_eq!(rows(2_048, 600, 1), (5 * 2_648, false));
+    assert_eq!(rows(2_048, 600, 1), (2 * 2_048 + 5 * 600, true));
 }
 
 #[test]
@@ -322,22 +320,24 @@ fn a_pushed_out_reader_does_not_leave_the_waiter_stuck() {
 }
 
 #[test]
-fn no_wait_when_it_would_last_longer_than_reading_again() {
+fn no_wait_when_it_would_cost_time_or_save_little() {
     // Too little in common.
     let mut s = wait_sched();
     s.enqueue(req(1, 1_000, 3_000, 1).0);
     s.enqueue(req(2, 1_000, 3_000, 1).0);
     run(&mut s);
     assert!(s.shared_waits.is_empty() && s.running_count() == 2);
-    // Another prompt is read first: 9,000 + 2,000 tokens to wait, 2,000 saved.
-    let mut s = wait_sched();
-    s.enqueue(req(9, 0, 9_000, 1).0);
-    run(&mut s);
-    s.enqueue(req(1, 2_000, 30_000, 1).0);
-    run(&mut s);
-    s.enqueue(req(2, 2_000, 3_000, 1).0);
-    run(&mut s);
-    assert!(s.shared_waits.is_empty() && s.running_count() == 3);
+    // With switch A the short prompt goes before the long one, so waiting for the long one would cost time.
+    for (short, waits) in [(4_096, 0), (0, 1)] {
+        let mut s = wait_sched().with_prefill_short_first(short);
+        s.enqueue(req(9, 0, 9_000, 1).0);
+        run(&mut s);
+        s.enqueue(req(1, 2_000, 30_000, 1).0);
+        run(&mut s);
+        s.enqueue(req(2, 2_000, 1_500, 1).0);
+        run(&mut s);
+        assert_eq!(s.shared_waits.len(), waits);
+    }
     // The rows between the reader and the end were read without the upper layers: no snapshot possible.
     let mut s = wait_sched().with_prompt_skip_keep(Some(0));
     s.enqueue(req(1, 4_000, 20_000, 1).0);
@@ -347,6 +347,24 @@ fn no_wait_when_it_would_last_longer_than_reading_again() {
     s.enqueue(req(2, 4_000, 3_000, 1).0);
     run(&mut s);
     assert!(s.shared_waits.is_empty() && s.running_count() == 2);
+}
+
+/// A prompt that came in while another one waited is read after it.
+#[test]
+fn a_waiting_chat_is_read_before_those_that_arrived_later() {
+    let mut s = wait_sched();
+    s.enqueue(req(1, 8_000, 3_000, 1).0);
+    s.enqueue(req(2, 8_000, 3_500, 1).0);
+    run(&mut s);
+    s.enqueue(req(3, 0, 9_000, 1).0);
+    run(&mut s);
+    assert!(read(&s, 3).is_some() && s.waits_for_shared_beginning(2));
+    while s.waits_for_shared_beginning(2) {
+        run(&mut s);
+    }
+    run(&mut s);
+    let ids: Vec<u64> = s.running.iter().map(|q| q.req.id).collect();
+    assert_eq!(ids, [1, 2, 3]);
 }
 
 #[test]
