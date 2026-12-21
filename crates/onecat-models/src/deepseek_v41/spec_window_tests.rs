@@ -237,6 +237,7 @@ fn build_checks_drafter_and_graphs() {
             mode,
             k: 3,
             log_every: 0,
+            lookup: None,
         };
         SpecWindow::build(env(pairs), &spec, graphs, 1).map(|s| s.cfg)
     };

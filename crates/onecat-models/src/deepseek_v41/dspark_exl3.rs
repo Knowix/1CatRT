@@ -460,7 +460,12 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<Vec<i32>> {
         let b = phys.len();
-        let k = round.mtp_steps.max(0) as usize;
+        let k = self
+            .spec
+            .as_ref()
+            .map_or(round.mtp_steps.max(0) as usize, |s| {
+                s.cfg.draft_k().min(round.mtp_steps.max(0) as usize)
+            });
         ensure!(
             (1..=DSPARK_MAX_DRAFT_BATCH).contains(&b) && (1..=DSPARK_BLOCK_SIZE).contains(&k),
             "DSpark draft: {b} seqs x K={k}"

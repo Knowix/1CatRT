@@ -35,10 +35,12 @@ use crate::{ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::DeepseekV41Rank;
 use super::spec_graph::{ENV_SPEC_GRAPHS, SpecGraphState, parse_spec_graphs};
+use super::spec_lookup::LookupConfig;
 use super::spec_phase::{ENV_SPEC_PHASES, Phase, PhaseTimer};
 use super::spec_prefetch::{ENV_SPEC_ENGRAM_PREFETCH, parse_engram_prefetch};
+pub use super::spec_stats::SpecStats;
 use super::spec_window::SpecWindow;
-use super::types::{DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K};
+use super::types::{DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, SPEC_HIST_ROWS};
 
 pub const ENV_SPEC: &str = "ONECAT_DSV41_SPEC";
 pub const ENV_SPEC_K: &str = "ONECAT_DSV41_SPEC_K";
@@ -49,6 +51,8 @@ pub const ENV_SPEC_DSPARK_ALLOW: &str = "ONECAT_DSV41_SPEC_DSPARK_ALLOW";
 pub const DEFAULT_SPEC_K: usize = 3;
 /// c2 rollback keeps `DSPARK_VERIFY_K` = 6 states per slot, so K + 1 <= 6.
 pub const MAX_SPEC_K: usize = DSPARK_VERIFY_K - 1;
+/// Widest round of all: 8 verify rows, with `ONECAT_DSV41_SPEC_LOOKUP` (spec_lookup.rs) only.
+pub const MAX_ROUND_K: usize = SPEC_HIST_ROWS - 1;
 const DEFAULT_LOG_EVERY: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,11 +65,23 @@ pub enum SpecMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecConfig {
     pub mode: SpecMode,
+    /// Drafts per round. With `lookup`: DSpark drafts `lookup.draft_k`, prompt lookup the rest.
     pub k: usize,
     pub log_every: u64,
+    pub lookup: Option<LookupConfig>,
 }
 
 impl SpecConfig {
+    /// Drafts the DSpark drafter makes per round.
+    pub fn draft_k(&self) -> usize {
+        self.lookup.map_or(self.k, |l| l.draft_k)
+    }
+
+    /// The host keeps each sequence's token history (n-gram drafter, prompt lookup).
+    pub fn uses_history(&self) -> bool {
+        self.mode == SpecMode::Ngram || self.lookup.is_some()
+    }
+
     pub fn from_env() -> Result<Self> {
         Self::parse(|k| std::env::var(k).ok())
     }
@@ -76,6 +92,7 @@ impl SpecConfig {
             mode: SpecMode::Off,
             k: 0,
             log_every: 0,
+            lookup: None,
         };
         let mode = match get(ENV_SPEC).as_deref().map(str::trim) {
             None | Some("" | "off" | "0") => return Ok(off),
@@ -96,10 +113,12 @@ impl SpecConfig {
             (1..=MAX_SPEC_K).contains(&k),
             "{ENV_SPEC_K}={k}: must be 1..={MAX_SPEC_K} (verify rows K+1 <= {DSPARK_VERIFY_K})"
         );
+        let lookup = LookupConfig::parse(&get, mode, k)?;
         Ok(Self {
             mode,
-            k,
+            k: lookup.map_or(k, |l| l.width),
             log_every: num(ENV_SPEC_LOG, DEFAULT_LOG_EVERY)?,
+            lookup,
         })
     }
 }
@@ -395,70 +414,12 @@ pub fn build_verify_step(
     })
 }
 
-/// Acceptance counters (per sequence-round) and host wall time of the verify rounds.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SpecStats {
-    pub rounds: u64,
-    pub seq_rounds: u64,
-    pub proposed: u64,
-    pub accepted: u64,
-    /// `accept_hist[j]`: sequence-rounds that accepted `j` drafts (`j` = 0..=K).
-    pub accept_hist: [u64; MAX_SPEC_K + 1],
-    pub round_ms_sum: f64,
-}
-
-impl SpecStats {
-    pub fn observe_seq(&mut self, k: usize, accepted: usize) {
-        self.seq_rounds += 1;
-        self.proposed += k as u64;
-        self.accepted += accepted.min(k) as u64;
-        self.accept_hist[accepted.min(k).min(MAX_SPEC_K)] += 1;
-    }
-
-    /// Fraction of offered drafts that were accepted.
-    pub fn acceptance(&self) -> f64 {
-        if self.proposed == 0 {
-            0.0
-        } else {
-            self.accepted as f64 / self.proposed as f64
-        }
-    }
-
-    /// Tokens emitted per sequence-round (accepted drafts + the verify's own token).
-    pub fn tokens_per_round(&self) -> f64 {
-        if self.seq_rounds == 0 {
-            0.0
-        } else {
-            (self.accepted + self.seq_rounds) as f64 / self.seq_rounds as f64
-        }
-    }
-
-    pub fn summary(&self) -> String {
-        format!(
-            "rounds={} seq_rounds={} proposed={} accepted={} acceptance={:.4} tokens_per_round={:.4} \
-             accept_hist={:?} mean_round_ms={:.2}",
-            self.rounds,
-            self.seq_rounds,
-            self.proposed,
-            self.accepted,
-            self.acceptance(),
-            self.tokens_per_round(),
-            self.accept_hist,
-            if self.rounds == 0 {
-                0.0
-            } else {
-                self.round_ms_sum / self.rounds as f64
-            }
-        )
-    }
-}
-
 /// Spec state of one rank (identical on every TP rank: same inputs, deterministic drafter).
 pub struct Dsv41Spec {
     pub cfg: SpecConfig,
     pub max_batch: usize,
     pub slots: SpecSlots,
-    ngram: NgramLookupDrafter,
+    pub(super) ngram: NgramLookupDrafter,
     pub stats: SpecStats,
     rank: usize,
     /// dspark: `(slots, positions)` captured by the current normal step, committed after its forward.
@@ -531,6 +492,9 @@ impl Dsv41Spec {
         if graphs_on && !cudagraph && rank == 0 {
             warn!("{ENV_SPEC_GRAPHS}=1 ignored: CUDA graphs are off (eager rounds)");
         }
+        if let Some(l) = &cfg.lookup {
+            l.check(max_batch, graphs_on && cudagraph, rank)?;
+        }
         let graphs = (graphs_on && cudagraph).then(SpecGraphState::default);
         let phases = PhaseTimer::parse(get(ENV_SPEC_PHASES).as_deref())?;
         let engram_prefetch = parse_engram_prefetch(get(ENV_SPEC_ENGRAM_PREFETCH).as_deref())?;
@@ -577,7 +541,7 @@ impl Dsv41Spec {
 
     /// Host side of a sync: drafter history, slot hand-over, counters. Returns the rollback commit.
     pub fn sync(&mut self, sync: &MtpSyncInput) -> Result<Option<SpecCommit>> {
-        if self.cfg.mode == SpecMode::Ngram {
+        if self.cfg.uses_history() {
             self.ngram.observe_sync(sync);
         }
         let commit = self.slots.commit_sync(sync)?;
@@ -677,10 +641,8 @@ impl DeepseekV41Rank {
         let (drafts, phys) = if dspark {
             let phys = spec.slots.begin_round(round)?;
             self.spec_phase(Phase::HostPre, false);
-            (
-                self.spec_dspark_draft(sess, comm, round, &phys, stream)?,
-                phys,
-            )
+            let drafts = self.spec_dspark_draft(sess, comm, round, &phys, stream)?;
+            (self.spec_lookup_fill(round, drafts), phys)
         } else {
             let drafts = spec.draft(round);
             (drafts, spec.slots.begin_round(round)?)
@@ -788,7 +750,7 @@ impl DeepseekV41Rank {
 
     pub(super) fn spec_prefill_sync(&mut self, input: &StepInput, sampled: &[i32]) {
         if let Some(s) = self.spec.as_mut()
-            && s.cfg.mode == SpecMode::Ngram
+            && s.cfg.uses_history()
         {
             s.observe_prefill(input, sampled);
         }

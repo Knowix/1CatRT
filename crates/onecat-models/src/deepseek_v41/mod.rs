@@ -51,8 +51,10 @@ pub mod prompt_skip;
 mod route_log;
 mod spec;
 mod spec_graph;
+mod spec_lookup;
 mod spec_phase;
 mod spec_prefetch;
+mod spec_stats;
 mod spec_window;
 mod stage_graph;
 mod types;
@@ -100,6 +102,7 @@ pub use engram_host::readahead::{
 };
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use prompt_skip::{DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_skippable, prompt_skip_keep_rows};
+pub use spec_lookup::spec_lookup_requested;
 pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
     PipelineStageConfig,
@@ -204,7 +207,7 @@ pub struct DeepseekV41Rank {
     comp_cache_ratios: Vec<i32>,
     c2_partial_states: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots, 2, 512] FP32
     c2_verify_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [max_verify_tokens, 2, 512] FP32
-    c2_slot_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots * DSPARK_VERIFY_K, 2, 512] FP32
+    c2_slot_hists: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots * SPEC_HIST_ROWS, 2, 512] FP32
     d_kv_copy_src: DeviceBuffer,      // [max_batch * 2] i32
     d_kv_copy_dst: DeviceBuffer,      // [max_batch * 2] i32
     h_kv_copy_src: PinnedBuf<i32>,    // [max_batch * 2] pinned i32

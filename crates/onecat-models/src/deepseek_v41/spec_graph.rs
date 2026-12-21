@@ -34,7 +34,7 @@ use crate::{
 
 use super::DeepseekV41Rank;
 use super::dspark_exl3::dspark_commit_rows;
-use super::spec::{SpecCommit, SpecMode, build_verify_step};
+use super::spec::{MAX_ROUND_K, SpecCommit, SpecMode, build_verify_step};
 use super::spec_phase::Phase;
 use super::spec_window::{cut_drafts, cut_round, widen_outputs};
 use super::types::{DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH};
@@ -86,7 +86,7 @@ pub fn plan_graph_round(
     has: impl Fn(u64) -> bool,
 ) -> std::result::Result<usize, EagerWhy> {
     let bucket = bucket.ok_or(EagerWhy::NoBucket)?;
-    if k != max_k || !(1..=DSPARK_BLOCK_SIZE).contains(&k) {
+    if k != max_k || !(1..=MAX_ROUND_K).contains(&k) {
         return Err(EagerWhy::Width);
     }
     if b == 0
@@ -184,7 +184,7 @@ impl DeepseekV41Rank {
             .ok_or_else(|| anyhow!("DSV41 spec graphs are off ({ENV_SPEC_GRAPHS})"))?;
         let k = g.capture_k;
         ensure!(
-            (1..=DSPARK_BLOCK_SIZE).contains(&k)
+            (1..=MAX_ROUND_K).contains(&k)
                 && (1..=DSPARK_MAX_DRAFT_BATCH).contains(&bucket)
                 && bucket * (k + 1) <= DSPARK_AUX_MAX_TOKS,
             "DSV41 spec graph tier: bucket {bucket} x K={k}"
@@ -197,7 +197,9 @@ impl DeepseekV41Rank {
     pub(super) fn spec_graph_widths(&self) -> Vec<usize> {
         match (self.spec.as_ref(), self.spec_graphs()) {
             (Some(s), Some(_)) => std::iter::once(s.cfg.k)
-                .chain(s.window.cfg.extra_widths(s.cfg.k))
+                // Lookup rounds (spec_lookup.rs): DSpark's own full width below the widened K.
+                .chain(s.cfg.lookup.map(|l| l.draft_k))
+                .chain(s.window.cfg.extra_widths(s.cfg.draft_k()))
                 .collect(),
             _ => Vec::new(),
         }
@@ -256,6 +258,8 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         let (k, _) = self.spec_graph_tier(bucket)?;
+        let k = self.spec.as_ref().map_or(k, |s| s.cfg.draft_k());
+        ensure!(k <= DSPARK_BLOCK_SIZE, "DSpark draft graph: K={k}");
         self.run_dspark_draft_forward_raw(sess, comm, bucket, k, stream)
     }
 
@@ -331,13 +335,17 @@ impl DeepseekV41Rank {
         let b = round.num_seqs.max(0) as usize;
         let k = round.mtp_steps.max(0) as usize;
         let k1 = k + 1;
-        let (max_k, max_b) = {
+        let (max_k, draft_k, max_b) = {
             let s = self.spec_mut()?;
             ensure!(
                 s.cfg.mode == SpecMode::Dspark,
                 "DSV41 spec graphs need dspark"
             );
-            (s.cfg.k, s.max_batch.min(self.step_io.max_batch))
+            (
+                s.cfg.k,
+                s.cfg.draft_k(),
+                s.max_batch.min(self.step_io.max_batch),
+            )
         };
         ensure!(
             (1..=max_b).contains(&b) && round.base_kv_lens.len() == b,
@@ -384,12 +392,12 @@ impl DeepseekV41Rank {
             spec_graph_key(MTP_DRAFT_GRAPH_BASE, bucket, k, max_k),
             stream,
         )?;
-        let mut drafts = vec![0i32; b * k];
+        let mut drafts = vec![0i32; b * draft_k];
         self.dspark_ref()?
             .d_draft_out
             .copy_to_host_slice(&mut drafts, stream)?;
         // ONECAT_DSV41_SPEC_CONF: the drafter's top-1 probability of each draft (empty when off).
-        let conf = self.dspark_draft_conf(b * k, stream)?;
+        let conf = self.dspark_draft_conf(b * draft_k, stream)?;
         ops_mem::stream_sync(stream)?;
         self.spec_phase(Phase::Draft, true);
 
@@ -397,11 +405,16 @@ impl DeepseekV41Rank {
         let w = {
             let s = self.spec_mut()?;
             let has = |w| graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k));
-            let w = s.window.pick(&conf, b, k, !round.materialize_logits, has);
+            s.window
+                .pick(&conf, b, draft_k, !round.materialize_logits, has)
+        };
+        // ONECAT_DSV41_SPEC_LOOKUP: a full window the text's own repetition agrees with grows to K.
+        let (drafts, w) = self.spec_lookup_widen(round, drafts, w);
+        {
+            let s = self.spec_mut()?;
             let round_no = s.stats.rounds + 1;
             s.window.note_round(round_no, &conf, w, k);
-            w
-        };
+        }
         let cut = if w < k {
             Some((cut_round(round, w)?, cut_drafts(&drafts, b, k, w)))
         } else {

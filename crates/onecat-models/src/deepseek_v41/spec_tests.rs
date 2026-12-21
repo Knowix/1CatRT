@@ -36,7 +36,8 @@ fn selector_is_off_by_default_and_validated_when_on() {
         SpecConfig {
             mode: SpecMode::Ngram,
             k: DEFAULT_SPEC_K,
-            log_every: DEFAULT_LOG_EVERY
+            log_every: DEFAULT_LOG_EVERY,
+            lookup: None,
         }
     );
     let on = SpecConfig::parse(env(&[

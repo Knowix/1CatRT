@@ -37,7 +37,8 @@ use tracing::info;
 use crate::blocks::SpecRoundHelpers;
 use crate::{MtpRoundInput, MtpSyncInput};
 
-use super::spec::{MAX_SPEC_K, SpecConfig, SpecMode};
+use super::spec::{MAX_ROUND_K, MAX_SPEC_K, SpecConfig, SpecMode};
+use super::spec_stats::trim_hist;
 
 pub const ENV_SPEC_CONF: &str = "ONECAT_DSV41_SPEC_CONF";
 pub const ENV_SPEC_WINDOW: &str = "ONECAT_DSV41_SPEC_WINDOW";
@@ -231,7 +232,7 @@ pub struct WindowStats {
     pub offered: u64,
     pub accepted: u64,
     /// `width_hist[w]`: rounds that verified `w` drafts.
-    pub width_hist: [u64; MAX_SPEC_K + 1],
+    pub width_hist: [u64; MAX_ROUND_K + 1],
     /// Cuts not taken: more than one sequence, sampled round, or width not captured.
     pub skipped: u64,
 }
@@ -273,7 +274,7 @@ impl SpecWindow {
         rank: usize,
     ) -> Result<Self> {
         let dspark = spec.mode == SpecMode::Dspark;
-        let cfg = WindowConfig::parse(get, spec.k)?;
+        let cfg = WindowConfig::parse(get, spec.draft_k())?;
         ensure!(
             !cfg.conf || dspark,
             "{ENV_SPEC_CONF}/{ENV_SPEC_WINDOW}: need ONECAT_DSV41_SPEC=dspark (drafter probabilities)"
@@ -311,8 +312,17 @@ impl SpecWindow {
             want
         };
         self.stats.cut_rounds += u64::from(w < k);
-        self.stats.width_hist[w.min(MAX_SPEC_K)] += 1;
+        self.stats.width_hist[w.min(MAX_ROUND_K)] += 1;
         w
+    }
+
+    /// A lookup round (spec_lookup.rs) verifies `to` drafts where the cut had picked `from`.
+    pub fn widened(&mut self, from: usize, to: usize) {
+        if self.cfg.on() && from != to {
+            let h = &mut self.stats.width_hist;
+            h[from] = h[from].saturating_sub(1);
+            h[to.min(MAX_ROUND_K)] += 1;
+        }
     }
 
     /// Keeps graph round `round`'s probabilities (sequence 0) until its sync.
@@ -368,7 +378,7 @@ impl SpecWindow {
             } else {
                 s.accepted as f64 / s.offered as f64
             },
-            s.width_hist
+            trim_hist(&s.width_hist)
         )
     }
 }
