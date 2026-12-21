@@ -674,6 +674,7 @@ mod tests {
                 max_q_len: 1,
                 max_kv_len: 16,
                 is_pure_decode,
+                prompt_skip_cut: 0,
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),
@@ -692,6 +693,7 @@ mod tests {
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
+            prompt_lookahead: Vec::new(),
             penalty_csr: None,
         })
     }
