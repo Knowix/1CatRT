@@ -103,7 +103,8 @@ impl ModelFamily {
                 bos_prefix: None,
                 // MLA compressed KV is always stored INT8 (`flash_v100_mla_dcp_int8_sm70`).
                 fixed_kv_codec: Some(KvCodecKind::Int8PerTokenHead),
-                supports_l2_hicache: false,
+                // Exact park layout: `onecat_kv::ParkLayout`, `deepseek_v41/host_park.rs`.
+                supports_l2_hicache: true,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -147,6 +148,12 @@ impl ModelFamily {
     #[inline]
     pub const fn uses_physical_kv_positions(self) -> bool {
         self.capabilities().uses_physical_kv_positions
+    }
+
+    /// `--hicache-gb` uses the exact park layout: fixed slabs, snapshots kept apart from KV blocks.
+    #[inline]
+    pub const fn uses_host_park_layout(self) -> bool {
+        matches!(self, ModelFamily::DeepseekV41)
     }
 
     #[inline]
@@ -205,10 +212,26 @@ impl ModelFamily {
     /// Resolves the L2 pinned-host HiCache budget (`--hicache-gb`) this family can actually use.
     ///
     /// Returns the effective budget plus the diagnostic to surface when a positive request is
-    /// dropped because the family's rank runner has no host KV/GDN offload path.
-    pub fn resolve_hicache_cpu_gb(self, requested_gb: f32) -> (f32, Option<String>) {
-        if self.supports_l2_hicache() || requested_gb <= 0.0 {
+    /// dropped because the family's rank runner has no host KV/GDN offload path, or (DeepSeek-V4.1)
+    /// because the stages of a pipeline split hold different KV and state layouts.
+    pub fn resolve_hicache_cpu_gb(
+        self,
+        requested_gb: f32,
+        pp_size: usize,
+    ) -> (f32, Option<String>) {
+        let split = pp_size > 1 && matches!(self, Self::DeepseekV41);
+        if (self.supports_l2_hicache() && !split) || requested_gb <= 0.0 {
             return (requested_gb, None);
+        }
+        if split {
+            return (
+                0.0,
+                Some(format!(
+                    "L2 HiCache needs one pipeline stage for {}, so --hicache-gb {requested_gb} is \
+                     ignored at pp_size {pp_size}",
+                    self.as_str()
+                )),
+            );
         }
         (
             0.0,
@@ -403,7 +426,7 @@ mod tests {
         assert_eq!(dsv.extra_eos_token_ids, &[1, 128805]);
         assert!(dsv.uses_deepseek_prompt_format);
         assert_eq!(dsv.fixed_kv_codec, Some(KvCodecKind::Int8PerTokenHead));
-        assert!(!dsv.supports_l2_hicache);
+        assert!(dsv.supports_l2_hicache);
 
         let ink = ModelFamily::Inkling2.capabilities();
         assert!(ink.supports_decode_lookahead);
@@ -485,19 +508,19 @@ mod tests {
     }
 
     #[test]
-    fn hicache_budget_is_dropped_with_a_diagnostic_only_without_host_offload() {
-        let (gb, note) = ModelFamily::DeepseekV41.resolve_hicache_cpu_gb(64.0);
+    fn hicache_budget_is_dropped_with_a_diagnostic_only_for_a_pipeline_split() {
+        let (gb, note) = ModelFamily::DeepseekV41.resolve_hicache_cpu_gb(64.0, 4);
         assert_eq!(gb, 0.0);
         let note = note.expect("a dropped --hicache-gb budget must be diagnosed");
         assert!(
-            note.contains("L2 HiCache is not supported by deepseek_v41"),
+            note.contains("needs one pipeline stage for deepseek_v41"),
             "got: {note}"
         );
         assert!(note.contains("--hicache-gb 64 is ignored"), "got: {note}");
 
         // A disabled request is not a dropped one.
         assert_eq!(
-            ModelFamily::DeepseekV41.resolve_hicache_cpu_gb(0.0),
+            ModelFamily::DeepseekV41.resolve_hicache_cpu_gb(0.0, 4),
             (0.0, None)
         );
 
@@ -505,11 +528,12 @@ mod tests {
         for family in [
             ModelFamily::Qwen35Dense,
             ModelFamily::Qwen4Moe,
+            ModelFamily::DeepseekV41,
             ModelFamily::Inkling2,
             ModelFamily::Gemma4,
             ModelFamily::Mistral5,
         ] {
-            assert_eq!(family.resolve_hicache_cpu_gb(2.5), (2.5, None));
+            assert_eq!(family.resolve_hicache_cpu_gb(2.5, 1), (2.5, None));
         }
     }
 

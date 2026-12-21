@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — ModelRunner implementation for DeepseekV41Rank (prepare, graph capture/replay, forward).
+// onecat-loc-exempt: one trait impl; the host-tier methods only forward to host_park.rs
 
 use std::ffi::c_void;
 use std::ptr;
@@ -11,8 +12,8 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatHcCollapseExpandDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr,
+    OnecatHcCollapseExpandDesc, OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -626,6 +627,7 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn restore_gdn_states(&mut self, copies: &[(i32, i32)], stream: OnecatStream) -> Result<()> {
+        self.park_before_restore();
         let copies = self.spec_map_copies(copies, true)?;
         self.copy_prefix_state_slots(&copies, stream)
     }
@@ -787,5 +789,54 @@ impl ModelRunner for DeepseekV41Rank {
             }
         }
         Ok(())
+    }
+
+    // Host tier (`--hicache-gb`, default off): host_park.rs.
+    fn kv_host_bytes_per_block(&self) -> usize {
+        self.park_block_bytes()
+    }
+
+    fn gdn_host_bytes_per_slot(&self) -> usize {
+        self.park_state_bytes()
+    }
+
+    fn evict_kv_block_to_host_async(
+        &self,
+        block: usize,
+        dst: HostMutPtr,
+        dma: OnecatStream,
+        done: &Event,
+    ) -> Result<usize> {
+        self.park_kv_out(block, dst, dma, done)
+    }
+
+    fn prefetch_kv_block_from_host_async(
+        &self,
+        src: HostPtr,
+        block: usize,
+        dma: OnecatStream,
+        done: &Event,
+    ) -> Result<usize> {
+        self.park_kv_in(src, block, dma, done)
+    }
+
+    fn evict_gdn_slot_to_host_async(
+        &self,
+        slot: usize,
+        dst: HostMutPtr,
+        dma: OnecatStream,
+        done: &Event,
+    ) -> Result<usize> {
+        self.park_state_out(slot, dst, dma, done)
+    }
+
+    fn prefetch_gdn_slot_from_host_async(
+        &self,
+        src: HostPtr,
+        slot: usize,
+        dma: OnecatStream,
+        done: &Event,
+    ) -> Result<usize> {
+        self.park_state_in(src, slot, dma, done)
     }
 }
