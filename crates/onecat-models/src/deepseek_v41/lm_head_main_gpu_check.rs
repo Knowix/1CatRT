@@ -7,11 +7,16 @@
 // argmax is the same, and the time of both heads (back-to-back launches, no graph).
 //
 // Opt-in (does nothing otherwise): `ONECAT_LMHEAD_GPU=<id>`. Optional: `ONECAT_LMHEAD_MS` (default 1,2,3,4,5,16),
-// `ONECAT_LMHEAD_ITERS` (default 200), `ONECAT_LMHEAD_W=<file>` = the real shard, raw FP16 [32,320 x 5,120]
-// (default: a fixed pseudo-random head; then the argmax lines say nothing about the model, only the times and
-// the error size count).
-// One line per row count: `LMHEAD m=.. fp16_us=.. int8_us=.. saved_us=.. rel=.. max_abs=.. argmax_same=../..`,
-// then `LMHEAD free_mib fp16=.. int8=..` (what the two shards left free).
+// `ONECAT_LMHEAD_ITERS` (default 200). The head shard, first that applies:
+//   `ONECAT_LMHEAD_EXL3=1`   the real shard of TP4 rank `ONECAT_LMHEAD_RANK` (default 0), dequantised from the EXL3
+//                            checkpoint in `ONECAT_EXL3_DIR` by the engine's own dense loader (`for_each_exl3_dense_fp16`,
+//                            no layer, head only)
+//   `ONECAT_LMHEAD_W=<file>` raw FP16 [32,320 x 5,120]
+//   default                  a fixed pseudo-random head: the times and the error size count, the argmax lines do not.
+// The hidden rows are always pseudo-random, so the argmax lines never say anything about text quality.
+// Lines: `LMHEAD source=exl3|file|noise rank=..`, one per row count
+// `LMHEAD m=.. fp16_us=.. int8_us=.. saved_us=.. rel=.. max_abs=.. argmax_same=../..`, then
+// `LMHEAD free_mib fp16=.. int8=.. saved=..` (what the two shards took from the free memory of the card).
 
 use anyhow::{Context, Result, bail};
 use onecat_ops::mem as ops_mem;
@@ -74,6 +79,38 @@ fn free_mib(dev: i32) -> Result<f64> {
     Ok(onecat_ops::device_query(dev)?.free_vram_bytes as f64 / 1048576.0)
 }
 
+/// The FP16 head shard of TP4 rank `rank`, dequantised from `ONECAT_EXL3_DIR` by the engine's dense loader.
+fn real_shard(sess: &Session, rank: usize) -> Result<Vec<u16>> {
+    let Some((st, lins, ..)) = super::weights::open_exl3_source(4)? else {
+        bail!("ONECAT_LMHEAD_EXL3=1 needs ONECAT_EXL3_DIR");
+    };
+    let stream = sess.compute_stream();
+    let mut out = None;
+    super::exl3_dense::for_each_exl3_dense_fp16(
+        sess,
+        &st,
+        &lins,
+        0..0,
+        true,
+        4,
+        rank,
+        stream,
+        |_| false,
+        |c| c != "lm_head",
+        |c, rows, cols, buf| {
+            if c != "lm_head" || rows != N || cols != K {
+                bail!("EXL3 head: got '{c}' [{rows}, {cols}], want lm_head [{N}, {K}]");
+            }
+            let mut h = vec![0u16; N * K];
+            ops_mem::memcpy_d2h_slice_async(&mut h, DevicePtr::from_buf(&buf), stream)?;
+            ops_mem::stream_sync(stream)?;
+            out = Some(h);
+            Ok(())
+        },
+    )?;
+    out.context("the EXL3 checkpoint gave no lm_head")
+}
+
 #[test]
 fn dsv41_lm_head_int8_main_vs_fp16() -> Result<()> {
     let Some(dev) = std::env::var("ONECAT_LMHEAD_GPU")
@@ -96,8 +133,13 @@ fn dsv41_lm_head_int8_main_vs_fp16() -> Result<()> {
     if ms.iter().any(|&m| m == 0 || m > 64) {
         bail!("ONECAT_LMHEAD_MS: row counts 1..=64");
     }
-    let w_host: Vec<u16> = match std::env::var_os("ONECAT_LMHEAD_W") {
-        Some(p) => {
+    let sess = Session::new(dev)?;
+    let stream = sess.compute_stream();
+    let rank: usize = env_or("ONECAT_LMHEAD_RANK", 0);
+    let exl3 = std::env::var("ONECAT_LMHEAD_EXL3").is_ok_and(|v| v.trim() == "1");
+    let (src, w_host): (&str, Vec<u16>) = match std::env::var_os("ONECAT_LMHEAD_W") {
+        _ if exl3 => ("exl3", real_shard(&sess, rank)?),
+        Some(p) => ("file", {
             let b = std::fs::read(&p).with_context(|| format!("read {p:?}"))?;
             if b.len() != N * K * 2 {
                 bail!(
@@ -109,11 +151,10 @@ fn dsv41_lm_head_int8_main_vs_fp16() -> Result<()> {
             b.chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect()
-        }
-        None => noise(N * K, 0x5eed_1a4d, 0.03),
+        }),
+        None => ("noise", noise(N * K, 0x5eed_1a4d, 0.03)),
     };
-    let sess = Session::new(dev)?;
-    let stream = sess.compute_stream();
+    println!("LMHEAD\tsource={src}\trank={rank}\titers={iters}");
     let upload = |store: &mut DenseStore| -> Result<()> {
         let buf = sess.alloc_buffer(N * K * 2)?;
         buf.copy_from_host_slice(&w_host, stream)?;
