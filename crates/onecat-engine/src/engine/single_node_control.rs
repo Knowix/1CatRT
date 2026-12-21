@@ -7,8 +7,9 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use onecat_models::StepInput;
 use onecat_models::blocks::{PoolingStrategy, pool_and_normalize};
+use onecat_models::deepseek_v41::spec_lookup_requested;
+use onecat_models::{GraphKvLimits, StepInput};
 use onecat_plan::SpecAccelPolicy;
 use tracing::{error, warn};
 
@@ -330,7 +331,7 @@ pub(super) fn apply_wake_reports(
     graph_buckets: &mut Vec<usize>,
     mtp_graph_buckets: &mut Vec<usize>,
     mtp_steps: &mut usize,
-    graph_max_kv_len: &mut i32,
+    graph_max_kv_len: &mut GraphKvLimits,
 ) {
     let Some(r0) = reports.first() else {
         return;
@@ -344,11 +345,7 @@ pub(super) fn apply_wake_reports(
     } else {
         Vec::new()
     };
-    *graph_max_kv_len = reports
-        .iter()
-        .map(|r| r.graph_max_kv_len)
-        .min()
-        .unwrap_or(0);
+    *graph_max_kv_len = GraphKvLimits::min_over(reports.iter().map(|r| r.graph_max_kv_len));
     let kv_blocks = reports
         .iter()
         .map(|r| r.usable_kv_blocks)
@@ -376,7 +373,8 @@ pub(super) fn apply_wake_reports(
         .unwrap_or(0);
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
-        a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
+        (a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active)
+            || spec_lookup_requested(sched_cfg.model_family)
     });
     *scheduler = sched_cfg
         .build(
@@ -451,6 +449,7 @@ pub(super) fn execute_embed_request(
                     max_q_len: chunk_len as i32,
                     max_kv_len: end as i32,
                     is_pure_decode: false,
+                    prompt_skip_cut: 0,
                     mtp_shifted_tokens: Vec::new(),
                     mtp_seq_slots: Vec::new(),
                     mtp_produces_output: Vec::new(),
@@ -551,7 +550,7 @@ pub(super) fn run_sleeping_iteration(
     graph_buckets: &mut Vec<usize>,
     mtp_graph_buckets: &mut Vec<usize>,
     mtp_steps: &mut usize,
-    graph_max_kv_len: &mut i32,
+    graph_max_kv_len: &mut GraphKvLimits,
     seq_generated: &mut HashMap<u64, usize>,
     metrics: &mut LoopMetrics,
     is_sleeping: &mut bool,
