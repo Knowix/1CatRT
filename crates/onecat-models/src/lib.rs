@@ -7,6 +7,7 @@ pub mod gemma4;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
+mod long_graph;
 pub mod mistral5;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
@@ -30,6 +31,10 @@ pub use gemma4::Gemma4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
+pub use long_graph::{
+    GraphKvLimits, LONG_DECODE_GRAPH_BASE, boot_graph_keys, is_long_graph_key, key_bucket,
+    prepare_keyed_capture,
+};
 pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
@@ -38,6 +43,27 @@ pub use qwen35_dense::Qwen35DenseRank;
 pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
+
+/// Key base of the decode graphs that read local KV copies (`LocalCopyGraphs`): `base | key` of the decode
+/// graph they replace. Above every other key of the shared `GraphCache` (the range below it, from
+/// `0x40000`, is left to other decode-graph sets).
+pub const LOCAL_COPY_GRAPH_BASE: usize = 0x80000;
+
+/// A second set of decode graphs that a runner picks per step after `prepare_graph_replay`. The choice must
+/// be the same on every rank.
+pub trait LocalCopyGraphs {
+    /// While on, `prepare_graph_capture` + `forward_prepared` record the local-copy graph.
+    fn set_capturing(&mut self, on: bool);
+    fn capturing(&self) -> bool;
+    /// Key to launch for the step just prepared: `key`, or `LOCAL_COPY_GRAPH_BASE | key` with the copies
+    /// brought up to date on `stream`.
+    fn launch_key(
+        &mut self,
+        comm: Option<&Comm>,
+        key: usize,
+        stream: OnecatStream,
+    ) -> Result<usize>;
+}
 
 /// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
 /// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
@@ -67,6 +93,20 @@ pub struct VisionStepInput {
     pub step_token_positions: Vec<i32>,
 }
 
+/// What a model may leave out of a prefill step because no later step reads it (opt-in; the default leaves out nothing).
+/// Models that do not support it ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromptSkipHint {
+    /// Long-prompt skip (`ONECAT_DSV41_PROMPT_SKIP=1`), `0` = run every layer: every row of this step is an intermediate
+    /// prompt row whose outputs at this layer and above no later step reads, so a model that supports it may run the layers
+    /// below it in full, write only this layer's KV and stop (DeepSeek-V4.1: 20; 21..=38 only with
+    /// `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1`).
+    pub cut: u8,
+    /// Rows from the end of this step to the next state anything reads (state snapshot or prompt end), for a step of one
+    /// sequence with `ONECAT_DSV41_ROW_TAIL=1`. The scheduler promises that no snapshot is taken before that row.
+    pub state_gap: Option<u32>,
+}
+
 /// Host-side descriptor for a single forward step (prefill, chunked prefill, or decode).
 #[derive(Debug, Clone)]
 pub struct StepInput {
@@ -88,6 +128,8 @@ pub struct StepInput {
     pub max_q_len: i32,
     pub max_kv_len: i32,
     pub is_pure_decode: bool,
+    /// Prompt rows whose results nothing reads. Set only by the single-stage prefill scheduler.
+    pub prompt_skip: PromptSkipHint,
     /// Shifted input tokens `[t_1..t_L]` for MTP prefill KV sync (`len == num_tokens` on prefill).
     pub mtp_shifted_tokens: Vec<i32>,
     /// Stable per-sequence MTP hidden/draft0 slot index (`len == num_seqs` when MTP is active).
@@ -271,6 +313,11 @@ pub trait ModelRunner: Send {
         stream: OnecatStream,
     ) -> Result<()>;
 
+    /// The runner's local-copy decode graphs; `None` = it has none (default).
+    fn local_copy(&mut self) -> Option<&mut dyn LocalCopyGraphs> {
+        None
+    }
+
     /// Device pointer to FP16 logits `[bucket_size_or_num_seqs, local_or_full_vocab]` on rank 0 (or all ranks when sharded).
     fn logits_ptr(&self) -> *const c_void;
 
@@ -299,6 +346,21 @@ pub trait ModelRunner: Send {
 
     /// Maximum `max_kv_len` valid for captured decode CUDA Graphs.
     fn graph_max_kv_len(&self) -> i32;
+
+    /// Capture length of a second set of decode graphs for steps above `graph_max_kv_len` (0 = no such set).
+    fn long_graph_max_kv_len(&self) -> i32 {
+        0
+    }
+
+    /// `prepare_graph_capture` for the second set, at `long_graph_max_kv_len`.
+    fn prepare_long_graph_capture(
+        &mut self,
+        _sess: &Session,
+        _bucket_size: usize,
+        _stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        bail!("this model has no long decode graphs")
+    }
 
     /// Number of usable KV blocks available to the scheduler (excluding the reserved dummy block).
     fn usable_kv_blocks(&self) -> usize;
@@ -331,6 +393,9 @@ pub trait ModelRunner: Send {
     /// Releases physical recurrent-state slots owned by finished, cancelled, or preempted
     /// logical active slots back to the decoupled physical GDN pool.
     fn release_gdn_slots(&mut self, _slots: &[i32]) {}
+
+    /// The prompt tokens that follow this eager prefill step (empty unless `ONECAT_DSV41_ENGRAM_READAHEAD=1`).
+    fn prompt_lookahead(&self, _next: &[deepseek_v41::PromptLookahead]) {}
 
     /// Active acceleration profile resolved for this model runner.
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
