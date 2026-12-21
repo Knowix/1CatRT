@@ -227,11 +227,12 @@ fn a_step_with_two_chunks_leaves_no_rows_out() {
     s.enqueue(r);
     let _ = s.schedule_next();
     s.prompt_skip_forget(1);
-    let end = |s: &ContinuousScheduler| s.prompt_chunk_state_end(0, 512, 1_024);
-    let two = [end(&s), end(&s)];
+    let two = [(0, 512, 1_024); 2];
     assert_eq!(s.prompt_skip_hint(Some(33), &two).state_gap, None);
     assert!(!s.prompt_skip_exact_from.contains_key(&1));
-    let one = [end(&s)];
-    assert_eq!(s.prompt_skip_hint(Some(33), &one).state_gap, Some(1_008));
+    assert_eq!(
+        s.prompt_skip_hint(Some(33), &two[..1]).state_gap,
+        Some(1_008)
+    );
     assert_eq!(s.prompt_skip_exact_from.get(&1), Some(&2_032));
 }

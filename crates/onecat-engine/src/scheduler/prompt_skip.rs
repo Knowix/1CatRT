@@ -30,13 +30,6 @@ use onecat_models::PromptSkipHint;
 
 use super::ContinuousScheduler;
 
-/// A prefill chunk whose rows may be left out of exchanges: its sequence, its end, and the next state that is read.
-pub(super) struct ChunkStateEnd {
-    seq_id: u64,
-    end: usize,
-    state_end: usize,
-}
-
 impl ContinuousScheduler {
     /// Overrides the env-derived keep row count (`None` = off). Used by tests and explicit configs.
     /// Clamped to at least 2,668 like the env value (CHECKPOINT-16 F3; CHECKPOINT-14: keep is not tunable).
@@ -107,39 +100,31 @@ impl ContinuousScheduler {
     }
 
     /// The next state read after chunk `[start, end)` of running sequence `idx`, when the model may leave rows of a step
-    /// with only this chunk out. Ask before the chunk's own snapshot is planned.
-    pub(super) fn prompt_chunk_state_end(
-        &self,
-        idx: usize,
-        start: usize,
-        end: usize,
-    ) -> Option<ChunkStateEnd> {
+    /// with only this chunk out.
+    fn prompt_chunk_state_end(&self, idx: usize, start: usize, end: usize) -> Option<usize> {
         let on = self.prompt_row_tail && self.prompt_skip_layered && self.prompt_skip_enabled();
         if !on || !row_owned_splits(end - start, usize::MAX) {
             return None;
         }
         let seq = &self.running[idx];
         let len = seq.req.prompt_tokens.len();
-        Some(ChunkStateEnd {
-            seq_id: seq.req.id,
-            end,
-            state_end: prompt_state_end(start, end, len, &seq.checkpoint_targets)?,
-        })
+        prompt_state_end(start, end, len, &seq.checkpoint_targets)
     }
 
-    /// The step's hint. With one chunk that may leave rows out, a snapshot before its next planned state would be stale from
-    /// now on: `exact_from` goes up to that state.
+    /// The hint of a step of `chunks` (`(running index, start, end)`). With one chunk that may leave rows out, a snapshot
+    /// before its next planned state would be stale from now on: `exact_from` goes up to that state.
     pub(super) fn prompt_skip_hint(
         &mut self,
         cut: Option<u8>,
-        chunks: &[Option<ChunkStateEnd>],
+        chunks: &[(usize, usize, usize)],
     ) -> PromptSkipHint {
-        let state_gap = match chunks {
-            [Some(c)] => u32::try_from(c.state_end - c.end).ok(),
-            _ => None,
-        };
-        if let (Some(_), [Some(c)]) = (state_gap, chunks) {
-            self.raise_exact_from(c.seq_id, c.state_end);
+        let mut state_gap = None;
+        if let [(idx, start, end)] = *chunks
+            && let Some(at) = self.prompt_chunk_state_end(idx, start, end)
+            && let Ok(gap) = u32::try_from(at - end)
+        {
+            self.raise_exact_from(self.running[idx].req.id, at);
+            state_gap = Some(gap);
         }
         PromptSkipHint {
             cut: cut.unwrap_or(0),

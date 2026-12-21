@@ -595,3 +595,11 @@ fn a_refill_drops_only_the_shadow_of_those_blocks() {
     assert_eq!(keep_after_refill(track, &[7, 6]), None);
     assert_eq!(keep_after_refill(None, &[7]), None);
 }
+
+#[test]
+fn w20_shadow_rows_for_the_scheduler_match_the_logged_capacity() {
+    // step.log of F8n, MIB=17: localkv_cap_blocks=818, localkv_cap_tokens_balanced=17440.
+    assert_eq!(super::localkv_rows::localkv_rows(17, 16), 17_440);
+    assert_eq!(super::localkv_rows::localkv_rows(0, 16), 0);
+    assert!(super::localkv_rows::localkv_rows(102, 16) > 104_000);
+}

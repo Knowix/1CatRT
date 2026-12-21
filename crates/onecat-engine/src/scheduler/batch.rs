@@ -47,8 +47,8 @@ impl ContinuousScheduler {
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
         let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
+        let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
         let mut skip_cut = self.prompt_skip_enabled().then_some(0u8); // W16: every chunk must qualify
-        let mut state_ends = Vec::new();
         if hold_tails {
             let any_parked = self.running.iter().any(|s| {
                 s.is_prefilling()
@@ -61,15 +61,12 @@ impl ContinuousScheduler {
             self.policy.clear_pp_tail_hold();
         }
 
-        let prefill_order = super::policy::order_prefill_indices(
-            &self.running,
-            std::time::Instant::now(),
-            hold_tails
-                || self.policy.pp_stages() <= 1
-                || self.policy.schedule_policy() == super::SchedulePolicy::Fcfs,
-        );
-        for idx in prefill_order {
-            if !self.running[idx].is_prefilling() || remaining_budget == 0 {
+        let prefill_order = self.prefill_step_order(hold_tails);
+        for &idx in &prefill_order {
+            if !self.running[idx].is_prefilling()
+                || remaining_budget == 0
+                || self.prefill_step_closed(seqs.len())
+            {
                 continue;
             }
             let seq_id = self.running[idx].req.id;
@@ -96,7 +93,8 @@ impl ContinuousScheduler {
 
             let end = start + chunk;
             skip_cut = self.prompt_chunk_cut(skip_cut, idx, start, end);
-            state_ends.push(self.prompt_chunk_state_end(idx, start, end));
+            self.note_prefill_overtake(&prefill_order, idx, chunk);
+            chunks.push((idx, start, end));
             let produces_output = end == prompt_len;
             let generated_prefix = if produces_output && self.running[idx].req.token_mask.is_some()
             {
@@ -232,6 +230,7 @@ impl ContinuousScheduler {
         if seqs.is_empty() {
             return None;
         }
+        self.note_prefill_step(&chunks);
 
         // Intermediate prefill chunks emit no token; skip LM head, sampling, and mid-chunk sync.
         if seqs.iter().all(|s| !s.produces_output) {
@@ -263,7 +262,7 @@ impl ContinuousScheduler {
                 max_q_len,
                 max_kv_len,
                 is_pure_decode: false,
-                prompt_skip: self.prompt_skip_hint(skip_cut, &state_ends),
+                prompt_skip: self.prompt_skip_hint(skip_cut, &chunks),
                 mtp_shifted_tokens,
                 mtp_seq_slots,
                 mtp_produces_output,

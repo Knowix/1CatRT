@@ -480,6 +480,12 @@ impl ContinuousScheduler {
         }
     }
 
+    /// Prompt tokens an admission of `req` could restore now (GPU or host tier).
+    pub(super) fn reusable_prefix_tokens(&self, req: &GenerateRequest) -> usize {
+        let (l1, l2, _) = self.waiting_lpm_score(req);
+        (l1 + l2) * self.kv_pool.block_size()
+    }
+
     /// Selects the next waiting queue index to admit using configured [`SchedulePolicy`]
     /// (`Lpm` with L2 HiCache warm-hit prioritization & anti-starvation aging, or strict `Fcfs`).
     pub(super) fn select_next_waiting_idx(&self) -> Option<usize> {
@@ -750,17 +756,7 @@ impl ContinuousScheduler {
                         "split target",
                     )
                 {
-                    if let Ok(p_idx) = peer.periodic_checkpoints.binary_search(&aligned) {
-                        peer.periodic_checkpoints.remove(p_idx);
-                    }
-                    if peer.checkpoint_targets.binary_search(&aligned).is_err() {
-                        peer.checkpoint_targets.push(aligned);
-                        peer.checkpoint_targets.sort_unstable();
-                    }
-                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
-                        peer.split_checkpoints.push(aligned);
-                        peer.split_checkpoints.sort_unstable();
-                    }
+                    peer.add_split_target(aligned);
                 }
             }
         }
