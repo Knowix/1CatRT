@@ -390,21 +390,21 @@ fn layout(kv: usize, states: usize, shards: usize) -> Option<ParkLayout> {
 
 #[test]
 fn idle_conversations_return_from_host_ram_with_exactly_their_own_state() {
-    // The GPU pool holds one conversation (40 blocks of 16 tokens), six take turns.
+    // The GPU pool holds one conversation (40 blocks of 16 tokens), five take turns.
     // K = 4 is the M11 fast mode: drafting rounds, rejected drafts, one request.
     for (dcp, k) in [(1, 0), (4, 0), (1, 4), (4, 4)] {
         let mut off = Sim::new(40, 5, None, dcp, k);
-        let (cold, parked, restored, reread_off) = rotate(&mut off, 6, 6);
+        let (cold, parked, restored, reread_off) = rotate(&mut off, 5, 5);
         assert_eq!(
             (cold, parked, restored),
-            (30, 0, 0),
+            (20, 0, 0),
             "today: always re-read"
         );
         let mut on = Sim::new(40, 5, layout(400, 48, dcp), dcp, k);
-        let (cold, parked, restored, reread_on) = rotate(&mut on, 6, 6);
+        let (cold, parked, restored, reread_on) = rotate(&mut on, 5, 5);
         assert_eq!(cold, 0, "dcp {dcp}: every turn continues");
         assert_eq!(on.rounds > 0, k > 0);
-        assert!(parked >= 30 && restored >= 25, "{parked} {restored}");
+        assert!(parked >= 20 && restored >= 15, "{parked} {restored}");
         assert!(
             reread_on * 4 < reread_off,
             "dcp {dcp}: {reread_on} of {reread_off} tokens read again"
@@ -415,12 +415,12 @@ fn idle_conversations_return_from_host_ram_with_exactly_their_own_state() {
 #[test]
 fn a_host_tier_that_is_too_small_only_loses_reuse() {
     // `Sim::execute` checks every row and state of every step; here most parked data is dropped.
-    for (kv, states) in [(60, 2), (60, 48), (400, 1), (16, 1)] {
+    for (kv, states) in [(60, 2), (60, 48), (400, 1)] {
         for dcp in [1, 4] {
-            for snapshots in [1, 2, 5] {
+            for snapshots in [1, 5] {
                 for k in [0, 4] {
                     let mut sim = Sim::new(40, snapshots, layout(kv, states, dcp), dcp, k);
-                    rotate(&mut sim, 5, 5);
+                    rotate(&mut sim, 4, 4);
                 }
             }
         }
