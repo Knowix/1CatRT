@@ -2,16 +2,17 @@
 // CPU-only CTest of the row-owned residual transports: runs the code of comm/nvlink_row_owned.cuh that the GPU
 // kernels run, with 4 ranks x B blocks as threads, shared stage buffers and release / acquire flags, over a chain of
 // calls that alternate the two stage slots as the generation counter does. Checked:
-//   - the owner's rows equal a literal copy of the flat all_reduce arithmetic, bit for bit (FP32, and FP16 with one
-//     rounding), for the row counts of real chunks and for odd ones; rows of others are left untouched;
-//   - the gather moves every byte of every range, with one copy and with three, empty and uneven ranges included;
+//   - the owner's packed rows equal a literal copy of the flat all_reduce arithmetic, bit for bit (FP32, and FP16 with
+//     one rounding), for every step length of the engine and every first row; packed rows outside the range stay;
+//   - the gather writes every row of the range on every card, with one copy and with three, and nothing outside it;
 //   - no word of a stage buffer is written by two ranks in one call, and no write lands outside a sender's room;
-//   - the dealt-out layout of row_owned_layout.h (proposed, not used by the engine) places every row once, keeps groups of
-//     16 together and splits every end of a step evenly;
+//   - the layout places every row once, as row_owned_layout.h says, and splits every end of a step evenly;
+//   - packing a buffer in place by rising blocks (the engine's first split of a step) loses nothing;
 //   - negative controls: another adding order, and one flipped input bit, are found.
 #include "comm/nvlink_row_owned.cuh"
 #include "row_owned_layout.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -81,7 +82,7 @@ struct CpuCtx {
   struct Acc {
     float a[HALF ? 8 : 4];
   };
-  size_t first, step;
+  uint32_t first, step;
   Stage* st;
   int self, block;
   uint32_t gen;
@@ -150,7 +151,7 @@ void run_all(Stage& st, uint32_t gen, F body) {
   for (int r = 0; r < kRoRanks; ++r)
     for (int b = 0; b < kBlocks; ++b)
       t.emplace_back([&, r, b] {
-        CpuCtx<HALF> c{static_cast<size_t>(b), kBlocks, &st, r, b, gen};
+        CpuCtx<HALF> c{static_cast<uint32_t>(b), kBlocks, &st, r, b, gen};
         W16* box[kRoRanks];
         for (int p = 0; p < kRoRanks; ++p) box[p] = st.in[gen & 1u][p].data();
         body(c, box, r);
@@ -202,47 +203,69 @@ W16 flat_sum(const W16* v, bool half, const int* order) {
 
 constexpr int kFlatOrder[4] = {0, 1, 2, 3};
 
+// Rows [first, rows) of a step; `gw` words per group of 16 rows.
 template <bool HALF>
-void scatter_case(Stage& st, uint32_t& gen, size_t rows, size_t slice_rows, size_t row_words, std::mt19937& g) {
-  const size_t total = rows * row_words, slice = slice_rows * row_words, room = 4 * slice;
-  std::vector<W16> x[kRoRanks], y[kRoRanks];
-  for (int r = 0; r < kRoRanks; ++r) y[r] = x[r] = random_words(room, HALF, g);
+void scatter_case(Stage& st, uint32_t& gen, int first, int rows, uint32_t gw, std::mt19937& g) {
+  using namespace ro_layout;
+  const RoRange rg{gw, static_cast<uint32_t>(first / kGroup), static_cast<uint32_t>(rows / kGroup)};
+  const size_t room = static_cast<size_t>(kSlice / kGroup) * gw;
+  std::vector<W16> x[kRoRanks], y[kRoRanks], was[kRoRanks];
+  for (int r = 0; r < kRoRanks; ++r) {
+    x[r] = random_words(static_cast<size_t>(rows / kGroup) * gw, HALF, g);
+    was[r] = y[r] = random_words(room, HALF, g);
+  }
   ++gen;
   run_all<HALF>(st, gen, [&](auto& c, W16* const* box, int r) {
-    ro_scatter_add(c, box, y[r].data(), y[r].data(), slice, total, r);  // in place, as the engine calls it
+    ro_scatter_add(c, box, x[r].data() + static_cast<size_t>(rg.first) * gw, y[r].data(), rg, r);
   });
-  size_t wrong = 0, touched = 0, other_order = 0;
+  size_t wrong = 0, touched = 0, other_order = 0, seen = 0;
   constexpr int swapped[4] = {0, 2, 1, 3};
-  for (int r = 0; r < kRoRanks; ++r)
-    for (size_t i = 0; i < room; ++i) {
-      const bool own = i / slice == static_cast<size_t>(r) && i < total;
-      if (!own) {
-        touched += std::memcmp(&y[r][i], &x[r][i], 16) != 0;
-        continue;
-      }
-      const W16 v[4] = {x[0][i], x[1][i], x[2][i], x[3][i]};
+  std::vector<char> written(room * kRoRanks, 0);
+  for (int group = first / kGroup; group < rows / kGroup; ++group) {
+    const int q = pos_dealt(group * kGroup), r = owner(q);
+    for (size_t i = 0; i < gw; ++i) {
+      const size_t from = static_cast<size_t>(group) * gw + i, to = static_cast<size_t>(q % kSlice / kGroup) * gw + i;
+      const W16 v[4] = {x[0][from], x[1][from], x[2][from], x[3][from]};
       const W16 want = flat_sum(v, HALF, kFlatOrder), alt = flat_sum(v, HALF, swapped);
-      wrong += std::memcmp(&y[r][i], &want, 16) != 0;
-      other_order += std::memcmp(&y[r][i], &alt, 16) != 0;
+      wrong += std::memcmp(&y[r][to], &want, 16) != 0;
+      other_order += std::memcmp(&y[r][to], &alt, 16) != 0;
+      written[static_cast<size_t>(r) * room + to] = 1;
+      ++seen;
     }
-  EXPECT(wrong == 0 && touched == 0, "scatter %s rows %zu slice %zu: %zu wrong words, %zu foreign words changed",
-         HALF ? "fp16" : "fp32", rows, slice_rows, wrong, touched);
-  if (total > 4096)
+  }
+  for (size_t i = 0; i < written.size(); ++i)
+    touched += !written[i] && std::memcmp(&y[i / room][i % room], &was[i / room][i % room], 16) != 0;
+  EXPECT(wrong == 0 && touched == 0, "scatter %s rows %d..%d: %zu wrong words, %zu foreign words changed",
+         HALF ? "fp16" : "fp32", first, rows, wrong, touched);
+  if (seen > 4096)
     EXPECT(other_order > 0, "control: the order 0,2,1,3 was not told apart (%s)", HALF ? "fp16" : "fp32");
 }
 
 template <bool ONCE>
-size_t gather_case(Stage& st, uint32_t& gen, const size_t (&off)[5], bool flip, std::mt19937& g) {
-  const std::vector<W16> truth = random_words(off[4] + 7, false, g);
-  std::vector<W16> b[kRoRanks];
+size_t gather_case(Stage& st, uint32_t& gen, int first, int rows, uint32_t gw, bool flip, std::mt19937& g) {
+  using namespace ro_layout;
+  const RoRange rg{gw, static_cast<uint32_t>(first / kGroup), static_cast<uint32_t>(rows / kGroup)};
+  const size_t base = static_cast<size_t>(rg.first) * gw, end = static_cast<size_t>(rg.end) * gw;
+  const std::vector<W16> truth = random_words(end + 7, false, g);
+  std::vector<W16> packed[kRoRanks], b[kRoRanks];
   for (int r = 0; r < kRoRanks; ++r) {
-    b[r] = random_words(off[4] + 7, false, g);
-    for (size_t i = off[r]; i < off[r + 1]; ++i) b[r][i] = truth[i];
-    for (size_t i = off[4]; i < truth.size(); ++i) b[r][i] = truth[i];  // past the end: must stay
+    packed[r] = random_words(static_cast<size_t>(kSlice / kGroup) * gw, false, g);
+    b[r] = random_words(end + 7, false, g);
+    for (size_t i = 0; i < b[r].size(); ++i)
+      if (i < base || i >= end) b[r][i] = truth[i];  // outside the range: must stay
   }
-  if (flip) b[2][off[2]].w[0] ^= 1u;
+  for (int group = first / kGroup; group < rows / kGroup; ++group) {
+    const int q = pos_dealt(group * kGroup);
+    std::copy_n(truth.begin() + static_cast<long>(group) * gw, gw, packed[owner(q)].begin() + static_cast<long>(q % kSlice / kGroup) * gw);
+  }
+  if (flip) {
+    const int q = pos_dealt(rows - kGroup);
+    packed[owner(q)][static_cast<size_t>(q % kSlice / kGroup) * gw].w[0] ^= 1u;
+  }
   ++gen;
-  run_all<true>(st, gen, [&](auto& c, W16* const* box, int r) { ro_gather<ONCE>(c, box, b[r].data(), ro_ranges(off, r), r); });
+  run_all<true>(st, gen, [&](auto& c, W16* const* box, int r) {
+    ro_gather<ONCE>(c, box, packed[r].data(), b[r].data() + base, rg, r);
+  });
   size_t wrong = 0;
   for (int r = 0; r < kRoRanks; ++r)
     for (size_t i = 0; i < truth.size(); ++i) wrong += std::memcmp(&b[r][i], &truth[i], 16) != 0;
@@ -267,53 +290,52 @@ int main() {
     if (((h >> 10) & 31u) != 31u) conv += float_to_half(half_to_float(static_cast<uint16_t>(h))) != h;
   EXPECT(conv == 0, "half round trip: %d wrong", conv);
 
-  // Slices: all rows covered once, in order.
-  for (size_t rows = 1; rows <= 512; ++rows) {
-    size_t sum = 0;
-    for (int p = 0; p < 4; ++p) sum += ro_len(p, 128, rows);
-    EXPECT(sum == rows, "slices of %zu rows cover %zu", rows, sum);
-  }
-
   {
     using namespace ro_layout;
     std::vector<int> seen(kRows, 0);
-    for (int r = 0; r < kRows; ++r) {
-      const int q = pos_dealt(r);
-      if (q >= 0 && q < kRows) ++seen[static_cast<size_t>(q)];
-      EXPECT(q % kGroup == r % kGroup && pos_dealt(r - r % kGroup) == q - q % kGroup, "row %d leaves its group", r);
-    }
+    for (int r = 0; r < kRows; ++r) ++seen[static_cast<size_t>(pos_dealt(r))];
     for (int q = 0; q < kRows; ++q) EXPECT(seen[static_cast<size_t>(q)] == 1, "packed row %d used %d times", q, seen[static_cast<size_t>(q)]);
     for (int end = kGroup; end <= kRows; end += kGroup)
       for (int first = 0; first < end; first += kGroup) {
-        int n[kRanks] = {};
-        for (int r = first; r < end; ++r) ++n[owner(pos_dealt(r))];
-        int lo = n[0], hi = n[0];
-        for (int v : n) lo = v < lo ? v : lo, hi = v > hi ? v : hi;
-        EXPECT(hi - lo <= kGroup, "rows %d..%d: cards hold %d to %d", first, end, lo, hi);
+        constexpr uint32_t gw = 7;
+        const RoRange rg{gw, static_cast<uint32_t>(first / kGroup), static_cast<uint32_t>(end / kGroup)};
+        uint32_t sum = 0, lo = ~0u;
+        for (int p = 0; p < kRanks; ++p) {
+          const uint32_t n = ro_words(rg, p), w0 = ro_lo(p, rg.first) * gw;
+          sum += n;
+          lo = n < lo ? n : lo;
+          for (uint32_t w = w0; w < w0 + n; ++w) {
+            const int row = first + static_cast<int>(ro_at(rg, p, w) / gw) * kGroup;
+            EXPECT(ro_at(rg, p, w) % gw == w % gw && row < end &&
+                       pos_dealt(row) == p * kSlice + static_cast<int>(w / gw) * kGroup,
+                   "rows %d..%d: packed word %u of card %d", first, end, w, p);
+          }
+        }
+        EXPECT(sum == static_cast<uint32_t>(end - first) / 16u * gw && ro_most(rg) - lo <= gw,
+               "rows %d..%d: %u words, cards hold %u to %u", first, end, sum, lo, ro_most(rg));
       }
+    for (int p = 0; p < kRanks; ++p) {  // row_owned.rs, pack_rows: block 4 i + p to block i, i rising
+      std::vector<int> v(kRows / kGroup);
+      for (int i = 0; i < kRows / kGroup; ++i) v[static_cast<size_t>(i)] = i;
+      for (int i = 0; i < kSlice / kGroup; ++i) v[static_cast<size_t>(i)] = v[static_cast<size_t>(4 * i + p)];
+      for (int i = 0; i < kSlice / kGroup; ++i)
+        EXPECT(v[static_cast<size_t>(i)] == 4 * i + p, "in-place packing, card %d, block %d holds %d", p, i, v[static_cast<size_t>(i)]);
+    }
   }
 
-  // Row counts of real chunks at a narrow row (the full width moves the same indices further), then uneven ones.
-  for (size_t rows : {512u, 496u, 416u, 400u, 385u, 129u}) {
-    scatter_case<false>(st, gen, rows, 128, 24, g);
-    scatter_case<true>(st, gen, rows, 128, 12, g);
-  }
-  scatter_case<false>(st, gen, 512, 128, 1280, g);  // the engine's MoE sum: 5,120 FP32 per row
-  scatter_case<true>(st, gen, 496, 128, 640, g);    // the engine's attention sum: 5,120 FP16 per row
-  scatter_case<false>(st, gen, 7, 2, 5, g);         // empty tail slice
-
-  const size_t cases[][5] = {{0, 81920, 163840, 245760, 327680}, {0, 1280, 2560, 3840, 4960}, {0, 0, 0, 160, 1280},
-                             {0, 0, 0, 0, 1920},                 {0, 5, 5, 9, 9},             {0, 1, 2, 3, 4}};
-  for (const auto& off : cases) {
-    EXPECT(gather_case<true>(st, gen, off, false, g) == 0, "gather, one copy, total %zu", off[4]);
-    EXPECT(gather_case<false>(st, gen, off, false, g) == 0, "gather, three copies, total %zu", off[4]);
-  }
-  EXPECT(gather_case<true>(st, gen, cases[1], true, g) == 4, "control: a flipped bit must reach all four ranks");
-  // A long mixed chain on the two slots.
-  for (int i = 0; i < 40; ++i) {
-    scatter_case<false>(st, gen, 512 - 16 * static_cast<size_t>(i % 8), 128, 4, g);
-    EXPECT(gather_case<true>(st, gen, cases[static_cast<size_t>(i) % 6], false, g) == 0, "chain step %d", i);
-  }
+  // Every step length and first row of the engine, narrow rows (the full width moves the same indices further).
+  for (int rows = 400; rows <= 512; rows += 16)
+    for (int first = 0; first < rows; first += 16) {
+      scatter_case<false>(st, gen, first, rows, 9, g);
+      scatter_case<true>(st, gen, first, rows, 5, g);
+      EXPECT(gather_case<true>(st, gen, first, rows, 5, false, g) == 0, "gather, one copy, rows %d..%d", first, rows);
+      EXPECT(gather_case<false>(st, gen, first, rows, 5, false, g) == 0, "gather, three copies, rows %d..%d", first, rows);
+    }
+  scatter_case<false>(st, gen, 0, 512, 16 * 1280, g);  // the engine's MoE sum: 5,120 FP32 per row
+  scatter_case<true>(st, gen, 112, 496, 16 * 640, g);  // the engine's attention sum: 5,120 FP16 per row
+  EXPECT(gather_case<true>(st, gen, 368, 496, 16 * 1920, false, g) == 0, "gather of a drafter capture");
+  EXPECT(gather_case<true>(st, gen, 0, 496, 40, true, g) == 4, "control: a flipped bit must reach all four ranks");
+  EXPECT(gather_case<false>(st, gen, 480, 496, 40, true, g) == 4, "control: a flipped bit, three copies, one group");
   EXPECT(st.clash == 0 && st.outside == 0, "stage words written twice %ld, outside %ld", st.clash.load(),
          st.outside.load());
   std::printf("test_row_owned_plan: %u calls, %d failures\n", gen, g_fail);

@@ -3,19 +3,21 @@
 // all_reduce. Host-mapped memory only, no card-to-card copies. NOT a CTest: run it only under the lab GPU lock, with the
 // pre-flight and the AER watch.
 //
-// usage: bench_row_owned ROWS ITERS CHECK [ONCE] [NEG] [MAXSEC]
-//   ROWS  385..512 (engine: a multiple of 16)       ITERS rounds; one round = the six calls below on every rank
+// usage: bench_row_owned ROWS ITERS CHECK [ONCE] [NEG] [MAXSEC] [FIRST]
+//   ROWS  400..512, a multiple of 16       ITERS rounds; one round = the six calls below on every rank
 //   CHECK 1 = fresh inputs every round, every result compared byte for byte; 0 = timing only
 //   ONCE  1 = ONECAT_FLAT_ONCE for the flat all_reduce and the gather
 //   NEG   1 = control: rank 1 changes one input byte before the row-owned sum (the compare must see it)
 //   MAXSEC stop after this many seconds (default 60)
-// Calls, rows x 5,120: flat all_reduce FP16 / FP32 (reference), reduce_scatter_rows FP16 / FP32, all_gather_ranges of
-// the FP16 rows, all_gather_ranges of an uneven split (a drafter capture whose rows all belong to two ranks).
+//   FIRST  the row-owned calls take rows [FIRST, ROWS) only, a multiple of 16 (default 0; ONECAT_DSV41_ROW_TAIL)
+// Calls, rows x 5,120: flat all_reduce FP16 / FP32 (reference), reduce_scatter_rows FP16 / FP32, all_gather_rows of
+// the FP16 rows, all_gather_rows of a drafter capture (the last 128 rows, 30,720 bytes each).
 // exit: 0 ok, 2 bad args, 3 CUDA / API error, 4 path not available, 5 wrong data, 7 control not detected, 9 new
 //       uncorrectable AER
 #include "onecat/comm.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "row_owned_layout.h"
 #include "runtime/internal.hpp"
 
 #include <cuda_fp16.h>
@@ -60,7 +62,7 @@ namespace {
 constexpr int W = 4, H = 5120, kSlice = 128, kMaxRows = 512, kCalls = 6;
 constexpr size_t kCapRow = 3u * H * 2u;  // one drafter capture row
 const char* const kName[kCalls] = {"flat all_reduce fp16", "flat all_reduce fp32", "sum own rows fp16",
-                                   "sum own rows fp32",    "gather rows fp16",     "gather uneven capture"};
+                                   "sum own rows fp32",    "gather rows fp16",     "gather capture"};
 
 __host__ __device__ uint32_t mix(uint32_t h) {
   h ^= h >> 16; h *= 0x7feb352du; h ^= h >> 15; h *= 0x846ca68bu; h ^= h >> 16;
@@ -79,6 +81,14 @@ __global__ void gen_k(uint32_t* p, size_t words, bool half, uint32_t s) {
       const float m = static_cast<float>(h & 0xFFFFFFu) * (1.0f / 16777216.0f) - 0.5f;
       p[i] = __float_as_uint(ldexpf(m, static_cast<int>(h >> 28) - 11));
     }
+  }
+}
+// Rows [first, first + rows) of a step, row `first` at src: copies those of card `self` to their packed place in dst.
+__global__ void pack_k(const uint32_t* src, uint32_t* dst, size_t row_words, int first, int rows, int self) {
+  const size_t n = row_words * static_cast<size_t>(rows);
+  for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * 256) {
+    const int q = ro_layout::pos_dealt(first + static_cast<int>(i / row_words));
+    if (ro_layout::owner(q) == self) dst[static_cast<size_t>(q % kSlice) * row_words + i % row_words] = src[i];
   }
 }
 __global__ void diff_k(const uint32_t* a, const uint32_t* b, size_t words, unsigned long long* bad) {
@@ -104,10 +114,12 @@ long uncorrectable() {
 
 int main(int argc, char** argv) {
   auto arg = [&](int i, int d) { return argc > i ? std::atoi(argv[i]) : d; };
-  const int rows = arg(1, 0), iters = arg(2, 0), check = arg(3, 1), once = arg(4, 0), neg = arg(5, 0);
+  const int rows = arg(1, 0), iters = arg(2, 0), check = arg(3, 1), once = arg(4, 0), neg = arg(5, 0),
+            first = arg(7, 0);
   const double maxsec = arg(6, 60);
-  if (rows <= 3 * kSlice || rows > kMaxRows || iters <= 0 || (neg && !check)) {
-    std::fprintf(stderr, "usage: bench_row_owned ROWS(385..512) ITERS CHECK [ONCE] [NEG] [MAXSEC]\n");
+  if (rows <= 3 * kSlice || rows > kMaxRows || rows % 16 || first < 0 || first >= rows || first % 16 || iters <= 0 ||
+      (neg && !check)) {
+    std::fprintf(stderr, "usage: bench_row_owned ROWS(400..512) ITERS CHECK [ONCE] [NEG] [MAXSEC] [FIRST]\n");
     return 2;
   }
   setenv("ONECAT_PREFILL_COMM", "off", 1);
@@ -126,12 +138,6 @@ int main(int argc, char** argv) {
     }
   }
   const size_t n = static_cast<size_t>(rows) * H;
-  int64_t row_off[W + 1], cap_off[W + 1];
-  for (int p = 0; p <= W; ++p) row_off[p] = static_cast<int64_t>(std::min(p * kSlice, rows)) * H * 2;
-  // 128 captured rows, the last of the step: ranks 0 and 1 own none, rank 2 owns `kMaxRows - rows` of them.
-  for (int p = 0; p <= W; ++p)
-    cap_off[p] = static_cast<int64_t>(std::max(0, std::min(p * kSlice, rows) - (rows - kSlice)) * kCapRow);
-
   std::atomic<int> arrived{0};
   std::atomic<bool> stop{false};
   std::atomic<unsigned long long> bad[kCalls] = {};
@@ -142,14 +148,15 @@ int main(int argc, char** argv) {
     OnecatStream ost = nullptr;
     OK(onecat_stream_create(sess[r], 0, &ost));
     cudaStream_t st = reinterpret_cast<OnecatStreamImpl*>(ost)->stream;
-    // [0] input, [1] flat result, [2] row-owned buffer, [3] expected / generated rows
+    // [0] input, [1] flat result or generated rows, [2] row-owned result, [3] expected packed rows
     char* b[4];
-    for (char*& p : b) CK(cudaMalloc(&p, n * 4));
+    for (char*& p : b) CK(cudaMalloc(&p, static_cast<size_t>(kMaxRows) * H * 4));
     unsigned long long* d_bad = nullptr;
     CK(cudaMalloc(&d_bad, 8));
     cudaEvent_t ev[kCalls][2];
     for (auto& e : ev)
       for (cudaEvent_t& x : e) CK(cudaEventCreate(&x));
+    auto words = [](char* p) { return reinterpret_cast<uint32_t*>(p); };
     int gen = 0;
     auto barrier = [&] {
       const int g = ++gen;
@@ -181,30 +188,27 @@ int main(int argc, char** argv) {
         const int c_flat = half ? 0 : 1, c_sum = half ? 2 : 3;
         const uint32_t seed = static_cast<uint32_t>((check ? it : 0) * 16 + r * 2 + half);
         gen_k<<<256, 256, 0, st>>>(reinterpret_cast<uint32_t*>(b[0]), bytes / 4, half, seed);
-        for (int k : {1, 2}) CK(cudaMemcpyAsync(b[k], b[0], bytes, cudaMemcpyDeviceToDevice, st));
-        if (neg && r == 1) CK(cudaMemsetAsync(b[2] + (it % rows) * row + 41, 0x35, 1, st));
+        CK(cudaMemcpyAsync(b[1], b[0], bytes, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemsetAsync(b[2], 0xA5, kSlice * row, st));  // packed rows before FIRST must keep it
+        if (neg && r == 1) CK(cudaMemsetAsync(b[0] + (first + it % (rows - first)) * row + 41, 0x35, 1, st));
         timed(c_flat, [&] { OK(onecat_comm_all_reduce(comm[r], b[1], b[1], n, dt, ost)); });
-        timed(c_sum, [&] { OK(onecat_comm_reduce_scatter_rows(comm[r], b[2], b[2], rows, kSlice, H, dt, ost)); });
+        timed(c_sum, [&] { OK(onecat_comm_reduce_scatter_rows(comm[r], b[0] + first * row, b[2], first, rows, H, dt, ost)); });
         if (check) {
-          const size_t lo = r * kSlice * row, hi = std::min((r + 1) * kSlice, rows) * row;
-          diff(c_sum, b[2] + lo, b[1] + lo, hi - lo);
-          if (!neg) {  // the other rows keep the input
-            diff(c_sum, b[2], b[0], lo);
-            diff(c_sum, b[2] + hi, b[0] + hi, bytes - hi);
-          }
+          CK(cudaMemsetAsync(b[3], 0xA5, kSlice * row, st));
+          pack_k<<<256, 256, 0, st>>>(words(b[1] + first * row), words(b[3]), row / 4, first, rows - first, r);
+          diff(c_sum, b[2], b[3], kSlice * row);
         }
       }
-      // Gathers: every rank knows the whole buffer (seed without the rank), and starts with garbage outside its own part.
+      // Gathers: every rank knows all rows (seed without the rank) and packs its own.
       for (const int call : {4, 5}) {
-        const int64_t* off = call == 4 ? row_off : cap_off;
-        const size_t bytes = static_cast<size_t>(off[W]);
-        gen_k<<<256, 256, 0, st>>>(reinterpret_cast<uint32_t*>(b[3]), bytes / 4, true, 0x40000000u + (check ? it : 0) * 2 + (call & 1));
+        const int from = call == 4 ? first : rows - kSlice;
+        const size_t row = call == 4 ? static_cast<size_t>(H) * 2 : kCapRow, bytes = static_cast<size_t>(rows - from) * row;
+        gen_k<<<256, 256, 0, st>>>(words(b[1]), bytes / 4, true, 0x40000000u + (check ? it : 0) * 2 + (call & 1));
+        CK(cudaMemsetAsync(b[3], 0x5A, kSlice * row, st));
+        pack_k<<<256, 256, 0, st>>>(words(b[1]), words(b[3]), row / 4, from, rows - from, r);
         CK(cudaMemsetAsync(b[2], 0xA5, bytes, st));
-        if (off[r + 1] > off[r])
-          CK(cudaMemcpyAsync(b[2] + off[r], b[3] + off[r], static_cast<size_t>(off[r + 1] - off[r]),
-                             cudaMemcpyDeviceToDevice, st));
-        timed(call, [&] { OK(onecat_comm_all_gather_ranges(comm[r], b[2], off, ost)); });
-        if (check) diff(call, b[2], b[3], bytes);
+        timed(call, [&] { OK(onecat_comm_all_gather_rows(comm[r], b[3], b[2], from, rows, static_cast<int64_t>(row), ost)); });
+        if (check) diff(call, b[2], b[1], bytes);
       }
       CK(cudaStreamSynchronize(st));
       for (int c = 0; c < kCalls; ++c) {
@@ -227,8 +231,8 @@ int main(int argc, char** argv) {
   for (std::thread& t : th) t.join();
 
   const long unc = uncorrectable() - unc0;
-  std::printf("# rows=%d rounds=%d check=%d once=%d neg=%d uncorrectable=+%ld\n#call\twrong_words\tmedian_us_r0..r3\n", rows,
-              done, check, once, neg, unc);
+  std::printf("# rows=%d first=%d rounds=%d check=%d once=%d neg=%d uncorrectable=+%ld\n#call\twrong_words\tmedian_us_r0..r3\n", rows,
+              first, done, check, once, neg, unc);
   unsigned long long wrong_sum = 0, wrong_gather = 0;
   for (int c = 0; c < kCalls; ++c) {
     (c < 4 ? wrong_sum : wrong_gather) += bad[c].load();

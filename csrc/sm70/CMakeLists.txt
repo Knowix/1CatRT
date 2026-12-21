@@ -214,7 +214,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fp16_rows_bits.cu")
 endif()
 
 # Manual programs of ONECAT_DSV41_ROW_OWNED (not CTests: GPU, lab lock + pre-flight). test_row_owned_bits: one GPU,
-# mHC update of all rows against four calls of 128 rows. bench_row_owned, test_row_owned_chain: four GPUs over host memory,
+# mHC update of all rows against four calls of 128 packed rows. bench_row_owned, test_row_owned_chain: four GPUs over host memory,
 # the transports alone and between the flat collectives.
 foreach(row_owned_prog test_row_owned_bits bench_row_owned test_row_owned_chain)
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${row_owned_prog}.cu")

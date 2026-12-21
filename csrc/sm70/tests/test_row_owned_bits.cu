@@ -2,25 +2,21 @@
 // 1CatRT — one GPU, no communicator: do the residual (mHC) update, the Engram gate and the drafter capture give the same
 // bits when four cards each run them on their own 128 rows?
 //
-// Copies of the DeepSeek-V4.1 residual state go through the same call sequence (the calls of layers 0, 1, 2, three
+// Two copies of the DeepSeek-V4.1 residual state go through the same call sequence (the calls of layers 0, 1, 2, three
 // captures, the final norm) with the same random weights and block outputs. Copy A runs each call once on all rows of the
-// step, as today. Every other copy runs it as the four cards do together: four calls of 128 rows. After every call all
-// bytes of the rows that count are compared, in the four-stream state and in every output.
-//   copy "ranges": card p owns rows [128p, 128p + 128), as ONECAT_DSV41_ROW_OWNED does. All rows count.
-//   copy "dealt":  blocks of 16 rows are dealt out to the cards in turn and packed together (row_owned_layout.h; the
-//                  engine does not use this). From block output to block output more rows are left out, in the middle of
-//                  the step too: their block output is NaN from then on, and only the other rows count.
-// Rows past the step's end (496 rows: 16, 400 rows: 112) hold NaN in both. No NaN may reach a row that counts.
+// step, as without ONECAT_DSV41_ROW_OWNED. The other copy runs it as the four cards do together: blocks of 16 rows are dealt
+// out to the cards in turn and packed (row_owned_layout.h), and every call is made four times, on 128 packed rows. After
+// every call all bytes of the rows that count are compared, in the four-stream state and in every output.
+// From block output to block output more rows are left out, in the middle of the step too (ONECAT_DSV41_ROW_TAIL): their
+// block output is NaN from then on, and only the other rows count. Rows past the step's end (496 rows: 16, 400 rows: 112)
+// hold NaN as well. No NaN may reach a row that counts.
 //
-// Four verdict lines: contiguous_rows (update and gate, copy "ranges"), dealt_rows (the same, copy "dealt"), capture (both
-// copies, each named), control. "ranges" is what the engine does, so only its two parts and the control decide exit 0 / 1.
-// Negative controls, run last, for each copy: one changed byte in one row of a block output, and one in the state before
-// a capture. Exactly that row, and exactly its capture entry, must differ.
+// Three verdict lines: rows (update and gate), capture, control. Negative control, run last: one changed byte in one row of a
+// block output, and one in the state before a capture. Exactly that row, and exactly its capture entry, must differ.
 //
 // Manual target: run only under the lab GPU lock with the pre-flight. About 400 MB of GPU memory.
 // Usage: test_row_owned_bits [--device 2] [--reps 20] [--seed N]
-// exit: 0 all pass; 1 contiguous rows, their capture or the control failed; 4 only something of "dealt" failed; 2 bad argument
-//       or API error
+// exit: 0 all pass; 1 a verdict failed; 2 bad argument or API error
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
@@ -141,34 +137,31 @@ __global__ void nan_rows_k(const uint32_t* a, size_t row_words, int rows, uint32
     if ((a[i] & 0x7f800000u) == 0x7f800000u) atomicAdd(count + i / row_words, 1u);
 }
 
-constexpr int kLists = 2, kListRows = 128, kSlots = 3;
+constexpr int kListRows = 128, kSlots = 3;
 using Table = std::array<int, kMaxRows>;
 
 struct Copy {
-  const char* name = "";
   State s;
   Table home{};   // packed row of a step row; its card is home / 128
   Table pos{};    // the same, -1 once the row no longer counts
-  Buf aux[kLists], aux_card[kLists];  // capture in list order; per card [4][128 entries], as it writes them
+  Buf aux;        // capture, in step order
   long bad_calls = 0, bad_captures = 0, left_out = 0, left_out_finite = 0;
   std::vector<int> bad_rows;  // of the last compare
-  bool drops = false;         // rows are left out from block output to block output
 };
 
 struct Test {
   OnecatStream st;
   Weights w;
   State a;
-  Copy c[2];
-  Buf ws, cbuf, kv_a, kv_c, aux_a[kLists];  // scratch; gathered Engram rows [tp][rows][cols], one card's [tp][128][cols]
+  Copy x;
+  Buf ws, cbuf, kv_a, kv_c, aux_a;  // scratch; gathered Engram rows [tp][rows][cols], one card's [tp][128][cols]
   uint32_t* d_bad;
   int *d_pos, *d_list;
-  std::vector<int> list[kLists];  // rising step rows, as the drafter lists them
   int rows = 0, pattern = -1;
   uint32_t seed = 0;
   long calls = 0, captures = 0, nan_words = 0;
   bool quiet = false;
-  int flip_copy = -1, flip_row = -1;
+  int flip_row = -1;
   std::mt19937 drop_rng{7};
 
   const int* table(const Table& t) {
@@ -185,21 +178,19 @@ struct Test {
     CK(cudaMemset(ws.p, 0xFF, ws.row * kMaxRows));
     CK(cudaMemset(cbuf.p, 0xFF, cbuf.row * kMaxRows));
   }
-  // f(state, first row, rows, copy or null, card)
+  // f(state, first row, rows, card or -1)
   template <class F>
   void all_ways(const char* what, F&& f) {
     scratch_nan();
-    f(a, 0, rows, nullptr, 0);
-    for (Copy& x : c) {
-      for (int p = 0; p < kTp; ++p) {
-        scratch_nan();  // every card has its own scratch
-        f(x.s, p * kSlice, kSlice, &x, p);
-      }
+    f(a, 0, rows, -1);
+    for (int p = 0; p < kTp; ++p) {
+      scratch_nan();  // every card has its own scratch
+      f(x.s, p * kSlice, kSlice, p);
     }
     compare(what);
   }
   // One buffer of A against the same buffer of a copy.
-  void diff(Copy& x, const Buf& u, const Buf& v, int n, const Table& t, bool half, std::string& msg) {
+  void diff(const Buf& u, const Buf& v, int n, const Table& t, bool half, std::string& msg) {
     const int* p = table(t);
     CK(cudaMemset(d_bad, 0, (kMaxRows + 1) * 4));
     diff_k<<<512, 256>>>(u.at<uint32_t>(0), v.at<uint32_t>(0), u.row / 4, n, p, half, d_bad, d_bad + kMaxRows);
@@ -214,29 +205,25 @@ struct Test {
     nan_words += h[kMaxRows];
     if (bad) msg += std::string(" ") + u.name + ":" + std::to_string(bad) + " rows";
   }
-  void finish(Copy& x, const char* what, const std::string& msg, bool is_capture) {
+  void finish(const char* what, const std::string& msg, bool is_capture) {
     (is_capture ? x.bad_captures : x.bad_calls) += !msg.empty();
-    if (!msg.empty() && !quiet) std::printf("DIFF layout=%s rows=%d after %s:%s\n", x.name, rows, what, msg.c_str());
+    if (!msg.empty() && !quiet) std::printf("DIFF rows=%d after %s:%s\n", rows, what, msg.c_str());
   }
   void compare(const char* what) {
     ++calls;
-    for (Copy& x : c) {
-      x.bad_rows.clear();
-      std::string msg;
-      for (size_t k = 0; k < a.all().size(); ++k) diff(x, *a.all()[k], *x.s.all()[k], rows, x.pos, a.all()[k] == &a.in, msg);
-      finish(x, what, msg, false);
-    }
+    x.bad_rows.clear();
+    std::string msg;
+    for (size_t k = 0; k < a.all().size(); ++k) diff(*a.all()[k], *x.s.all()[k], rows, x.pos, a.all()[k] == &a.in, msg);
+    finish(what, msg, false);
   }
   // Which rows count from now on. pattern 0 / 1: only the last rows of the step do, 128 fewer per block output, down to
   // 128 / 16 (what a prompt's end needs); 2: any block of 16 may drop out; -1: all rows count.
   void drop_rows(int step) {
-    for (Copy& x : c) {
-      if (!x.drops || pattern < 0) continue;
-      const int keep = std::max(pattern == 0 ? 128 : 16, rows - 128 * step);
-      for (int b = 0; b < rows / 16; ++b) {
-        if (pattern == 2 ? (b != rows / 32 && drop_rng() % 6 == 0) : b * 16 < rows - keep)
-          for (int r = b * 16; r < b * 16 + 16; ++r) x.pos[r] = -1;
-      }
+    if (pattern < 0) return;
+    const int keep = std::max(pattern == 0 ? 128 : 16, rows - 128 * step);
+    for (int b = 0; b < rows / 16; ++b) {
+      if (pattern == 2 ? (b != rows / 32 && drop_rng() % 6 == 0) : b * 16 < rows - keep)
+        for (int r = b * 16; r < b * 16 + 16; ++r) x.pos[r] = -1;
     }
   }
   int step = 0;
@@ -247,46 +234,28 @@ struct Test {
     if (fp32) fill32_k<<<512, 256>>>(out.at<float>(0), n, seed);
     else fill16_k<<<512, 256>>>(out.at<__half>(0), n, seed);
     drop_rows(++step);
-    for (Copy& x : c) {
-      const Buf& o = fp32 ? x.s.out32 : x.s.out16;
-      CK(cudaMemset(o.p, 0xFF, o.row * kMaxRows));
-      scatter(out.p, o.p, out.row, rows, x.pos);
-    }
+    const Buf& o = fp32 ? x.s.out32 : x.s.out16;
+    CK(cudaMemset(o.p, 0xFF, o.row * kMaxRows));
+    scatter(out.p, o.p, out.row, rows, x.pos);
   }
   // The embedding and the state it starts are whole on every card, so a copy takes its rows from A.
   void embed() {
     step = 0;
-    for (Copy& x : c) {
-      x.pos.fill(-1);
-      std::copy(x.home.begin(), x.home.begin() + rows, x.pos.begin());
-    }
+    x.pos.fill(-1);
+    std::copy(x.home.begin(), x.home.begin() + rows, x.pos.begin());
     ++seed;
     fill16_k<<<512, 256>>>(a.out16.at<__half>(0), static_cast<size_t>(kMaxRows) * H, seed);
     OK(onecat_hc_init_fp32(a.out16.p, a.hid.at<float>(0), a.pre_a.at<float>(0), rows, H, st));
-    for (Buf* x : {&a.pre_b, &a.post, &a.comb, &a.in}) CK(cudaMemset(x->p, 0, x->row * rows));
-    for (Copy& x : c) {
-      for (size_t k = 0; k < a.all().size(); ++k) {
-        const Buf &u = *a.all()[k], &v = *x.s.all()[k];
-        CK(cudaMemset(v.p, 0xFF, v.row * kMaxRows));
-        scatter(u.p, v.p, u.row, rows, x.pos);
-      }
+    for (Buf* v : {&a.pre_b, &a.post, &a.comb, &a.in}) CK(cudaMemset(v->p, 0, v->row * rows));
+    for (size_t k = 0; k < a.all().size(); ++k) {
+      const Buf &u = *a.all()[k], &v = *x.s.all()[k];
+      CK(cudaMemset(v.p, 0xFF, v.row * kMaxRows));
+      scatter(u.p, v.p, u.row, rows, x.pos);
     }
-    // The last 128 rows, as for one prompt (512 rows: 384 to 511), and 128 rows spread over the whole step.
-    for (std::vector<int>& l : list) l.clear();
-    for (int i = 0; i < kListRows; ++i) {
-      list[0].push_back(rows - kListRows + i);
-      list[1].push_back(i * rows / kListRows);
-    }
-    for (int l = 0; l < kLists; ++l) {
-      CK(cudaMemset(aux_a[l].p, 0, aux_a[l].row * kListRows));
-      for (Copy& x : c) {
-        CK(cudaMemset(x.aux[l].p, 0, x.aux[l].row * kListRows));
-        CK(cudaMemset(x.aux_card[l].p, 0, x.aux_card[l].row * kTp * kListRows));
-      }
-    }
+    for (const Buf* v : {&aux_a, &x.aux}) CK(cudaMemset(v->p, 0, v->row * kListRows));
   }
   void mixes_collapse() {
-    all_ways("mixes + collapse", [&](State& s, int f, int n, Copy*, int) {
+    all_ways("mixes + collapse", [&](State& s, int f, int n, int) {
       OnecatHcMixesDesc d{};
       d.hidden_fp32 = s.hid.at<float>(f);
       d.fn_weight_fp16 = w.fn;
@@ -320,8 +289,8 @@ struct Test {
   void transition(bool moe) {
     new_block_out(moe);
     // 0x45 as the upper byte is 5 or more; the random values stay below 4.
-    if (flip_row >= 0 && !moe) CK(cudaMemset(c[flip_copy].s.out16.at<char>(c[flip_copy].home[flip_row]) + 2 * 77 + 1, 0x45, 1));
-    all_ways(moe ? "transition fp32" : "transition fp16", [&](State& s, int f, int n, Copy*, int) {
+    if (flip_row >= 0 && !moe) CK(cudaMemset(x.s.out16.at<char>(x.home[flip_row]) + 2 * 77 + 1, 0x45, 1));
+    all_ways(moe ? "transition fp32" : "transition fp16", [&](State& s, int f, int n, int) {
       OnecatHcTransitionDesc d{};
       d.prev_block_out = moe ? s.out32.at<void>(f) : s.out16.at<void>(f);
       d.hidden_inout_fp32 = s.hid.at<float>(f);
@@ -350,7 +319,7 @@ struct Test {
   }
   void expand() {
     new_block_out(true);
-    all_ways("expand", [&](State& s, int f, int n, Copy*, int) {
+    all_ways("expand", [&](State& s, int f, int n, int) {
       OnecatHcCollapseExpandDesc d{};
       d.block_out = s.out32.at<void>(f);
       d.hidden_inout_fp32 = s.hid.at<float>(f);
@@ -367,17 +336,17 @@ struct Test {
   void engram() {
     ++seed;
     fill16_k<<<512, 256>>>(kv_a.at<__half>(0), static_cast<size_t>(kTp) * rows * kCols, seed);
-    all_ways("engram gate", [&](State& s, int f, int n, Copy* x, int card) {
-      if (x) {
+    all_ways("engram gate", [&](State& s, int f, int n, int card) {
+      if (card >= 0) {
         CK(cudaMemset(kv_c.p, 0xFF, kv_c.row * kTp * kSlice));
         Table t;
         t.fill(-1);
         for (int r = 0; r < rows; ++r)
-          if (x->pos[r] >= 0 && ro_layout::owner(x->pos[r]) == card) t[r] = x->pos[r] % kSlice;
+          if (x.pos[r] >= 0 && ro_layout::owner(x.pos[r]) == card) t[r] = x.pos[r] % kSlice;
         for (int k = 0; k < kTp; ++k) scatter(kv_a.at<char>(k * rows), kv_c.at<char>(k * kSlice), kv_a.row, rows, t);
       }
       OnecatNgramGateDesc d{};
-      d.key = x ? kv_c.p : kv_a.p;
+      d.key = card >= 0 ? kv_c.p : kv_a.p;
       d.q_weight_fp32 = w.qw;
       d.k_weight_fp32 = w.kw;
       d.hidden_inout_fp32 = s.hid.at<float>(f);
@@ -389,69 +358,41 @@ struct Test {
       OK(onecat_ngram_embed_gate_fp32(&d, st));
     });
   }
-  // Drafter capture of the state into slot 0, 1 or 2 (the engine: before layers 37, 38, 39). A: one call over the list.
-  // "ranges" makes the engine's calls: the card's part of the rising list, rows counted from the start of the state,
-  // output at its first entry. "dealt": the listed rows a card owns by their packed row, into entries of its own, which
-  // are then put in list order.
+  // Drafter capture of the last 128 rows into slot 0, 1 or 2 (the engine: before layers 37, 38, 39). A: one call over a list
+  // of rows. A card: one call per block of 16 it owns, without a list, straight into the block's place.
   void capture(int slot) {
     ++captures;
-    for (int l = 0; l < kLists; ++l) {
-      CK(cudaMemcpy(d_list, list[l].data(), kListRows * 4, cudaMemcpyHostToDevice));
-      OK(onecat_tensor_aux_capture_fp16(a.hid.at<float>(0), d_list, aux_a[l].p, kListRows, slot, H, st));
-      CK(cudaDeviceSynchronize());
-    }
-    for (Copy& x : c) {
-      x.bad_rows.clear();
-      std::string msg;
-      for (int l = 0; l < kLists; ++l) {
-        for (int p = 0; p < kTp; ++p) {
-          std::vector<int> src, entry;
-          for (int e = 0; e < kListRows; ++e) {
-            const int q = x.home[list[l][e]];
-            if (ro_layout::owner(q) != p) continue;
-            src.push_back(x.drops ? q % kSlice : list[l][e]);
-            entry.push_back(e);
-          }
-          if (src.empty()) continue;
-          CK(cudaMemcpy(d_list, src.data(), src.size() * 4, cudaMemcpyHostToDevice));
-          const int n = static_cast<int>(src.size());
-          if (!x.drops) {
-            OK(onecat_tensor_aux_capture_fp16(x.s.hid.at<float>(0), d_list, x.aux[l].at<void>(entry[0]), n, slot, H, st));
-            CK(cudaDeviceSynchronize());  // d_list is written again
-            continue;
-          }
-          OK(onecat_tensor_aux_capture_fp16(x.s.hid.at<float>(p * kSlice), d_list, x.aux_card[l].at<void>(p * kListRows), n,
-                                            slot, H, st));
-          Table t;
-          t.fill(-1);
-          std::copy(entry.begin(), entry.end(), t.begin());
-          scatter(x.aux_card[l].at<char>(p * kListRows), x.aux[l].p, x.aux[l].row, n, t);
-        }
-        Table t;
-        t.fill(-1);
-        for (int e = 0; e < kListRows; ++e)
-          if (x.pos[list[l][e]] >= 0) t[e] = e;
-        diff(x, aux_a[l], x.aux[l], kListRows, t, true, msg);
-      }
-      finish(x, "capture", msg, true);
-    }
+    const int from = rows - kListRows;
+    std::vector<int> list;
+    for (int r = from; r < rows; ++r) list.push_back(r);
+    CK(cudaMemcpy(d_list, list.data(), kListRows * 4, cudaMemcpyHostToDevice));
+    OK(onecat_tensor_aux_capture_fp16(a.hid.at<float>(0), d_list, aux_a.p, kListRows, slot, H, st));
+    for (int r = from; r < rows; r += ro_layout::kGroup)
+      OK(onecat_tensor_aux_capture_fp16(x.s.hid.at<float>(x.home[r]), nullptr, x.aux.at<void>(r - from), ro_layout::kGroup, slot,
+                                        H, st));
+    x.bad_rows.clear();
+    std::string msg;
+    Table t;
+    t.fill(-1);
+    for (int e = 0; e < kListRows; ++e)
+      if (x.pos[from + e] >= 0) t[e] = e;
+    diff(aux_a, x.aux, kListRows, t, true, msg);
+    finish("capture", msg, true);
   }
   void final_norm() {
-    all_ways("final collapse", [&](State& s, int f, int n, Copy*, int) { collapse(s, s.in, f, n); });
+    all_ways("final collapse", [&](State& s, int f, int n, int) { collapse(s, s.in, f, n); });
   }
   // The rows left out must hold NaN in every word of the state by now: proof that it was there, in the middle of the
   // step, while the other rows were compared.
   void check_left_out() {
-    for (Copy& x : c) {
-      CK(cudaMemset(d_bad, 0, (kMaxRows + 1) * 4));
-      nan_rows_k<<<512, 256>>>(x.s.hid.at<uint32_t>(0), x.s.hid.row / 4, kMaxRows, d_bad);
-      uint32_t h[kMaxRows + 1];
-      CK(cudaMemcpy(h, d_bad, sizeof h, cudaMemcpyDeviceToHost));
-      for (int r = 0; r < rows; ++r) {
-        if (x.pos[r] >= 0) continue;
-        ++x.left_out;
-        x.left_out_finite += h[x.home[r]] != x.s.hid.row / 4;
-      }
+    CK(cudaMemset(d_bad, 0, (kMaxRows + 1) * 4));
+    nan_rows_k<<<512, 256>>>(x.s.hid.at<uint32_t>(0), x.s.hid.row / 4, kMaxRows, d_bad);
+    uint32_t h[kMaxRows + 1];
+    CK(cudaMemcpy(h, d_bad, sizeof h, cudaMemcpyDeviceToHost));
+    for (int r = 0; r < rows; ++r) {
+      if (x.pos[r] >= 0) continue;
+      ++x.left_out;
+      x.left_out_finite += h[x.home[r]] != x.s.hid.row / 4;
     }
   }
 
@@ -473,36 +414,32 @@ struct Test {
     check_left_out();
   }
 
-  // One changed byte must show in its own row only, in copy k and not in the other.
-  bool control(int k) {
+  // One changed byte must show in its own row only.
+  bool control() {
     rows = 496;
     pattern = -1;
     quiet = true;
     constexpr int row = 400, entry = row - (496 - kListRows);
     embed();
     mixes_collapse();
-    flip_copy = k;
     flip_row = row;
     transition(false);
     flip_row = -1;
-    auto only = [&](const std::vector<int>& v, int r) {
-      return !v.empty() && std::all_of(v.begin(), v.end(), [&](int x) { return x == r; });
+    auto only = [&](int r) {
+      return !x.bad_rows.empty() && std::all_of(x.bad_rows.begin(), x.bad_rows.end(), [&](int v) { return v == r; });
     };
-    const bool in_state = only(c[k].bad_rows, row) && c[1 - k].bad_rows.empty();
-    const size_t n_state = c[k].bad_rows.size();
+    const bool in_state = only(row);
+    const size_t n_state = x.bad_rows.size();
     embed();
     capture(0);
-    const bool clean = c[0].bad_rows.empty() && c[1].bad_rows.empty();
-    CK(cudaMemset(c[k].s.hid.at<char>(c[k].home[row]) + 4 * 77 + 3, 0x45, 1));  // 2,048 or more
+    const bool clean = x.bad_rows.empty();
+    CK(cudaMemset(x.s.hid.at<char>(x.home[row]) + 4 * 77 + 3, 0x45, 1));  // 2,048 or more
     capture(1);
-    // Row 400 is not in the spread list (it holds i * 496 / 128), so only the first list may differ.
-    const bool in_capture = only(c[k].bad_rows, entry) && c[1 - k].bad_rows.empty();
-    const bool ok = in_state && clean && in_capture;
-    std::printf("control layout=%s: changed byte in row %d -> %zu differing (buffer, row) pairs, all in row %d: %s; before "
-                "the capture -> %zu differing entries, all entry %d: %s\n",
-                c[k].name, row, n_state, row, in_state ? "yes" : "NO", c[k].bad_rows.size(), entry,
-                clean && in_capture ? "yes" : "NO");
-    return ok;
+    const bool in_capture = clean && only(entry);
+    std::printf("control: changed byte in row %d -> %zu differing (buffer, row) pairs, all in row %d: %s; before the capture -> "
+                "%zu differing entries, all entry %d: %s\n",
+                row, n_state, row, in_state ? "yes" : "NO", x.bad_rows.size(), entry, in_capture ? "yes" : "NO");
+    return in_state && in_capture;
   }
 };
 
@@ -557,51 +494,34 @@ int main(int argc, char** argv) {
   CK(cudaMalloc(&t.d_bad, (kMaxRows + 1) * 4));
   CK(cudaMalloc(&t.d_pos, sizeof(Table)));
   CK(cudaMalloc(&t.d_list, kListRows * 4));
-  const char* const aux_name[kLists] = {"capture_last", "capture_spread"};
   constexpr size_t aux_row = static_cast<size_t>(kSlots) * H * 2;
-  for (int l = 0; l < kLists; ++l) t.aux_a[l].alloc(aux_name[l], aux_row, kListRows);
-  t.c[0].name = "ranges";
-  t.c[1].name = "dealt";
-  t.c[1].drops = true;
-  for (int k = 0; k < 2; ++k) {
-    Copy& x = t.c[k];
-    x.s.alloc();
-    for (int r = 0; r < kMaxRows; ++r) x.home[r] = k == 0 ? ro_layout::pos_ranges(r) : ro_layout::pos_dealt(r);
-    for (int l = 0; l < kLists; ++l) {
-      x.aux[l].alloc(aux_name[l], aux_row, kListRows);
-      x.aux_card[l].alloc(aux_name[l], aux_row, kTp * kListRows);
-    }
-  }
+  t.aux_a.alloc("capture", aux_row, kListRows);
+  t.x.aux.alloc("capture", aux_row, kListRows);
+  t.x.s.alloc();
+  for (int r = 0; r < kMaxRows; ++r) t.x.home[r] = ro_layout::pos_dealt(r);
 
-  bool rows_ok[2] = {true, true}, capture_ok[2] = {true, true}, control_ok[2];
+  bool rows_ok = true, capture_ok = true;
   for (int rows = 400; rows <= 512; rows += 16) {
+    Copy& x = t.x;
     t.rows = rows;
     t.calls = t.captures = t.nan_words = 0;
-    for (Copy& x : t.c) x.bad_calls = x.bad_captures = x.left_out = x.left_out_finite = 0;
+    x.bad_calls = x.bad_captures = x.left_out = x.left_out_finite = 0;
     for (int r = 0; r < reps; ++r) {
       t.pattern = r % 3;
       t.sequence();
     }
-    for (int k = 0; k < 2; ++k) {
-      const Copy& x = t.c[k];
-      // "dealt" must really have left rows out; else the case did not test what it says.
-      const bool valid = t.nan_words == 0 && x.left_out_finite == 0 && (k == 0 || x.left_out > 0);
-      const bool ok = valid && x.bad_calls == 0, cap = valid && x.bad_captures == 0;
-      std::printf("rows=%d layout=%s compares=%ld differing=%ld captures=%ld differing=%ld rows_left_out=%ld of_them_not_nan=%ld "
-                  "non_finite_reference=%ld %s\n", rows, x.name, t.calls, x.bad_calls, t.captures, x.bad_captures, x.left_out,
-                  x.left_out_finite, t.nan_words, ok && cap ? "ok" : "WRONG");
-      rows_ok[k] = rows_ok[k] && ok;
-      capture_ok[k] = capture_ok[k] && cap;
-    }
+    // Rows must really have been left out; else the case did not test what it says.
+    const bool valid = t.nan_words == 0 && x.left_out_finite == 0 && x.left_out > 0;
+    const bool ok = valid && x.bad_calls == 0, cap = valid && x.bad_captures == 0;
+    std::printf("rows=%d compares=%ld differing=%ld captures=%ld differing=%ld rows_left_out=%ld of_them_not_nan=%ld "
+                "non_finite_reference=%ld %s\n", rows, t.calls, x.bad_calls, t.captures, x.bad_captures, x.left_out,
+                x.left_out_finite, t.nan_words, ok && cap ? "ok" : "WRONG");
+    rows_ok = rows_ok && ok;
+    capture_ok = capture_ok && cap;
   }
-  for (int k = 0; k < 2; ++k) control_ok[k] = t.control(k);
+  const bool control_ok = t.control();
   auto word = [](bool b) { return b ? "PASS" : "FAIL"; };
-  std::printf("verdict contiguous_rows: %s\nverdict dealt_rows: %s\n", word(rows_ok[0]), word(rows_ok[1]));
-  std::printf("verdict capture: %s (contiguous %s, dealt %s)\n", word(capture_ok[0] && capture_ok[1]), word(capture_ok[0]),
-              word(capture_ok[1]));
-  std::printf("verdict control: %s (contiguous %s, dealt %s)\n", word(control_ok[0] && control_ok[1]), word(control_ok[0]),
-              word(control_ok[1]));
-  const bool engine_ok = rows_ok[0] && capture_ok[0] && control_ok[0];
+  std::printf("verdict rows: %s\nverdict capture: %s\nverdict control: %s\n", word(rows_ok), word(capture_ok), word(control_ok));
   onecat_session_destroy(sess);
-  return !engine_ok ? 1 : rows_ok[1] && capture_ok[1] && control_ok[1] ? 0 : 4;
+  return rows_ok && capture_ok && control_ok ? 0 : 1;
 }

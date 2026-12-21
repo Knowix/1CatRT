@@ -5,16 +5,17 @@
 // the lab GPU lock, with the pre-flight and the AER watch.
 //
 // usage: test_row_owned_chain ROUNDS ONCE [NEG] [MAXSEC]
-//   ROUNDS one round = 101 calls launched back to back, no host wait between them: every ordered pair of the ten kinds
-//          below once, plus one call, so the next round starts on the other stage slot. The row count goes through
-//          512, 496, ..., 400. In odd rounds a random card is held up before some of the calls.
+//   ROUNDS one round = 122 calls launched back to back, no host wait between them: every ordered pair of the eleven kinds
+//          below once, plus one call, so the next round starts on the other stage slot (133 generations: the large
+//          all_gather takes two). The row count goes through 512, 496, ..., 400. Half of the row-owned calls leave out rows at
+//          the start of the step. In odd rounds a random card is held up before some of the calls.
 //   ONCE   1 = ONECAT_FLAT_ONCE for the flat sums and all gathers
 //   NEG    1 = control, one round: rank 1 changes one input byte of one reduce_scatter_rows and of one
-//          all_gather_ranges. Exactly those two calls must be reported.
+//          all_gather_rows (no rows left out). Exactly those two calls must be reported.
 //   MAXSEC stop after the round that passes this time (default 60)
 // Checks, after the round, all bytes: every call against values computed on the card from the four generated inputs
 // (sums: 0 + r0 + r1 + r2 + r3 in FP32; FP16: r0 unpacked, the others added, one rounding); and each reduce_scatter_rows
-// also directly against the all_reduce with the same inputs. Rows a card does not own must keep their input.
+// also directly against the all_reduce with the same inputs. Bytes outside a call's rows must keep their fill value.
 // The generation counter is copied after every call: the run fails if a kind, or a pair, did not meet both stage slots.
 // exit: 0 ok, 2 bad args, 3 CUDA / API error, 4 path not available, 5 wrong data, 6 pairs not covered, 7 control not as
 //       expected, 9 new uncorrectable AER
@@ -22,6 +23,7 @@
 #include "onecat/comm.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+#include "row_owned_layout.h"
 #include "runtime/internal.hpp"
 
 #include <cuda_fp16.h>
@@ -66,15 +68,15 @@ namespace {
 
 constexpr int W = 4, H = 5120, kSlice = 128, kMaxRows = 512;
 constexpr size_t kCapRow = 3u * H * 2u;  // one drafter capture row
-enum Kind { kSum16, kSum32, kSmallSum, kGather, kSmallGather, kA2a, kOwn16, kOwn32, kRows, kCapture, kKinds };
+enum Kind { kSum16, kSum32, kSmallSum, kGather, kSmallGather, kBigGather, kA2a, kOwn16, kOwn32, kRows, kCapture, kKinds };
 const char* const kName[kKinds] = {"all_reduce fp16", "all_reduce fp32", "all_reduce small", "all_gather 1 MB",
-                                   "all_gather 25,600 B", "all_to_all 1,638,400 B", "reduce_scatter_rows fp16",
-                                   "reduce_scatter_rows fp32", "all_gather_ranges rows", "all_gather_ranges capture"};
-constexpr size_t kGatherBytes = 1u << 20, kSmallBytes = 25600, kA2aBytes = 1638400;
+                                   "all_gather 25,600 B", "all_gather 6,553,600 B", "all_to_all 1,638,400 B", "reduce_scatter_rows fp16",
+                                   "reduce_scatter_rows fp32", "all_gather_rows block_in", "all_gather_rows capture"};
+constexpr size_t kGatherBytes = 1u << 20, kSmallBytes = 25600, kBigBytes = 6553600, kA2aBytes = 1638400;
 constexpr int kCalls = kKinds * kKinds + 1;
 
 // An order in which every ordered pair of kinds (a kind after itself included) comes exactly once: an Euler circuit over
-// the ten kinds. The first call is repeated at the end, so one more call shifts the stage slots of the next round.
+// the kinds. The first call is repeated at the end, so one more call shifts the stage slots of the next round.
 std::vector<int> pair_order(uint32_t seed) {
   std::mt19937 g(seed);
   std::array<std::vector<int>, kKinds> next;
@@ -103,8 +105,10 @@ __host__ __device__ uint32_t mix(uint32_t h) {
 }
 __host__ __device__ uint32_t seed_of(uint32_t base, int from, int to) { return mix(base * 64u + static_cast<uint32_t>(from * 4 + to) + 0x51u); }
 // Word i of an input. type 0: any bytes, 1: two FP16 below 4,096, 2: one FP32, 3: a small whole number as FP32 (its sums are
-// exact in any order: the small all_reduce adds in another order).
+// exact in any order: the small all_reduce adds in another order), 4: the fill value.
+constexpr uint32_t kFill = 0xA5A5A5A5u;
 __device__ uint32_t word(size_t i, uint32_t s, int type) {
+  if (type == 4) return kFill;
   uint32_t h = mix(static_cast<uint32_t>(i) * 0x9E3779B1u ^ s);
   if (type == 1) {
     if (((h >> 10) & 31u) > 25u) h &= 0xFFFFE3FFu;
@@ -146,9 +150,33 @@ __global__ void check_k(const uint32_t* p, size_t first, size_t words, uint32_t 
   for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < words; i += static_cast<size_t>(gridDim.x) * 256)
     if (p[i] != (sum ? sum_word(first + i, s, type) : word(first + i, s, type))) atomicAdd(bad, 1ull);
 }
-__global__ void diff_k(const uint32_t* a, const uint32_t* b, size_t words, unsigned long long* bad) {
-  for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < words; i += static_cast<size_t>(gridDim.x) * 256)
-    if (a[i] != b[i]) atomicAdd(bad, 1ull);
+// Packed rows of card `self` (row_owned_layout.h). Word i belongs to the step's word own_word(i), or to none (-1) when its
+// row is not in [first, rows).
+struct Own {
+  size_t row_words;
+  int first, rows, self;
+};
+__device__ long long own_word(size_t i, const Own& o) {
+  const int q = static_cast<int>(i / o.row_words), row = (q / 16 * W + o.self) * 16 + q % 16;
+  if (row < o.first || row >= o.rows || ro_layout::pos_dealt(row) != o.self * kSlice + q) return -1;
+  return static_cast<long long>(static_cast<size_t>(row) * o.row_words + i % o.row_words);
+}
+__global__ void gen_own_k(uint32_t* p, Own o, uint32_t s) {
+  const size_t n = kSlice * o.row_words;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * 256) {
+    const long long w = own_word(i, o);
+    p[i] = w < 0 ? 0x5A5A5A5Au : word(static_cast<size_t>(w), s, 0);
+  }
+}
+// Packed sums against the computed value and against `whole`, the all_reduce of the same inputs.
+__global__ void check_own_k(const uint32_t* p, const uint32_t* whole, Own o, uint32_t s, int type, unsigned long long* bad,
+                            unsigned long long* bad_pair) {
+  const size_t n = kSlice * o.row_words;
+  for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < n; i += static_cast<size_t>(gridDim.x) * 256) {
+    const long long w = own_word(i, o);
+    if (p[i] != (w < 0 ? kFill : sum_word(static_cast<size_t>(w), s, type))) atomicAdd(bad, 1ull);
+    if (w >= 0 && p[i] != whole[w]) atomicAdd(bad_pair, 1ull);
+  }
 }
 __global__ void flip_k(uint8_t* p) { *p ^= 0x40u; }
 __global__ void hold_k(int us) {
@@ -175,8 +203,13 @@ long uncorrectable() {
 struct Call {
   int kind;
   uint32_t base;       // seed of its inputs
-  size_t in, out;      // byte offsets in the rank's pool; in == out for the calls in place
+  size_t in, out;      // byte offsets in the rank's pool; the flat sums work in place in `out`
 };
+// First row of a row-owned call: 0 in half of the cases, else any multiple of 16 below `rows`. The same on every rank.
+int first_row(int round, int call, int rows) {
+  const uint32_t x = mix(static_cast<uint32_t>(round) * 1024u + static_cast<uint32_t>(call) + 7u);
+  return (x & 1u) ? 0 : static_cast<int>((x >> 8) % static_cast<uint32_t>(rows / 16)) * 16;
+}
 size_t align(size_t n) { return (n + 4095) / 4096 * 4096; }
 }  // namespace
 
@@ -215,13 +248,17 @@ int main(int argc, char** argv) {
     const int k = order[static_cast<size_t>(i)];
     size_t in = 0, out = 0;
     switch (k) {
-      case kSum16: case kOwn16: case kRows: out = n16; break;
-      case kSum32: case kOwn32: out = n32; break;
+      case kSum16: out = n16; break;
+      case kSum32: out = n32; break;
+      case kOwn16: in = n16; out = n16 / W; break;
+      case kOwn32: in = n32; out = n32 / W; break;
+      case kRows: in = n16 / W; out = n16; break;
+      case kBigGather: in = kBigBytes; out = W * kBigBytes; break;
       case kSmallSum: out = H * 4; break;
       case kGather: in = kGatherBytes; out = W * kGatherBytes; break;
       case kSmallGather: in = kSmallBytes; out = W * kSmallBytes; break;
       case kA2a: in = out = W * kA2aBytes; break;
-      default: out = kSlice * kCapRow; break;
+      default: in = out = kSlice * kCapRow; break;
     }
     Call c{k, static_cast<uint32_t>(i), pool, pool + align(in)};
     pool = c.out + align(out);
@@ -261,7 +298,8 @@ int main(int argc, char** argv) {
     cudaFuncAttributes attr{};
     CK(cudaFuncGetAttributes(&attr, gen_k));
     CK(cudaFuncGetAttributes(&attr, check_k));
-    CK(cudaFuncGetAttributes(&attr, diff_k));
+    CK(cudaFuncGetAttributes(&attr, gen_own_k));
+    CK(cudaFuncGetAttributes(&attr, check_own_k));
     CK(cudaFuncGetAttributes(&attr, hold_k));
     CK(cudaFuncGetAttributes(&attr, flip_k));
     int gen = 0;
@@ -276,11 +314,12 @@ int main(int argc, char** argv) {
     for (int round = 0; round < rounds; ++round) {
       const int rows = kMaxRows - 16 * (round % 8);
       const size_t b16 = static_cast<size_t>(rows) * H * 2, b32 = b16 * 2;
-      int64_t row_off[W + 1], cap_off[W + 1];
-      for (int p = 0; p <= W; ++p) {
-        row_off[p] = static_cast<int64_t>(std::min(p * kSlice, rows)) * H * 2;
-        cap_off[p] = static_cast<int64_t>(std::max(0, std::min(p * kSlice, rows) - (rows - kSlice)) * kCapRow);
-      }
+      // The rows of a row-owned call; a capture is the last 128 rows.
+      auto own_of = [&](const Call& c) -> Own {
+        const int first = c.kind == kCapture ? rows - kSlice : neg ? 0 : first_row(round, static_cast<int>(&c - calls.data()), rows);
+        return {(c.kind == kCapture ? kCapRow : static_cast<size_t>(H) * (c.kind == kOwn32 ? 4 : 2)) / 4, first, rows, r};
+      };
+      auto gather_bytes = [](int kind) { return kind == kGather ? kGatherBytes : kind == kBigGather ? kBigBytes : kSmallBytes; };
       auto seed = [&](const Call& c, int from, int to) { return seed_of(c.base + static_cast<uint32_t>(round) * 128u, from, to); };
       for (int i = 0; i < kCalls; ++i) {
         const Call& c = calls[static_cast<size_t>(i)];
@@ -289,11 +328,15 @@ int main(int argc, char** argv) {
           if (bytes) gen_k<<<256, 256, 0, st>>>(words(p), first, bytes / 4, s, type);
         };
         switch (c.kind) {
-          case kSum16: case kOwn16: gen_words(out, 0, b16, seed(c, r, 0), 1); break;
-          case kSum32: case kOwn32: gen_words(out, 0, b32, seed(c, r, 0), 2); break;
+          case kSum16: gen_words(out, 0, b16, seed(c, r, 0), 1); break;
+          case kSum32: gen_words(out, 0, b32, seed(c, r, 0), 2); break;
+          case kOwn16: case kOwn32:
+            CK(cudaMemsetAsync(out, 0xA5, (c.kind == kOwn16 ? n16 : n32) / W, st));
+            gen_words(in, 0, c.kind == kOwn16 ? b16 : b32, seed(c, r, 0), c.kind == kOwn16 ? 1 : 2);
+            break;
           case kSmallSum: gen_words(out, 0, H * 4, seed(c, r, 0), 3); break;
-          case kGather: case kSmallGather: {
-            const size_t n = c.kind == kGather ? kGatherBytes : kSmallBytes;
+          case kGather: case kSmallGather: case kBigGather: {
+            const size_t n = gather_bytes(c.kind);
             CK(cudaMemsetAsync(out, 0xA5, W * n, st));
             gen_words(in, 0, n, seed(c, r, 0), 0);
             break;
@@ -302,15 +345,16 @@ int main(int argc, char** argv) {
             CK(cudaMemsetAsync(out, 0xA5, W * kA2aBytes, st));
             for (int p = 0; p < W; ++p) gen_words(in + static_cast<size_t>(p) * kA2aBytes, 0, kA2aBytes, seed(c, r, p), 0);
             break;
-          default: {  // ranges: every rank fills its own part of one common buffer
-            const int64_t* off = c.kind == kRows ? row_off : cap_off;
-            CK(cudaMemsetAsync(out, 0xA5, static_cast<size_t>(off[W]), st));
-            gen_words(out + off[r], static_cast<size_t>(off[r]) / 4, static_cast<size_t>(off[r + 1] - off[r]), seed(c, 0, 0), 0);
+          default: {  // every rank packs its rows of one common buffer
+            const Own o = own_of(c);
+            CK(cudaMemsetAsync(out, 0xA5, c.kind == kRows ? n16 : kSlice * kCapRow, st));
+            gen_own_k<<<256, 256, 0, st>>>(words(in), o, seed(c, 0, 0));
           }
         }
-        if (neg && r == 1 && (i == neg_sum || i == neg_rows))  // row 300 of the sum (card 2 owns it); row 129 of the gather
-          flip_k<<<1, 1, 0, st>>>(reinterpret_cast<uint8_t*>(out) + (i == neg_sum ? static_cast<size_t>(300) * H * 4 + 43
-                                                                                   : static_cast<size_t>(129) * H * 2 + 41));
+        // Row 300 of the sum (card 2 owns it), packed row 1 = step row 17 of the gather.
+        if (neg && r == 1 && (i == neg_sum || i == neg_rows))
+          flip_k<<<1, 1, 0, st>>>(reinterpret_cast<uint8_t*>(in) + (i == neg_sum ? static_cast<size_t>(300) * H * 4 + 43
+                                                                                  : static_cast<size_t>(1) * H * 2 + 41));
       }
       CK(cudaMemcpyAsync(d_gen, counter, 4, cudaMemcpyDeviceToDevice, st));
       CK(cudaStreamSynchronize(st));
@@ -330,10 +374,19 @@ int main(int argc, char** argv) {
           case kGather: OK(onecat_comm_all_gather(comm[r], in, out, kGatherBytes, ONECAT_DTYPE_UINT8, ost)); break;
           case kSmallGather: OK(onecat_comm_all_gather(comm[r], in, out, kSmallBytes, ONECAT_DTYPE_UINT8, ost)); break;
           case kA2a: OK(onecat_comm_all_to_all(comm[r], in, out, kA2aBytes / 2, ONECAT_DTYPE_FP16, ost)); break;
-          case kOwn16: OK(onecat_comm_reduce_scatter_rows(comm[r], out, out, rows, kSlice, H, ONECAT_DTYPE_FP16, ost)); break;
-          case kOwn32: OK(onecat_comm_reduce_scatter_rows(comm[r], out, out, rows, kSlice, H, ONECAT_DTYPE_FP32, ost)); break;
-          case kRows: OK(onecat_comm_all_gather_ranges(comm[r], out, row_off, ost)); break;
-          default: OK(onecat_comm_all_gather_ranges(comm[r], out, cap_off, ost)); break;
+          case kBigGather: OK(onecat_comm_all_gather(comm[r], in, out, kBigBytes, ONECAT_DTYPE_UINT8, ost)); break;
+          case kOwn16: case kOwn32: {
+            const Own o = own_of(c);
+            const char* from = in + static_cast<size_t>(o.first) * o.row_words * 4;
+            const OnecatDtype dt = c.kind == kOwn16 ? ONECAT_DTYPE_FP16 : ONECAT_DTYPE_FP32;
+            OK(onecat_comm_reduce_scatter_rows(comm[r], from, out, o.first, rows, H, dt, ost));
+            break;
+          }
+          default: {  // block_in rows go to their place in the step, captured rows to the start of the buffer
+            const Own o = own_of(c);
+            char* to = out + (c.kind == kRows ? static_cast<size_t>(o.first) * o.row_words * 4 : 0);
+            OK(onecat_comm_all_gather_rows(comm[r], in, to, o.first, rows, static_cast<int64_t>(o.row_words) * 4, ost));
+          }
         }
         CK(cudaMemcpyAsync(d_gen + i + 1, counter, 4, cudaMemcpyDeviceToDevice, st));
       }
@@ -351,8 +404,8 @@ int main(int argc, char** argv) {
           case kSum16: check(out, 0, b16, sums, 1, true); break;
           case kSum32: check(out, 0, b32, sums, 2, true); break;
           case kSmallSum: check(out, 0, H * 4, sums, 3, true); break;
-          case kGather: case kSmallGather: {
-            const size_t n = c.kind == kGather ? kGatherBytes : kSmallBytes;
+          case kGather: case kSmallGather: case kBigGather: {
+            const size_t n = gather_bytes(c.kind);
             for (int p = 0; p < W; ++p) check(out + static_cast<size_t>(p) * n, 0, n, seed(c, p, 0), 0, false);
             break;
           }
@@ -360,19 +413,20 @@ int main(int argc, char** argv) {
             for (int p = 0; p < W; ++p) check(out + static_cast<size_t>(p) * kA2aBytes, 0, kA2aBytes, seed(c, p, r), 0, false);
             break;
           case kOwn16: case kOwn32: {
-            const int type = c.kind == kOwn16 ? 1 : 2;
-            const size_t row = static_cast<size_t>(H) * (type == 1 ? 2 : 4), end = static_cast<size_t>(rows) * row;
-            const size_t lo = static_cast<size_t>(r * kSlice) * row, hi = static_cast<size_t>(std::min((r + 1) * kSlice, rows)) * row;
-            check(out + lo, lo / 4, hi - lo, sums, type, true);
-            if (!neg) {  // the other rows keep the input
-              check(out, 0, lo, seed(c, r, 0), type, false);
-              check(out + hi, hi / 4, end - hi, seed(c, r, 0), type, false);
-            }
             const char* whole = m + calls[static_cast<size_t>(partner[static_cast<size_t>(i)])].out;
-            diff_k<<<256, 256, 0, st>>>(words(out + lo), reinterpret_cast<const uint32_t*>(whole + lo), (hi - lo) / 4, d_bad + kCalls + i);
+            check_own_k<<<256, 256, 0, st>>>(words(out), reinterpret_cast<const uint32_t*>(whole), own_of(c), sums,
+                                             c.kind == kOwn16 ? 1 : 2, d_bad + i, d_bad + kCalls + i);
             break;
           }
-          default: check(out, 0, static_cast<size_t>((c.kind == kRows ? row_off : cap_off)[W]), seed(c, 0, 0), 0, false);
+          case kRows: {
+            const Own o = own_of(c);
+            const size_t row = o.row_words * 4, lo = static_cast<size_t>(o.first) * row, hi = static_cast<size_t>(rows) * row;
+            check(out + lo, lo / 4, hi - lo, seed(c, 0, 0), 0, false);
+            check(out, 0, lo, 0, 4, false);
+            check(out + hi, 0, n16 - hi, 0, 4, false);
+            break;
+          }
+          default: check(out, static_cast<size_t>(rows - kSlice) * kCapRow / 4, kSlice * kCapRow, seed(c, 0, 0), 0, false);
         }
       }
       std::vector<unsigned long long> h(2 * kCalls);

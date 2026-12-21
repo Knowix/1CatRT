@@ -11,7 +11,7 @@ use onecat_ops::mla as ops_mla;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr,
-    OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
+    OnecatHcCollapseExpandDesc, OnecatMlaDcpInt8AttnDesc, OnecatStream, Session,
 };
 use onecat_plan::AccelerationProfile;
 
@@ -22,7 +22,7 @@ use crate::{
 
 use super::DeepseekV41Rank;
 use super::engram_host::order::l1_first;
-use super::row_owned::RowSpan;
+use super::row_owned::RowSplit;
 use super::types::DSV41_IMAGE_TOKEN_ID;
 
 impl DeepseekV41Rank {
@@ -32,7 +32,7 @@ impl DeepseekV41Rank {
         sess: &Session,
         comm: Option<&Comm>,
         num_tokens: i32,
-        held: Option<RowSpan>,
+        held: Option<RowSplit>,
         logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
@@ -41,9 +41,8 @@ impl DeepseekV41Rank {
         {
             return Ok(ptr::null());
         }
-        let span = held.unwrap_or(RowSpan::all(num_tokens));
-        self.collapse_rows(self.final_norm, &self.d_block_out_fp16, span, stream)?;
-        self.gather_held_rows(comm, &self.d_block_out_fp16, held, num_tokens, stream)?;
+        let out = &self.d_block_out_fp16;
+        self.collapse_into(comm, held, self.final_norm, out, num_tokens, stream)?;
 
         if self.lm_head.is_sharded() || self.rank == 0 {
             let (lm_input, logit_rows) = self.lm_head.select_lm_input(
@@ -189,19 +188,18 @@ impl DeepseekV41Rank {
 
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
         let mut attn_mhc_precomputed = false;
-        // ONECAT_DSV41_ROW_OWNED: `own` = this rank's rows on a step that splits the residual, `held` = the rows whose
-        // residual state is valid here (None = all, as in every other step). See row_owned.rs.
+        // ONECAT_DSV41_ROW_OWNED: `split` = this step splits the residual update, `held` = the residual state is already
+        // packed to this rank's rows (None = all rows, as in every other step). See row_owned.rs.
         let full_range =
             run_ingress && single_stage && start_li == 0 && end_li >= self.layers.len();
-        let own = self.row_owned_step(comm, &dims, full_range)?;
-        let mut held: Option<RowSpan> = None;
+        let split = self.row_owned_step(comm, &dims, full_range)?;
+        let mut held: Option<RowSplit> = None;
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
         let slice_end = end_li.min(num_layers);
         let slice_start = start_li.min(slice_end);
         for li in slice_start..slice_end {
             let layer = &self.layers[li];
-            let span = held.unwrap_or(RowSpan::all(num_tokens));
             if pacer.before_layer(li)? {
                 for ch in &self.engram_channels {
                     if let Ok(mut guard) = ch.pending.lock() {
@@ -232,9 +230,14 @@ impl DeepseekV41Rank {
 
             // ---- Pre-Attention Delayed mHC: mixes -> (d_pre_b, d_post, d_comb), collapse(d_pre_a) ----
             if !attn_mhc_precomputed {
-                self.run_mhc_mixes(&layer.hc_attn, &self.d_pre_b, span, stream)?;
-                self.collapse_rows(layer.attn_norm, &self.d_block_in, span, stream)?;
-                self.gather_held_rows(comm, &self.d_block_in, held, num_tokens, stream)?;
+                self.run_mhc_mixes(
+                    &layer.hc_attn,
+                    DeviceMutPtr::from_buf(&self.d_pre_b),
+                    Self::update_rows(held, num_tokens),
+                    stream,
+                )?;
+                let out = &self.d_block_in;
+                self.collapse_into(comm, held, layer.attn_norm, out, num_tokens, stream)?;
             }
             if self.prompt_skip_kv_only(sess, layer, dims, stream)? {
                 break; // W16 skip step: the cut layer wrote its KV, the layers above are not needed
@@ -255,31 +258,38 @@ impl DeepseekV41Rank {
                 max_blocks_per_seq,
                 softmax_scale,
                 hidden_elems,
-                fuse_ll_ar_mhc || own.is_some(),
+                fuse_ll_ar_mhc || split.is_some(),
                 &mut mode_a_compacted,
                 stream,
             )?;
             self.probe_attn_out(layer, fuse_ll_ar_mhc, stream)?; // W18 probe (layer_probe.rs)
 
-            if own.is_some() {
-                self.sum_owned_rows(comm, false, num_tokens, stream)?;
-                held = own;
+            if let Some(split) = split {
+                self.sum_owned_rows(comm, split, false, stream)?;
+                if held.is_none() {
+                    self.pack_residual(split, stream)?;
+                    held = Some(split);
+                }
             }
-            let span = held.unwrap_or(RowSpan::all(num_tokens));
+            let update_rows = Self::update_rows(held, num_tokens);
 
             // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
+            let (block_out, block_in) = self.residual_buffers(held, false);
             self.run_mhc_transition(
                 fused_ar_comm,
-                &self.d_block_out_fp16,
-                &self.d_pre_b,
+                DevicePtr::from_buf(block_out),
+                DevicePtr::from_buf(&self.d_pre_b),
                 layer.ffn_norm,
                 &layer.hc_ffn,
-                &self.d_pre_a,
-                span,
+                DeviceMutPtr::from_buf(&self.d_pre_a),
+                DeviceMutPtr::from_buf(block_in),
+                update_rows,
                 false,
                 stream,
             )?;
-            self.gather_held_rows(comm, &self.d_block_in, held, num_tokens, stream)?;
+            if let Some(split) = held {
+                self.exchange_rows(comm, split, block_in, &self.d_block_in, stream)?;
+            }
 
             // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
             let can_fuse_next_attn = li + 1 < slice_end && self.layers[li + 1].engram.is_none();
@@ -292,11 +302,11 @@ impl DeepseekV41Rank {
                 self.top_k,
                 num_tokens,
                 hidden_elems,
-                fuse_moe_ar || own.is_some(),
+                fuse_moe_ar || split.is_some(),
                 stream,
             )?;
-            if own.is_some() {
-                self.sum_owned_rows(comm, true, num_tokens, stream)?;
+            if let Some(split) = split {
+                self.sum_owned_rows(comm, split, true, stream)?;
             }
             // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
             self.maybe_dump_moe(layer, num_tokens, stream)?;
@@ -305,23 +315,40 @@ impl DeepseekV41Rank {
             // W9 router-id log (diagnostic, off unless ONECAT_DSV41_ROUTE_LOG_DIR; route_log.rs).
             self.maybe_log_routes(layer.global_id, num_tokens, stream)?;
             // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
+            let (block_out, block_in) = self.residual_buffers(held, true);
             if can_fuse_next_attn {
                 let next_layer = &self.layers[li + 1];
                 self.run_mhc_transition(
                     fuse_moe_ar.then_some(comm).flatten(),
-                    &self.d_block_out_fp32,
-                    &self.d_pre_a,
+                    DevicePtr::from_buf(block_out),
+                    DevicePtr::from_buf(&self.d_pre_a),
                     next_layer.attn_norm,
                     &next_layer.hc_attn,
-                    &self.d_pre_b,
-                    span,
+                    DeviceMutPtr::from_buf(&self.d_pre_b),
+                    DeviceMutPtr::from_buf(block_in),
+                    update_rows,
                     true,
                     stream,
                 )?;
-                self.gather_held_rows(comm, &self.d_block_in, held, num_tokens, stream)?;
+                if let Some(split) = held {
+                    self.exchange_rows(comm, split, block_in, &self.d_block_in, stream)?;
+                }
                 attn_mhc_precomputed = true;
             } else {
-                self.expand_rows(span, stream)?;
+                ops_mhc::hc_expand_fp32(
+                    &OnecatHcCollapseExpandDesc {
+                        block_out: block_out.as_ptr(),
+                        hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
+                            .as_typed_mut_ptr::<f32>(),
+                        post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
+                        comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
+                        num_tokens: update_rows,
+                        hidden_size: self.hidden_size,
+                        block_out_fp32: true,
+                        ..Default::default()
+                    },
+                    stream,
+                )?;
                 attn_mhc_precomputed = false;
             }
             pacer.after_layer(li, stream)?;

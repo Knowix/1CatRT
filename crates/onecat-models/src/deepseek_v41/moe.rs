@@ -11,16 +11,15 @@ use onecat_ops::mhc as ops_mhc;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc,
-    OnecatHcMixesDesc, OnecatHcTransitionDesc, OnecatMoeFusedDesc, OnecatMoeMxfp4ForwardDesc,
-    OnecatMoeRouterDesc, OnecatMoeRouterSqrtSpDesc, OnecatStream, Session,
+    Comm, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatGemmFp16Desc, OnecatHcMixesDesc,
+    OnecatHcTransitionDesc, OnecatMoeFusedDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeRouterDesc,
+    OnecatMoeRouterSqrtSpDesc, OnecatStream, Session,
 };
 
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::dense_gemv::{GemvLane, GemvXCall};
-use super::row_owned::{COMB_ROW_BYTES, PRE_ROW_BYTES, RowSpan};
 use super::types::{
     DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, DSV41_ROUTED_SCALING_FACTOR,
     DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, is_qpn8_direct, linear_forward_fast,
@@ -30,30 +29,22 @@ impl DeepseekV41Rank {
     pub(super) fn run_mhc_mixes(
         &self,
         hc: &MhcWeights,
-        out_pre: &DeviceBuffer,
-        span: RowSpan,
+        out_pre: DeviceMutPtr,
+        num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
         ops_mhc::hc_mixes_split80_fp32(
             &OnecatHcMixesDesc {
-                hidden_fp32: span
-                    .at(&self.d_hidden_fp32, self.hidden_row_bytes())
-                    .as_typed_ptr::<f32>(),
+                hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
                 fn_weight_fp16: hc.fn_weight.as_ptr(),
                 scale_fp32: hc.scale.as_typed_ptr::<f32>(),
                 base_fp32: hc.base.as_typed_ptr::<f32>(),
-                out_pre_fp32: span
-                    .at_mut(out_pre, PRE_ROW_BYTES)
-                    .as_typed_mut_ptr::<f32>(),
-                out_post_fp32: span
-                    .at_mut(&self.d_post_fp32, PRE_ROW_BYTES)
-                    .as_typed_mut_ptr::<f32>(),
-                out_comb_fp32: span
-                    .at_mut(&self.d_comb_fp32, COMB_ROW_BYTES)
-                    .as_typed_mut_ptr::<f32>(),
+                out_pre_fp32: out_pre.as_typed_mut_ptr::<f32>(),
+                out_post_fp32: DeviceMutPtr::from_buf(&self.d_post_fp32).as_typed_mut_ptr::<f32>(),
+                out_comb_fp32: DeviceMutPtr::from_buf(&self.d_comb_fp32).as_typed_mut_ptr::<f32>(),
                 ws_mixes_fp32: DeviceMutPtr::from_buf(&self.d_hc_mixes_ws)
                     .as_typed_mut_ptr::<f32>(),
-                num_tokens: span.rows,
+                num_tokens,
                 hidden_size: self.hidden_size,
                 norm_eps: DSV41_RMS_EPS,
                 hc_eps: DSV41_HC_EPS,
@@ -74,37 +65,31 @@ impl DeepseekV41Rank {
 
     /// Fused mHC transition: optionally performs 1-RTT NVLink LL AllReduce on `prev_block_out`
     /// when `fuse_ar_comm` is `Some`, expands into 4-stream `d_hidden_fp32`, collapses with
-    /// `collapse_pre` + `collapse_norm_w` -> `d_block_in`, and computes next block's
+    /// `collapse_pre` + `collapse_norm_w` -> `collapse_out`, and computes next block's
     /// `(out_pre, d_post_fp32, d_comb_fp32)` mixes in one kernel pass.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_mhc_transition(
         &self,
         fuse_ar_comm: Option<&Comm>,
-        prev_block_out: &DeviceBuffer,
-        collapse_pre: &DeviceBuffer,
+        prev_block_out: DevicePtr,
+        collapse_pre: DevicePtr,
         collapse_norm_w: DevicePtr,
         next_hc: &MhcWeights,
-        out_pre: &DeviceBuffer,
-        span: RowSpan,
+        out_pre: DeviceMutPtr,
+        collapse_out: DeviceMutPtr,
+        num_tokens: i32,
         prev_block_out_fp32: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        let h = self.hidden_size as usize;
-        let out_row_bytes = if prev_block_out_fp32 { h * 4 } else { h * 2 };
         let desc = OnecatHcTransitionDesc {
-            prev_block_out: span.at(prev_block_out, out_row_bytes).as_ptr(),
-            hidden_inout_fp32: span
-                .at_mut(&self.d_hidden_fp32, self.hidden_row_bytes())
+            prev_block_out: prev_block_out.as_ptr(),
+            hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
                 .as_typed_mut_ptr::<f32>(),
-            prev_post_fp32: span
-                .at(&self.d_post_fp32, PRE_ROW_BYTES)
-                .as_typed_ptr::<f32>(),
-            prev_comb_fp32: span
-                .at(&self.d_comb_fp32, COMB_ROW_BYTES)
-                .as_typed_ptr::<f32>(),
-            collapse_pre_fp32: span.at(collapse_pre, PRE_ROW_BYTES).as_typed_ptr::<f32>(),
+            prev_post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
+            prev_comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
+            collapse_pre_fp32: collapse_pre.as_typed_ptr::<f32>(),
             collapse_norm_w_fp16: collapse_norm_w.as_ptr(),
-            collapse_out_fp16: span.at_mut(&self.d_block_in, h * 2).as_mut_ptr(),
+            collapse_out_fp16: collapse_out.as_mut_ptr(),
             collapse_cbuf_fp32: DeviceMutPtr::from_buf(&self.d_moe_out_fp32)
                 .as_typed_mut_ptr::<f32>(),
             collapse_inv_rms_fp32: DeviceMutPtr::from_buf(&self.d_hc_mixes_ws)
@@ -112,21 +97,15 @@ impl DeepseekV41Rank {
             next_fn_weight_fp16: next_hc.fn_weight.as_ptr(),
             next_scale_fp32: next_hc.scale.as_typed_ptr::<f32>(),
             next_base_fp32: next_hc.base.as_typed_ptr::<f32>(),
-            out_pre_fp32: span
-                .at_mut(out_pre, PRE_ROW_BYTES)
-                .as_typed_mut_ptr::<f32>(),
-            out_post_fp32: span
-                .at_mut(&self.d_post_fp32, PRE_ROW_BYTES)
-                .as_typed_mut_ptr::<f32>(),
-            out_comb_fp32: span
-                .at_mut(&self.d_comb_fp32, COMB_ROW_BYTES)
-                .as_typed_mut_ptr::<f32>(),
+            out_pre_fp32: out_pre.as_typed_mut_ptr::<f32>(),
+            out_post_fp32: DeviceMutPtr::from_buf(&self.d_post_fp32).as_typed_mut_ptr::<f32>(),
+            out_comb_fp32: DeviceMutPtr::from_buf(&self.d_comb_fp32).as_typed_mut_ptr::<f32>(),
             ws_mixes_fp32: DeviceMutPtr::from_buf_offset(
                 &self.d_hc_mixes_ws,
                 self.step_io.max_step_tokens * 4,
             )
             .as_typed_mut_ptr::<f32>(),
-            num_tokens: span.rows,
+            num_tokens,
             hidden_size: self.hidden_size,
             prev_block_out_fp32,
             norm_eps: DSV41_RMS_EPS,

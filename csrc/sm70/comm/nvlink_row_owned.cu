@@ -19,7 +19,7 @@ struct RoGpuCtx {
   struct Acc {
     float a[HALF ? 8 : 4];
   };
-  size_t first, step;
+  uint32_t first, step;
   uint32_t* const* flags;
   int self;
   uint32_t gen;
@@ -60,25 +60,24 @@ struct RoGpuCtx {
 
 template <bool HALF>
 __device__ __forceinline__ RoGpuCtx<HALF> ro_ctx(const P2PDevTable* tbl, int self, uint32_t gen) {
-  return {static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x,
-          static_cast<size_t>(gridDim.x) * blockDim.x, tbl->ready_flags[gen & 1u], self, gen};
+  return {blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x, tbl->ready_flags[gen & 1u], self, gen};
 }
 
 template <bool HALF>
 __global__ __launch_bounds__(256, 4) void p2p_row_scatter_add_kernel(
-    const P2PDevTable* __restrict__ tbl, const uint4* src, uint4* dst, size_t slice, size_t total, int self) {
+    const P2PDevTable* __restrict__ tbl, const uint4* rows, uint4* packed, RoRange r, int self) {
   const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u;
   auto c = ro_ctx<HALF>(tbl, self, gen);
-  ro_scatter_add(c, reinterpret_cast<uint4* const*>(tbl->stage_in[gen & 1u]), src, dst, slice, total, self);
+  ro_scatter_add(c, reinterpret_cast<uint4* const*>(tbl->stage_in[gen & 1u]), rows, packed, r, self);
   p2p_commit_generation(tbl, gen);
 }
 
 template <bool ONCE>
-__global__ __launch_bounds__(256, 4) void p2p_gather_ranges_kernel(const P2PDevTable* __restrict__ tbl, uint4* buf,
-                                                                   RoRanges r, int self) {
+__global__ __launch_bounds__(256, 4) void p2p_row_gather_kernel(
+    const P2PDevTable* __restrict__ tbl, const uint4* packed, uint4* rows, RoRange r, int self) {
   const uint32_t gen = ld_global_cv_u32(tbl->local_gen) + 1u;
   auto c = ro_ctx<true>(tbl, self, gen);
-  ro_gather<ONCE>(c, reinterpret_cast<uint4* const*>(tbl->stage_in[gen & 1u]), buf, r, self);
+  ro_gather<ONCE>(c, reinterpret_cast<uint4* const*>(tbl->stage_in[gen & 1u]), packed, rows, r, self);
   p2p_commit_generation(tbl, gen);
 }
 
@@ -90,6 +89,20 @@ bool row_owned_group_ok(const OnecatCommImpl* comm) {
   const P2PGroup& g = *comm->p2p_group;
   return g.world_size == kRoRanks && g.host_mapped && !g.all_p2p && g.pcomm.mode == PcMode::OFF &&
          comm->rank >= 0 && comm->rank < kRoRanks;
+}
+
+// The range of rows [first_row, num_rows) at `row_bytes` a row; false = arguments the kernels cannot take.
+bool row_range(const void* a, const void* b, int64_t first_row, int64_t num_rows, int64_t row_bytes, RoRange* r) {
+  constexpr int64_t kGroup = kRoGroupRows;
+  if (!a || !b || a == b || !aligned16(a) || !aligned16(b) || first_row < 0 || first_row >= num_rows ||
+      first_row % kGroup != 0 || num_rows % kGroup != 0 || row_bytes <= 0 ||
+      row_bytes % static_cast<int64_t>(kRoWordBytes) != 0 ||
+      num_rows > static_cast<int64_t>(kStageSlotBytes) / row_bytes) {
+    return false;
+  }
+  *r = {static_cast<uint32_t>(kGroup * row_bytes / static_cast<int64_t>(kRoWordBytes)),
+        static_cast<uint32_t>(first_row / kGroup), static_cast<uint32_t>(num_rows / kGroup)};
+  return ro_most(*r) <= kRoSliceWords;
 }
 
 }  // namespace
@@ -111,85 +124,72 @@ OnecatStatus onecat_comm_row_owned_ready(OnecatComm comm, int32_t* out_ready) {
   cudaFuncAttributes attr{};
   ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&attr, p2p_row_scatter_add_kernel<true>));
   ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&attr, p2p_row_scatter_add_kernel<false>));
-  ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&attr, p2p_gather_ranges_kernel<true>));
-  ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&attr, p2p_gather_ranges_kernel<false>));
+  ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&attr, p2p_row_gather_kernel<true>));
+  ONECAT_CUDA_CHECK(cudaFuncGetAttributes(&attr, p2p_row_gather_kernel<false>));
   *out_ready = 1;
   return ONECAT_OK;
 }
 
-OnecatStatus onecat_comm_reduce_scatter_rows(OnecatComm comm, const void* send_buf, void* recv_buf,
-                                             int64_t num_rows, int64_t slice_rows, int64_t row_elems,
-                                             OnecatDtype dtype, OnecatStream stream) {
+OnecatStatus onecat_comm_reduce_scatter_rows(OnecatComm comm, const void* rows, void* packed, int64_t first_row,
+                                             int64_t num_rows, int64_t row_elems, OnecatDtype dtype,
+                                             OnecatStream stream) {
   using namespace onecat::comm;
   if (!row_owned_group_ok(comm)) {
     onecat::detail::set_last_error("onecat_comm_reduce_scatter_rows: needs TP4 over host-mapped PCIe, flat path");
     return ONECAT_ERR_UNSUPPORTED;
   }
   const bool half = dtype == ONECAT_DTYPE_FP16;
-  if ((!half && dtype != ONECAT_DTYPE_FP32) || !send_buf || !recv_buf || !aligned16(send_buf) ||
-      !aligned16(recv_buf) || num_rows <= 0 || slice_rows <= 0 || row_elems <= 0 || num_rows > 4 * slice_rows) {
+  RoRange r{};
+  if ((!half && dtype != ONECAT_DTYPE_FP32) || row_elems <= 0 ||
+      !row_range(rows, packed, first_row, num_rows, row_elems * (half ? 2 : 4), &r)) {
     onecat::detail::set_last_error("onecat_comm_reduce_scatter_rows: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  const size_t row_bytes = static_cast<size_t>(row_elems) * (half ? 2u : 4u);
-  const size_t slice = static_cast<size_t>(slice_rows) * row_bytes / kRoWordBytes;
-  const size_t total = static_cast<size_t>(num_rows) * row_bytes / kRoWordBytes;
-  // At or below kOneShotMaxElems the flat all_reduce adds in another order: refuse instead of changing bits.
-  if (row_bytes % kRoWordBytes != 0 || slice > kRoSliceWords ||
-      static_cast<size_t>(num_rows) * static_cast<size_t>(row_elems) <= kOneShotMaxElems) {
+  // At or below kOneShotMaxElems the flat all_reduce of the step adds in another order: refuse instead of changing bits.
+  if (static_cast<size_t>(num_rows) * static_cast<size_t>(row_elems) <= kOneShotMaxElems) {
     onecat::detail::set_last_error("onecat_comm_reduce_scatter_rows: unsupported size");
     return ONECAT_ERR_UNSUPPORTED;
   }
   onecat::detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   const P2PDevTable* tbl = comm->p2p_group->dev_tables[comm->rank];
-  const int blocks = choose_ar_blocks(slice, 1);
+  const int blocks = choose_ar_blocks(ro_most(r), 1);  // the same on every card: the barrier is per block
   cudaStream_t st = onecat::detail::unwrap_stream(stream);
-  const auto* s = static_cast<const uint4*>(send_buf);
-  auto* d = static_cast<uint4*>(recv_buf);
+  const auto* s = static_cast<const uint4*>(rows);
+  auto* d = static_cast<uint4*>(packed);
   if (half) {
-    p2p_row_scatter_add_kernel<true><<<blocks, kThreadsPerBlock, 0, st>>>(tbl, s, d, slice, total, comm->rank);
+    p2p_row_scatter_add_kernel<true><<<blocks, kThreadsPerBlock, 0, st>>>(tbl, s, d, r, comm->rank);
   } else {
-    p2p_row_scatter_add_kernel<false><<<blocks, kThreadsPerBlock, 0, st>>>(tbl, s, d, slice, total, comm->rank);
+    p2p_row_scatter_add_kernel<false><<<blocks, kThreadsPerBlock, 0, st>>>(tbl, s, d, r, comm->rank);
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;
 }
 
-OnecatStatus onecat_comm_all_gather_ranges(OnecatComm comm, void* buf, const int64_t* byte_off,
-                                           OnecatStream stream) {
+OnecatStatus onecat_comm_all_gather_rows(OnecatComm comm, const void* packed, void* rows, int64_t first_row,
+                                         int64_t num_rows, int64_t row_bytes, OnecatStream stream) {
   using namespace onecat::comm;
   if (!row_owned_group_ok(comm)) {
-    onecat::detail::set_last_error("onecat_comm_all_gather_ranges: needs TP4 over host-mapped PCIe, flat path");
+    onecat::detail::set_last_error("onecat_comm_all_gather_rows: needs TP4 over host-mapped PCIe, flat path");
     return ONECAT_ERR_UNSUPPORTED;
   }
-  size_t off[kRoRanks + 1] = {};
-  bool ok = buf && byte_off && aligned16(buf) && byte_off[0] == 0;
-  size_t top = 0;
-  for (int p = 0; ok && p <= kRoRanks; ++p) {
-    ok = byte_off[p] >= 0 && byte_off[p] % static_cast<int64_t>(kRoWordBytes) == 0 &&
-         (p == 0 || byte_off[p] >= byte_off[p - 1]) && byte_off[p] <= static_cast<int64_t>(kStageSlotBytes);
-    off[p] = ok ? static_cast<size_t>(byte_off[p]) / kRoWordBytes : 0;
-    if (ok && p > 0) top = std::max(top, off[p] - off[p - 1]);
-  }
-  if (!ok) {
-    onecat::detail::set_last_error("onecat_comm_all_gather_ranges: invalid args");
+  RoRange r{};
+  if (!row_range(packed, rows, first_row, num_rows, row_bytes, &r)) {
+    onecat::detail::set_last_error("onecat_comm_all_gather_rows: invalid args");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (top == 0) return ONECAT_OK;
   onecat::detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   P2PGroup& g = *comm->p2p_group;
   const int self = comm->rank;
-  const RoRanges r = ro_ranges(off, self);
-  const int blocks = choose_ar_blocks(top, 1);
+  const int blocks = choose_ar_blocks(ro_most(r), 1);
   cudaStream_t st = onecat::detail::unwrap_stream(stream);
+  const auto* s = static_cast<const uint4*>(packed);
+  auto* d = static_cast<uint4*>(rows);
   if (g.flat_once[self]) {
-    p2p_gather_ranges_kernel<true><<<blocks, kThreadsPerBlock, 0, st>>>(g.dev_tables[self],
-                                                                        static_cast<uint4*>(buf), r, self);
+    p2p_row_gather_kernel<true><<<blocks, kThreadsPerBlock, 0, st>>>(g.dev_tables[self], s, d, r, self);
   } else {
-    p2p_gather_ranges_kernel<false><<<blocks, kThreadsPerBlock, 0, st>>>(g.dev_tables[self],
-                                                                         static_cast<uint4*>(buf), r, self);
+    p2p_row_gather_kernel<false><<<blocks, kThreadsPerBlock, 0, st>>>(g.dev_tables[self], s, d, r, self);
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
   return ONECAT_OK;

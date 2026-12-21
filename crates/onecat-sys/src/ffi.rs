@@ -6562,18 +6562,21 @@ unsafe extern "C" {
     pub fn onecat_comm_row_owned_ready(comm: OnecatComm, out_ready: *mut i32) -> OnecatStatus;
     pub fn onecat_comm_reduce_scatter_rows(
         comm: OnecatComm,
-        send_buf: *const c_void,
-        recv_buf: *mut c_void,
+        rows: *const c_void,
+        packed: *mut c_void,
+        first_row: i64,
         num_rows: i64,
-        slice_rows: i64,
         row_elems: i64,
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
-    pub fn onecat_comm_all_gather_ranges(
+    pub fn onecat_comm_all_gather_rows(
         comm: OnecatComm,
-        buf: *mut c_void,
-        byte_off: *const i64,
+        packed: *const c_void,
+        rows: *mut c_void,
+        first_row: i64,
+        num_rows: i64,
+        row_bytes: i64,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_comm_hier_pf_exchange(

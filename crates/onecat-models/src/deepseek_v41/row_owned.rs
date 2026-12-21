@@ -2,22 +2,26 @@
 // 1CatRT — row-owned residual (opt-in, default OFF): `ONECAT_DSV41_ROW_OWNED=1`.
 //
 // Without it every rank all-reduces each block output and then runs the same mHC update on all rows. With it, on a
-// prefill step of 385 to 512 rows over TP4, rank p owns rows [128p, 128p + 128): it alone sums their block outputs
-// (same add order as the all-reduce), runs the mHC update on them, and the ranks then exchange the FP16 `d_block_in`
-// that the update wrote. `d_hidden_fp32`, pre, post and comb are valid only for the own rows until the next step
-// writes them again from the embedding.
+// prefill step of 400 to 512 rows of one sequence over TP4, the rows are dealt out in groups of 16: group g belongs to
+// rank g % 4. A rank sums only its own rows (same add order as the all-reduce), runs the mHC update on them, and the ranks
+// then exchange the FP16 `d_block_in` that the update wrote.
+//
+// Where the rows are. Attention and the experts read and write rows in step order, as always. The rank's own rows lie packed
+// at the start of a buffer, group g as group g / 4. That holds from the first sum of a step on for `d_hidden_fp32`, pre,
+// post and comb. The packed block output and the packed new `d_block_in` use the two block-output buffers in turn
+// (`residual_buffers`): one is always free, because the attention output has been summed before the experts write theirs.
 //
 // Why the bits stay the same:
 // - an element's sum never reads another element, and the rank order 0..3 is kept (nvlink_row_owned.cuh);
 // - every rank runs the update on 128 rows, so on the same kernel path as a full step (128 rows or more);
-// - those kernels work in groups of 16, 8 or 1 rows. Own rows start at a multiple of 128 and the step's row count is a
-//   multiple of 16, so a real row never shares a group with a row past the step's end;
-// - a rank always updates 128 rows, also when its last ones lie past the end (496 rows: rank 3). Nobody reads those.
+// - those kernels work in groups of 16, 8 or 1 rows, and a group of 16 stays together at a multiple of 16;
+// - a rank always updates 128 rows, also when it owns fewer (400 rows: 112 or 96). Nobody reads the rest.
 //
 // Anything new that reads the residual state must handle `held` (see `forward_prepared_layer_range`).
 
 use anyhow::{Result, ensure};
 use onecat_ops::comm as ops_comm;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{
@@ -27,45 +31,27 @@ use onecat_ops::{
 
 use super::DeepseekV41Rank;
 use super::engram::{EngramGpuWeights, engram_gate};
-use super::engram_full::engram_full_assemble;
+use super::engram_full::engram_full_slot;
 use super::types::DSV41_RMS_EPS;
 use crate::GraphCaptureDims;
 use crate::blocks::require_comm;
 
 const RANKS: usize = 4;
-/// Rows a rank owns.
+/// Rows a rank updates.
 const SLICE: usize = 128;
-/// Rows per launch group of the mHC kernels (`hc_transition_fp32`, `hc_mixes_split80_fp32`).
-const ROW_GROUP: usize = 16;
-/// Bytes per row of `d_pre_a` / `d_pre_b` / `d_post_fp32` and of `d_comb_fp32`.
-pub(super) const PRE_ROW_BYTES: usize = 4 * 4;
-pub(super) const COMB_ROW_BYTES: usize = 16 * 4;
+/// Rows dealt out together: the launch group of the mHC kernels (`hc_transition_fp32`, `hc_mixes_split80_fp32`) and of
+/// the transports (`kRoGroupRows`).
+const GROUP: usize = 16;
 /// First and last layer whose input the drafter capture reads.
 const AUX_FIRST: usize = 37;
 const AUX_LAST: usize = 39;
 
-/// Consecutive rows of the step.
+/// A step whose residual update is split, as one rank sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RowSpan {
-    pub(super) first: usize,
-    pub(super) rows: i32,
-}
-
-impl RowSpan {
-    #[inline]
-    pub(super) const fn all(rows: i32) -> Self {
-        Self { first: 0, rows }
-    }
-
-    #[inline]
-    pub(super) fn at(self, buf: &DeviceBuffer, row_bytes: usize) -> DevicePtr {
-        DevicePtr::from_buf_offset(buf, self.first * row_bytes)
-    }
-
-    #[inline]
-    pub(super) fn at_mut(self, buf: &DeviceBuffer, row_bytes: usize) -> DeviceMutPtr {
-        DeviceMutPtr::from_buf_offset(buf, self.first * row_bytes)
-    }
+pub(super) struct RowSplit {
+    rank: usize,
+    /// Rows of the step.
+    rows: usize,
 }
 
 /// Switch state of one rank.
@@ -91,43 +77,57 @@ impl RowOwned {
 fn splits(rows: usize, max_step_rows: usize) -> bool {
     rows > (RANKS - 1) * SLICE
         && rows <= RANKS * SLICE
-        && rows.is_multiple_of(ROW_GROUP)
+        && rows.is_multiple_of(GROUP)
         && max_step_rows >= RANKS * SLICE
 }
 
-/// The rows rank `rank` updates: always a full slice.
-fn own_span(rank: usize) -> RowSpan {
-    RowSpan {
-        first: rank * SLICE,
-        rows: SLICE as i32,
+/// Step group of a rank's packed group `i`.
+fn step_group(rank: usize, i: usize) -> usize {
+    RANKS * i + rank
+}
+
+/// The rows a drafter capture lists, when they are whole groups in a row.
+fn capture_rows(src: &[i32]) -> Option<std::ops::Range<usize>> {
+    let first = usize::try_from(*src.first()?).ok()?;
+    let whole = first.is_multiple_of(GROUP) && src.len().is_multiple_of(GROUP);
+    let rising = src
+        .iter()
+        .enumerate()
+        .all(|(i, &r)| r as usize == first + i);
+    (whole && rising).then_some(first..first + src.len())
+}
+
+/// Copies the rows of `owner` from step order in `src` to packed in `dst`, 128 rows. `src` may be `dst`: packed group i
+/// comes from group 4 i + owner, so rising copies never overwrite a group that is still to be read.
+fn pack_rows(
+    src: DevicePtr,
+    dst: DeviceMutPtr,
+    row_bytes: usize,
+    owner: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    let bytes = GROUP * row_bytes;
+    for i in 0..SLICE / GROUP {
+        let (from, to) = (
+            src.byte_add(step_group(owner, i) * bytes),
+            dst.byte_add(i * bytes),
+        );
+        if from.as_u64() != to.as_u64() {
+            ops_mem::memcpy_d2d_async(to, from, bytes, stream)?;
+        }
     }
-}
-
-/// Byte offsets of the ranks' rows in a buffer of `rows` rows.
-fn row_offsets(rows: usize, row_bytes: usize) -> [i64; RANKS + 1] {
-    std::array::from_fn(|p| ((p * SLICE).min(rows) * row_bytes) as i64)
-}
-
-/// First entry of each rank in the rising list `src` of captured rows, plus its length.
-fn capture_splits(src: &[i32]) -> [usize; RANKS + 1] {
-    std::array::from_fn(|p| src.partition_point(|&r| (r as usize) < p * SLICE))
+    Ok(())
 }
 
 impl DeepseekV41Rank {
-    /// Bytes per row of `d_hidden_fp32`.
-    #[inline]
-    pub(super) fn hidden_row_bytes(&self) -> usize {
-        (self.hc_count as usize) * (self.hidden_size as usize) * 4
-    }
-
-    /// This rank's rows when the step splits the residual, else `None`. The first call checks the communicator and
-    /// loads the kernels, before any collective of the run is in flight.
+    /// The split when this step has one, else `None`. The first call checks the communicator and loads the kernels,
+    /// before any collective of the run is in flight.
     pub(super) fn row_owned_step(
         &mut self,
         comm: Option<&Comm>,
         dims: &GraphCaptureDims,
         full_range: bool,
-    ) -> Result<Option<RowSpan>> {
+    ) -> Result<Option<RowSplit>> {
         if !self.row_owned.on {
             return Ok(None);
         }
@@ -150,14 +150,15 @@ impl DeepseekV41Rank {
             }
         }
         let rows = dims.num_tokens as usize;
-        let direct_capture = self
-            .dspark
-            .as_ref()
-            .is_some_and(|d| d.aux_capture_count > 0 && d.aux_capture_direct);
+        let capture_fits = self.dspark.as_ref().is_none_or(|d| {
+            let n = d.aux_capture_count.max(0) as usize;
+            n == 0 || (!d.aux_capture_direct && capture_rows(&d.h_aux_src_idx[..n]).is_some())
+        });
         if !full_range
+            || dims.num_seqs != 1
             || !splits(rows, self.step_io.max_step_tokens)
             || !self.step_image_runs.is_empty()
-            || direct_capture
+            || !capture_fits
         {
             return Ok(None);
         }
@@ -165,100 +166,123 @@ impl DeepseekV41Rank {
         if self.rank == 0 {
             tracing::info!(rows, slice = SLICE, "row-owned residual step");
         }
-        Ok(Some(own_span(self.rank)))
+        Ok(Some(RowSplit {
+            rank: self.rank,
+            rows,
+        }))
     }
 
-    /// Sums this rank's rows of the block output (attention FP16, or MoE FP32) over the ranks, in place.
+    /// Rows the mHC update runs on.
+    #[inline]
+    pub(super) fn update_rows(held: Option<RowSplit>, num_tokens: i32) -> i32 {
+        held.map_or(num_tokens, |_| SLICE as i32)
+    }
+
+    /// `(block output, new block input)` of the residual update after attention (`moe` false) or the experts. On a
+    /// split step both are packed and lie in the block-output buffers; the second then goes through
+    /// [`Self::exchange_rows`] into `d_block_in`.
+    pub(super) fn residual_buffers(
+        &self,
+        held: Option<RowSplit>,
+        moe: bool,
+    ) -> (&DeviceBuffer, &DeviceBuffer) {
+        let (attn, experts) = (&self.d_block_out_fp16, &self.d_block_out_fp32);
+        match (held.is_some(), moe) {
+            (false, false) => (attn, &self.d_block_in),
+            (false, true) => (experts, &self.d_block_in),
+            (true, false) => (experts, attn),
+            (true, true) => (attn, experts),
+        }
+    }
+
+    /// Sums this rank's rows of the block output (attention FP16, or experts FP32) over the ranks, packed, into the first
+    /// of [`Self::residual_buffers`].
     pub(super) fn sum_owned_rows(
         &self,
         comm: Option<&Comm>,
+        split: RowSplit,
         moe: bool,
-        num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (buf, dtype) = if moe {
+        let (rows, dtype) = if moe {
             (&self.d_block_out_fp32, OnecatDtype::ONECAT_DTYPE_FP32)
         } else {
             (&self.d_block_out_fp16, OnecatDtype::ONECAT_DTYPE_FP16)
         };
         ops_comm::reduce_scatter_rows(
             require_comm(comm, "row-owned block sum")?,
-            DeviceMutPtr::from_buf(buf),
-            num_tokens as usize,
-            SLICE,
+            DevicePtr::from_buf(rows),
+            DeviceMutPtr::from_buf(self.residual_buffers(Some(split), moe).0),
+            &(0..split.rows),
             self.hidden_size as usize,
             dtype,
             stream,
         )
     }
 
-    /// Exchanges the FP16 rows `[num_tokens, H]` of `buf` when each rank wrote only its own. No-op with `held` None.
-    pub(super) fn gather_held_rows(
+    /// Packs this rank's rows of the residual state, once per step after the first sum. `d_pre_a` is not read before
+    /// the next update writes it.
+    pub(super) fn pack_residual(&self, split: RowSplit, stream: OnecatStream) -> Result<()> {
+        let hidden_row = (self.hc_count as usize) * (self.hidden_size as usize) * 4;
+        for (buf, row_bytes) in [
+            (&self.d_hidden_fp32, hidden_row),
+            (&self.d_pre_b, 4 * 4),
+            (&self.d_post_fp32, 4 * 4),
+            (&self.d_comb_fp32, 16 * 4),
+        ] {
+            let (src, dst) = (DevicePtr::from_buf(buf), DeviceMutPtr::from_buf(buf));
+            pack_rows(src, dst, row_bytes, split.rank, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Fills the FP16 rows `rows` of every rank from the packed rows each of them wrote.
+    pub(super) fn exchange_rows(
         &self,
         comm: Option<&Comm>,
-        buf: &DeviceBuffer,
-        held: Option<RowSpan>,
+        split: RowSplit,
+        packed: &DeviceBuffer,
+        rows: &DeviceBuffer,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ops_comm::all_gather_rows(
+            require_comm(comm, "row-owned exchange")?,
+            DevicePtr::from_buf(packed),
+            DeviceMutPtr::from_buf(rows),
+            &(0..split.rows),
+            (self.hidden_size as usize) * 2,
+            stream,
+        )
+    }
+
+    /// Delayed collapse with `d_pre_a` and RMSNorm into the FP16 rows `out`; on a split step packed first, then exchanged.
+    pub(super) fn collapse_into(
+        &self,
+        comm: Option<&Comm>,
+        held: Option<RowSplit>,
+        norm_w: DevicePtr,
+        out: &DeviceBuffer,
         num_tokens: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        if held.is_none() {
-            return Ok(());
-        }
-        let off = row_offsets(num_tokens as usize, (self.hidden_size as usize) * 2);
-        let comm = require_comm(comm, "row-owned exchange")?;
-        ops_comm::all_gather_ranges(comm, DeviceMutPtr::from_buf(buf), &off, stream)
-    }
-
-    /// Delayed collapse of `span` with `d_pre_a`, then RMSNorm, into the same rows of `out` (FP16).
-    pub(super) fn collapse_rows(
-        &self,
-        norm_w: DevicePtr,
-        out: &DeviceBuffer,
-        span: RowSpan,
-        stream: OnecatStream,
-    ) -> Result<()> {
+        let to = held.map_or(out, |_| &self.d_block_out_fp32);
         ops_mhc::hc_collapse_norm_fp16(
             &OnecatHcCollapseExpandDesc {
-                hidden_fp32: span
-                    .at(&self.d_hidden_fp32, self.hidden_row_bytes())
-                    .as_typed_ptr::<f32>(),
-                pre_fp32: span.at(&self.d_pre_a, PRE_ROW_BYTES).as_typed_ptr::<f32>(),
+                hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
+                pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
                 norm_w_fp16: norm_w.as_ptr(),
-                out_fp16: span
-                    .at_mut(out, (self.hidden_size as usize) * 2)
-                    .as_mut_ptr(),
-                num_tokens: span.rows,
+                out_fp16: to.as_mut_ptr(),
+                num_tokens: Self::update_rows(held, num_tokens),
                 hidden_size: self.hidden_size,
                 eps: DSV41_RMS_EPS,
                 ..Default::default()
             },
             stream,
-        )
-    }
-
-    /// Expands the MoE output of `span` into the four-stream state.
-    pub(super) fn expand_rows(&self, span: RowSpan, stream: OnecatStream) -> Result<()> {
-        ops_mhc::hc_expand_fp32(
-            &OnecatHcCollapseExpandDesc {
-                block_out: span
-                    .at(&self.d_block_out_fp32, (self.hidden_size as usize) * 4)
-                    .as_ptr(),
-                hidden_inout_fp32: span
-                    .at_mut(&self.d_hidden_fp32, self.hidden_row_bytes())
-                    .as_typed_mut_ptr::<f32>(),
-                post_fp32: span
-                    .at(&self.d_post_fp32, PRE_ROW_BYTES)
-                    .as_typed_ptr::<f32>(),
-                comb_fp32: span
-                    .at(&self.d_comb_fp32, COMB_ROW_BYTES)
-                    .as_typed_ptr::<f32>(),
-                num_tokens: span.rows,
-                hidden_size: self.hidden_size,
-                block_out_fp32: true,
-                ..Default::default()
-            },
-            stream,
-        )
+        )?;
+        match held {
+            Some(split) => self.exchange_rows(comm, split, to, out, stream),
+            None => Ok(()),
+        }
     }
 
     /// Engram gate on this rank's rows: the four column parts of those rows come from an all-to-all (or, with
@@ -268,50 +292,64 @@ impl DeepseekV41Rank {
         comm: Option<&Comm>,
         engram: &EngramGpuWeights,
         full_on: bool,
-        own: RowSpan,
+        split: RowSplit,
         stream: OnecatStream,
     ) -> Result<()> {
         let cols = engram.local_cols as usize;
-        let rows = own.rows as usize;
-        let dst = &self.d_engram_gathered;
+        let (row_bytes, part) = (cols * 2, SLICE * cols * 2);
+        // Free here: the update has consumed the block output of the layer below.
+        let send = &self.d_block_out_fp32;
+        let gathered = &self.d_engram_gathered;
         ensure!(
-            dst.len() >= self.tp_size * rows * cols * 2,
-            "row-owned Engram: gather buffer {} bytes is too small",
-            dst.len()
+            gathered.len() >= RANKS * part && send.len() >= RANKS * part,
+            "row-owned Engram: gather buffer {} or send buffer {} bytes is too small",
+            gathered.len(),
+            send.len()
         );
-        if full_on {
-            let (local, full) = (&self.d_engram_local, &self.d_engram_full);
-            let (r, tp) = (self.rank, self.tp_size);
-            engram_full_assemble(local, full, dst, r, tp, cols, own.first, rows, stream)?;
-        } else {
+        let local = DevicePtr::from_buf(&self.d_engram_local);
+        for p in 0..RANKS {
+            if full_on {
+                let src = if p == split.rank {
+                    local
+                } else {
+                    engram_full_slot(&self.d_engram_full, p, RANKS, cols).as_const()
+                };
+                let dst = DeviceMutPtr::from_buf_offset(gathered, p * part);
+                pack_rows(src, dst, row_bytes, split.rank, stream)?;
+            } else {
+                let dst = DeviceMutPtr::from_buf_offset(send, p * part);
+                pack_rows(local, dst, row_bytes, p, stream)?;
+            }
+        }
+        if !full_on {
             ops_comm::all_to_all(
                 require_comm(comm, "row-owned Engram exchange")?,
-                DevicePtr::from_buf(&self.d_engram_local),
-                DeviceMutPtr::from_buf(dst),
-                rows * cols,
+                DevicePtr::from_buf(send),
+                DeviceMutPtr::from_buf(gathered),
+                SLICE * cols,
                 OnecatDtype::ONECAT_DTYPE_FP16,
                 stream,
             )?;
         }
         engram_gate(
             engram,
-            DevicePtr::from_buf(dst),
-            own.at_mut(&self.d_hidden_fp32, self.hidden_row_bytes()),
-            own.rows,
+            DevicePtr::from_buf(gathered),
+            DeviceMutPtr::from_buf(&self.d_hidden_fp32),
+            SLICE as i32,
             self.hidden_size,
             self.tp_size,
             stream,
         )
     }
 
-    /// Drafter capture of layer `layer_id`'s input (layers 37, 38, 39). With `held`, each rank captures the listed rows
-    /// it owns, and the ranks exchange the finished buffer after the last of the three. A step that stops at 37 or 38
-    /// leaves it partly written, as without the switch; nobody reads it then.
+    /// Drafter capture of layer `layer_id`'s input (layers 37, 38, 39). With `held`, each rank captures the listed groups
+    /// it owns into their place, and the ranks exchange them after the last of the three. A step that stops at 37 or 38
+    /// leaves the buffer partly written, as without the switch; nobody reads it then.
     pub(super) fn capture_dspark_aux(
         &self,
         comm: Option<&Comm>,
         layer_id: usize,
-        held: Option<RowSpan>,
+        held: Option<RowSplit>,
         stream: OnecatStream,
     ) -> Result<()> {
         let Some(dspark) = &self.dspark else {
@@ -321,36 +359,48 @@ impl DeepseekV41Rank {
         if count <= 0 {
             return Ok(());
         }
-        let cat_row_bytes = (AUX_LAST - AUX_FIRST + 1) * (self.hidden_size as usize) * 2;
-        let cuts = held.map(|_| capture_splits(&dspark.h_aux_src_idx[..count as usize]));
-        let (lo, hi) = cuts.map_or((0, count as usize), |c| (c[self.rank], c[self.rank + 1]));
-        if hi > lo {
+        let slot = (layer_id - AUX_FIRST) as i32;
+        let hidden = DevicePtr::from_buf(&self.d_hidden_fp32);
+        let cat = DeviceMutPtr::from_buf(&dspark.d_aux_cat);
+        let Some(split) = held else {
             let src_idx = if dspark.aux_capture_direct {
                 DevicePtr::null()
             } else {
-                DevicePtr::from_buf_offset(&dspark.d_aux_src_idx, lo * 4)
+                DevicePtr::from_buf(&dspark.d_aux_src_idx)
             };
+            let h = self.hidden_size;
+            return ops_spec::tensor_aux_capture_fp16(hidden, src_idx, cat, count, slot, h, stream);
+        };
+        let rows = capture_rows(&dspark.h_aux_src_idx[..count as usize]);
+        let rows = rows.ok_or_else(|| anyhow::anyhow!("row-owned capture: list changed"))?;
+        let h = self.hidden_size as usize;
+        let hidden_group = GROUP * (self.hc_count as usize) * h * 4;
+        let cat_row = (AUX_LAST - AUX_FIRST + 1) * h * 2;
+        let packed = &self.d_block_out_fp32; // free here, as for the Engram gate
+        for i in 0..SLICE / GROUP {
+            let first = step_group(split.rank, i) * GROUP;
+            if !rows.contains(&first) {
+                continue;
+            }
+            let place = cat.byte_add((first - rows.start) * cat_row);
             ops_spec::tensor_aux_capture_fp16(
-                DevicePtr::from_buf(&self.d_hidden_fp32),
-                src_idx,
-                DeviceMutPtr::from_buf_offset(&dspark.d_aux_cat, lo * cat_row_bytes),
-                (hi - lo) as i32,
-                (layer_id - AUX_FIRST) as i32,
+                hidden.byte_add(i * hidden_group),
+                DevicePtr::null(),
+                place,
+                GROUP as i32,
+                slot,
                 self.hidden_size,
                 stream,
             )?;
+            if layer_id == AUX_LAST {
+                let to = DeviceMutPtr::from_buf_offset(packed, i * GROUP * cat_row);
+                ops_mem::memcpy_d2d_async(to, place.as_const(), GROUP * cat_row, stream)?;
+            }
         }
-        if let Some(c) = cuts
-            && layer_id == AUX_LAST
-        {
+        if layer_id == AUX_LAST {
             let comm = require_comm(comm, "row-owned capture exchange")?;
-            let off = c.map(|i| (i * cat_row_bytes) as i64);
-            ops_comm::all_gather_ranges(
-                comm,
-                DeviceMutPtr::from_buf(&dspark.d_aux_cat),
-                &off,
-                stream,
-            )?;
+            let from = DevicePtr::from_buf(packed);
+            ops_comm::all_gather_rows(comm, from, cat, &rows, cat_row, stream)?;
         }
         Ok(())
     }
@@ -369,56 +419,39 @@ mod tests {
     }
 
     #[test]
-    fn splits_only_full_groups_that_reach_the_last_rank() {
+    fn splits_only_steps_that_give_every_rank_most_of_a_slice() {
         let hit: Vec<usize> = (0..=2048).filter(|&r| splits(r, 512)).collect();
         assert_eq!(hit, [400, 416, 432, 448, 464, 480, 496, 512]);
-        assert!(
-            !splits(512, 511),
-            "the last rank's slice must fit the step buffers"
-        );
+        assert!(!splits(512, 511), "all slices must fit the step buffers");
         assert!(splits(512, 2048));
     }
 
     #[test]
-    fn a_real_row_never_shares_a_kernel_group_with_a_leftover_row() {
-        for rows in (0..=512).filter(|&r| splits(r, 512)) {
-            for rank in 0..RANKS {
-                let s = own_span(rank);
-                assert_eq!(s.first % ROW_GROUP, 0);
-                assert!(
-                    s.rows >= 128,
-                    "below 128 rows the mHC kernels take another path"
-                );
-                for g in (s.first..s.first + s.rows as usize).step_by(ROW_GROUP) {
-                    assert_eq!(g < rows, g + ROW_GROUP <= rows, "rows {rows} group {g}");
-                }
+    fn groups_are_dealt_out_once_and_packing_in_place_keeps_them() {
+        let mut seen = [0; RANKS * SLICE / GROUP];
+        for rank in 0..RANKS {
+            let mut buf: Vec<usize> = (0..RANKS * SLICE / GROUP).collect();
+            for i in 0..SLICE / GROUP {
+                seen[step_group(rank, i)] += 1;
+                buf[i] = buf[step_group(rank, i)];
+            }
+            for (i, &g) in buf[..SLICE / GROUP].iter().enumerate() {
+                assert_eq!(g, step_group(rank, i), "rank {rank}");
             }
         }
+        assert!(seen.iter().all(|&n| n == 1));
     }
 
     #[test]
-    fn offsets_cover_every_row_once_and_match_the_spans() {
-        for rows in (0..=512).filter(|&r| splits(r, 512)) {
-            let off = row_offsets(rows, 10_240);
-            assert_eq!((off[0], off[RANKS]), (0, (rows * 10_240) as i64));
-            for p in 0..RANKS {
-                assert_eq!(off[p], (own_span(p).first * 10_240) as i64);
-                assert!(off[p] < off[p + 1]);
-            }
+    fn only_whole_groups_in_a_row_are_captured() {
+        let list = |r: std::ops::Range<i32>| r.collect::<Vec<i32>>();
+        assert_eq!(capture_rows(&list(368..496)), Some(368..496));
+        assert_eq!(capture_rows(&list(0..16)), Some(0..16));
+        for bad in [list(367..495), list(368..495), Vec::new(), vec![-1; 16]] {
+            assert_eq!(capture_rows(&bad), None);
         }
-    }
-
-    #[test]
-    fn capture_goes_to_the_owner_of_each_row() {
-        // One sequence: its last 128 rows. Three packed sequences: a few rows each. None on some ranks.
-        let one: Vec<i32> = (368..496).collect();
-        let many: Vec<i32> = (100..130).chain(250..256).chain(500..512).collect();
-        for src in [one, many, vec![5], Vec::new()] {
-            let c = capture_splits(&src);
-            assert_eq!((c[0], c[RANKS]), (0, src.len()));
-            for p in 0..RANKS {
-                assert!(src[c[p]..c[p + 1]].iter().all(|&r| r as usize / SLICE == p));
-            }
-        }
+        let mut two_runs = list(0..16);
+        two_runs.extend(32..48);
+        assert_eq!(capture_rows(&two_runs), None);
     }
 }

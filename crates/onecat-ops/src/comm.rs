@@ -385,13 +385,14 @@ pub fn row_owned_ready(comm: &Comm) -> Result<bool> {
     Ok(ready != 0)
 }
 
-/// Sums `buf` (`num_rows * row_elems`) over the four ranks in place, but only the rows this rank owns
-/// (`slice_rows` per rank, from `rank * slice_rows`). Same bits as [`all_reduce`] for those rows.
+/// Sums the step's rows `step_rows` over the four ranks and writes the ones this rank owns, packed (groups of 16 rows are
+/// dealt out in turn, see `onecat/comm.h`). `rows` points at row `step_rows.start`. Same bits as [`all_reduce`] of the whole
+/// step, which ends at `step_rows.end`. The buffers must not overlap.
 pub fn reduce_scatter_rows(
     comm: &Comm,
-    buf: DeviceMutPtr,
-    num_rows: usize,
-    slice_rows: usize,
+    rows: DevicePtr,
+    packed: DeviceMutPtr,
+    step_rows: &std::ops::Range<usize>,
     row_elems: usize,
     dtype: OnecatDtype,
     stream: OnecatStream,
@@ -399,10 +400,10 @@ pub fn reduce_scatter_rows(
     check(unsafe {
         ffi::onecat_comm_reduce_scatter_rows(
             comm.raw(),
-            buf.as_mut_ptr().cast_const(),
-            buf.as_mut_ptr(),
-            num_rows as i64,
-            slice_rows as i64,
+            rows.as_ptr(),
+            packed.as_mut_ptr(),
+            step_rows.start as i64,
+            step_rows.end as i64,
             row_elems as i64,
             dtype,
             stream,
@@ -411,15 +412,25 @@ pub fn reduce_scatter_rows(
     Ok(())
 }
 
-/// In-place all-gather of consecutive byte ranges: rank `p` owns `[byte_off[p], byte_off[p + 1])` of `buf`.
-pub fn all_gather_ranges(
+/// Writes every rank's packed rows of `step_rows` into `rows` (row `step_rows.start` first), in step order.
+pub fn all_gather_rows(
     comm: &Comm,
-    buf: DeviceMutPtr,
-    byte_off: &[i64; 5],
+    packed: DevicePtr,
+    rows: DeviceMutPtr,
+    step_rows: &std::ops::Range<usize>,
+    row_bytes: usize,
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe {
-        ffi::onecat_comm_all_gather_ranges(comm.raw(), buf.as_mut_ptr(), byte_off.as_ptr(), stream)
+        ffi::onecat_comm_all_gather_rows(
+            comm.raw(),
+            packed.as_ptr(),
+            rows.as_mut_ptr(),
+            step_rows.start as i64,
+            step_rows.end as i64,
+            row_bytes as i64,
+            stream,
+        )
     })?;
     Ok(())
 }

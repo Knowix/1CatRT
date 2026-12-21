@@ -24,7 +24,7 @@ use super::engram_dump;
 use super::engram_full::{engram_full_active, engram_full_assemble, engram_full_slot};
 use super::engram_host::order::FetchAfter;
 use super::engram_host::{EngramTicket, wait_engram_ticket_and_upload};
-use super::row_owned::RowSpan;
+use super::row_owned::RowSplit;
 use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, EngramRowCodec};
 use onecat_weights::{SafetensorsSource, SourceDtype, WeightSource};
 
@@ -385,7 +385,7 @@ impl DeepseekV41Rank {
         engram: &EngramGpuWeights,
         layer_id: usize,
         num_tokens: i32,
-        held: Option<RowSpan>,
+        held: Option<RowSplit>,
         stream: OnecatStream,
     ) -> Result<()> {
         let channel = &self.engram_channels[engram.channel];
@@ -440,8 +440,8 @@ impl DeepseekV41Rank {
                 }
             }
         }
-        if let Some(own) = held {
-            return self.engram_gate_own_rows(comm, engram, full_on, own, stream);
+        if let Some(split) = held {
+            return self.engram_gate_own_rows(comm, engram, full_on, split, stream);
         }
         // V9c-s in-situ dump (diagnostic): None unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set; see engram_dump.rs.
         let dump = RefCell::new(engram_dump::try_arm(
