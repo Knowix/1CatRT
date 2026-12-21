@@ -822,7 +822,6 @@ impl ContinuousScheduler {
             };
             let mut l2_attempted = false;
             if let Some((l2_total_blocks, boundary_hash)) = l2_gdn_hit {
-                self.kv_pool.touch_parked(&l2_peek.hashes);
                 let newly_pinned = self
                     .kv_pool
                     .count_unpinned_prefix_blocks(&l2_peek.hashes[..l2_peek.l1_blocks]);

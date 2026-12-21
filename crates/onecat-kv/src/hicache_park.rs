@@ -103,16 +103,6 @@ impl PagedKvPool {
         self.hicache.as_ref().is_some_and(L2HostHiCache::is_park)
     }
 
-    /// Park layout only: marks the parked blocks a request is about to restore as the most recent ones,
-    /// so that parking another conversation to make room does not push them out of RAM first.
-    pub fn touch_parked(&mut self, hashes: &[u64]) {
-        if let Some(l2) = self.hicache.as_mut().filter(|l2| l2.is_park()) {
-            for &h in hashes {
-                l2.touch(h);
-            }
-        }
-    }
-
     /// Plans the D2H copy of an evicted KV block, after the buffer releases it caused.
     pub(crate) fn offload_block(&mut self, block_hash: u64, phys_id: usize) {
         let Some(l2) = self.hicache.as_mut() else {

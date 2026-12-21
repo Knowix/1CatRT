@@ -139,22 +139,3 @@ fn an_empty_layout_stays_off() {
     );
     assert!(!pool.has_hicache());
 }
-
-#[test]
-fn parking_the_leaving_chat_does_not_drop_the_returning_one() {
-    let mut pool = PagedKvPool::new(8, 16, true);
-    pool.enable_park(
-        ParkLayout {
-            kv_slots_per_shard: 2,
-            state_slots: 2,
-            shards: 1,
-        },
-        BPB,
-    );
-    pool.offload_block(1, 0);
-    pool.offload_block(2, 1);
-    pool.touch_parked(&[1, 555]);
-    pool.offload_block(3, 2);
-    let l2 = pool.hicache.as_ref().unwrap();
-    assert!(l2.contains(1) && !l2.contains(2) && l2.contains(3));
-}
