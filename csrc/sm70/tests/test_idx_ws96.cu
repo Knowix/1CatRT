@@ -23,6 +23,7 @@
 // (4 GPUs empty, 150 W cap) and the AER watcher: lab-notes/optb/w18-nodcp/ws96/ws96-unit.sh.
 //
 // Usage: test_idx_ws96 [--device 2] [--ctx 87040,87552,131072,196608,262144] [--rows 512] [--seed N]
+//                      [--max-context 262144]  (the engine's MAX_CONTEXT: it sets the default score buffer)
 // Exit 0 = every comparison equal and every control different; 1 = a difference or a failed call.
 
 #include "onecat/ops.h"
@@ -49,10 +50,13 @@ constexpr int kDim = 128;           // index head dim
 constexpr int kTopk = 512;          // DSV41_INDEX_TOPK
 constexpr int kCandBlocks = 2048;   // DSV41_CAND_TOPK_BLOCKS
 constexpr size_t kChunkRows = 240;  // DSV41_DCP_CHUNK_ROWS
-constexpr size_t kScoreElems = size_t{32} << 20;  // IDX_SCORE_DEFAULT_ELEMS (262K context: 262,144 x 96 is less)
+constexpr size_t kScoreElemsMin = size_t{32} << 20;  // IDX_SCORE_DEFAULT_ELEMS
 constexpr size_t kMiB = size_t{1} << 20;
 
 int g_fail = 0;
+/// `d_idx_scores` elements of the engine at its MAX_CONTEXT (dcp 1, IDX_SCORE_FIT off): max(32M, stride x 96), stride =
+/// MAX_CONTEXT (at least 32,768, a multiple of 64). Set by --max-context (default 262,144).
+size_t g_score_elems = kScoreElemsMin;
 
 #define CHECK_OK(expr)                                                                      \
   do {                                                                                      \
@@ -107,7 +111,7 @@ struct Chunk {
 };
 
 Chunk chunk_for(size_t ws_bytes, size_t total, size_t stride, bool blk) {
-  const size_t default_chunk = std::max<size_t>(1, std::min(kChunkRows, std::max<size_t>(1, kScoreElems / stride)));
+  const size_t default_chunk = std::max<size_t>(1, std::min(kChunkRows, std::max<size_t>(1, g_score_elems / stride)));
   const size_t scores_row = stride * 2;
   const size_t blk_row = blk ? std::max<size_t>(1, stride / 8) * 2 : 0;
   const size_t row = scores_row + blk_row;
@@ -198,8 +202,8 @@ bool run_arm(OnecatSession sess, OnecatStream st, const Inputs& in, DevBuf<__hal
   DevBuf<int32_t> topk(sess, rows_total * kTopk);
   DevBuf<int32_t> cand(sess, blk ? rows_total * kCandBlocks : 0);
   // Default buffers (layout None): `d_idx_scores` / `d_idx_blk_max` of the engine.
-  DevBuf<__half> sc_def(sess, ch.in_ws ? 0 : std::max(kScoreElems, ch.rows * stride));
-  DevBuf<__half> bm_def(sess, ch.in_ws || !blk ? 0 : std::max(kScoreElems / 8, ch.rows * blk_stride));
+  DevBuf<__half> sc_def(sess, ch.in_ws ? 0 : std::max(g_score_elems, ch.rows * stride));
+  DevBuf<__half> bm_def(sess, ch.in_ws || !blk ? 0 : std::max(g_score_elems / 8, ch.rows * blk_stride));
   if (!olb.ok() || !ocnt.ok() || !topk.ok() || !cand.ok() || !sc_def.ok() || !bm_def.ok()) {
     std::fprintf(stderr, "[FAIL] allocation\n");
     ++g_fail;
@@ -364,6 +368,7 @@ std::vector<int> parse_list(const char* s) {
 
 int main(int argc, char** argv) {
   int device = 2, rows = 512;
+  long long max_context = 262144;
   uint64_t seed = 0x96D5;
   std::vector<int> ctx = {87040, 87552, 131072, 196608, 262144};
   for (int i = 1; i + 1 < argc; i += 2) {
@@ -372,10 +377,21 @@ int main(int argc, char** argv) {
     else if (k == "--rows") rows = std::atoi(argv[i + 1]);
     else if (k == "--seed") seed = std::strtoull(argv[i + 1], nullptr, 0);
     else if (k == "--ctx") ctx = parse_list(argv[i + 1]);
+    else if (k == "--max-context") max_context = std::atoll(argv[i + 1]);
     else {
       std::fprintf(stderr, "unknown argument %s\n", k.c_str());
       return 2;
     }
+  }
+  for (int c : ctx)
+    if (c > max_context) {
+      std::fprintf(stderr, "--ctx %d is above --max-context %lld\n", c, max_context);
+      return 2;
+    }
+  {
+    const size_t mc = static_cast<size_t>(std::max<long long>(max_context, 32768));
+    const size_t stride = (std::max<size_t>(mc, 2048 * 8) + 63) / 64 * 64;
+    g_score_elems = std::max(kScoreElemsMin, stride * 96);
   }
   OnecatSession sess = nullptr;
   if (onecat_session_create(device, &sess) != ONECAT_OK) {
@@ -383,8 +399,8 @@ int main(int argc, char** argv) {
     return 1;
   }
   OnecatStream st = onecat_session_compute_stream(sess);
-  std::printf("test_idx_ws96 device=%d rows=%d seed=%#llx heads=%d topk=%d\n", device, rows,
-              static_cast<unsigned long long>(seed), kHeads, kTopk);
+  std::printf("test_idx_ws96 device=%d rows=%d seed=%#llx heads=%d topk=%d max_context=%lld score_elems=%zu\n", device,
+              rows, static_cast<unsigned long long>(seed), kHeads, kTopk, max_context, g_score_elems);
   int cases = 0;
   for (int c : ctx)
     for (int ratio : {1, 2})
