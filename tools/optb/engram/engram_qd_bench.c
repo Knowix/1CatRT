@@ -4,7 +4,7 @@
 //   engram_qd_bench FILE BASE BYTES SEED pread THREADS SECONDS   blocking pread, THREADS plain threads (queue depth = THREADS)
 //   engram_qd_bench FILE BASE BYTES SEED uring QD SECONDS        io_uring (raw system calls), one thread, QD reads in flight
 //
-// Reads are uniform over the 4 KiB pages of [BASE, BASE + BYTES). One line per run: rate, latency percentiles, CPU time,
+// Reads are uniform over the whole 4 KiB pages inside [BASE, BASE + BYTES). One line per run: rate, latency percentiles, CPU time,
 // and the device's own counters: `other` = reads / written MiB the device served beyond this process (contention check).
 // build: gcc -O2 -pthread -o engram_qd_bench engram_qd_bench.c
 #define _GNU_SOURCE
@@ -46,6 +46,16 @@ static void die(const char* what, int e) {
     fprintf(stderr, "%s: %s\n", what, strerror(e));
     exit(1);
 }
+// A failed or short read: say which, where, and what a plain pread of the same page gives, then stop.
+static void bad_read(uint64_t at, int res) {
+    void* b;
+    if (posix_memalign(&b, PAGE, PAGE)) die("alloc", ENOMEM);
+    ssize_t r = pread(fd, b, PAGE, (off_t) at);
+    int e = errno;
+    fprintf(stderr, "read at %llu: %s %d; pread of the same page: %lld%s%s\n", (unsigned long long) at,
+            res < 0 ? strerror(-res) : "short,", res, (long long) r, r < 0 ? " " : "", r < 0 ? strerror(e) : "");
+    exit(1);
+}
 static void rec(double s) {
     uint64_t b = (uint64_t) (s * 1e6 / 4);
     atomic_fetch_add_explicit(&hist[b < NB ? b : NB - 1], 1, memory_order_relaxed);
@@ -70,7 +80,9 @@ static void* pread_main(void* p) {
     void* b;
     if (posix_memalign(&b, PAGE, PAGE)) die("alloc", ENOMEM);
     for (double t = now(); t < j->end; j->n++) {
-        if (pread(fd, b, PAGE, off(&j->seed)) != PAGE) die("pread", errno ? errno : EIO);
+        uint64_t at = off(&j->seed);
+        ssize_t r = pread(fd, b, PAGE, (off_t) at);
+        if (r != PAGE) bad_read(at, r < 0 ? -errno : (int) r);
         double e = now();
         rec(e - t);
         t = e;
@@ -109,6 +121,7 @@ static uint64_t run_uring(unsigned qd) {
     if (posix_memalign((void**) &buf, PAGE, (size_t) qd * PAGE)) die("alloc", ENOMEM);
     double *t0 = calloc(qd, sizeof *t0), end = now() + secs;
     unsigned *fr = calloc(qd, sizeof *fr), nf = qd, fly = 0;
+    uint64_t* at = calloc(qd, sizeof *at);
     for (unsigned i = 0; i < qd; i++) fr[i] = i;
     uint64_t n = 0, s = seed;
     for (;;) {
@@ -120,7 +133,7 @@ static uint64_t run_uring(unsigned qd) {
             sq[k] = (struct io_uring_sqe){.opcode = IORING_OP_READ, .fd = fd, .off = off(&s),
                                           .addr = (uint64_t) (buf + (size_t) i * PAGE), .len = PAGE, .user_data = i};
             arr[k] = k;
-            t0[i] = t;
+            t0[i] = t, at[i] = sq[k].off;
         }
         atomic_store_explicit(stail, tail, memory_order_release);
         fly += sub;
@@ -132,7 +145,7 @@ static uint64_t run_uring(unsigned qd) {
         uint32_t h = atomic_load_explicit(chead, memory_order_relaxed);
         for (; h != atomic_load_explicit(ctail, memory_order_acquire); h++) {
             struct io_uring_cqe* e = &cq[h & cm];
-            if (e->res != (int) PAGE) die("read", e->res < 0 ? -e->res : EIO);
+            if (e->res != (int) PAGE) bad_read(at[e->user_data], e->res);
             rec(t - t0[e->user_data]);
             fr[nf++] = (unsigned) e->user_data;
             fly--, n++;
@@ -152,8 +165,10 @@ static double pct(uint64_t n, double q) {
 int main(int c, char** v) {
     if (c != 8) return fprintf(stderr, "usage: FILE BASE BYTES SEED pread|uring DEPTH SECONDS\n"), 2;
     int depth = atoi(v[6]);
-    base = (strtoull(v[2], 0, 10) + PAGE - 1) / PAGE * PAGE;
-    pages = strtoull(v[3], 0, 10) / PAGE - 1;
+    uint64_t from = strtoull(v[2], 0, 10), end = from + strtoull(v[3], 0, 10);
+    base = (from + PAGE - 1) / PAGE * PAGE;
+    if (end < base + PAGE) return fprintf(stderr, "no whole page in the range\n"), 2;
+    pages = (end - base) / PAGE;
     seed = strtoull(v[4], 0, 10) * 0x100000001B3ull;
     secs = atof(v[7]);
     int ur = !strcmp(v[5], "uring");
