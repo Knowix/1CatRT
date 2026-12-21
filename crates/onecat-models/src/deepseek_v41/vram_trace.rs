@@ -7,7 +7,10 @@
 // CUDA context, cuBLAS/cuBLASLt handles and workspaces, allocation rounding and anything not
 // allocated through `DeviceBuffer`. Off by default; a mark is one `cudaMemGetInfo` call.
 
-use onecat_ops::{Session, device_query, live_device_buffer_bytes};
+use onecat_ops::{
+    Session, device_query, live_device_buffer_bytes, peak_device_buffer_bytes,
+    reset_peak_device_buffer_bytes,
+};
 use tracing::info;
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -90,6 +93,7 @@ fn trace_on() -> bool {
 /// at step N+1) and once more when the rank is dropped (end of the run, before any buffer is freed:
 /// this is the struct's first field). Logs step 1 ("after load"), step 2 (after the first step,
 /// i.e. the first prefill chunk), every new low by more than 1 MiB, every 256th step and the end.
+/// `peak_buffers_mib` is the most our own buffers held at any moment since step 1, also inside a step.
 pub(super) struct VramRuntime {
     on: bool,
     sparse: bool,
@@ -119,6 +123,9 @@ impl VramRuntime {
             return;
         }
         self.steps += 1;
+        if self.steps == 1 {
+            reset_peak_device_buffer_bytes(self.device_id);
+        }
         let prev_tokens = self.last_tokens;
         self.last_tokens = num_tokens;
         if self.sparse && sparse_skip(self.steps, prev_tokens, num_tokens) {
@@ -161,6 +168,7 @@ impl VramRuntime {
                 info.total_vram_bytes.saturating_sub(free) as f64 / MIB
             ),
             live_buffers_mib = format!("{:.1}", live_device_buffer_bytes(self.device_id) as f64 / MIB),
+            peak_buffers_mib = format!("{:.1}", peak_device_buffer_bytes(self.device_id) as f64 / MIB),
             "DSV41 VRAM runtime"
         );
     }

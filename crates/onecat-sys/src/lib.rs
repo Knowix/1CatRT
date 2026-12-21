@@ -294,10 +294,47 @@ pub struct DeviceBuffer {
 static LIVE_DEVICE_BUFFER_BYTES: [std::sync::atomic::AtomicU64; 16] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Highest value of `LIVE_DEVICE_BUFFER_BYTES` since the last `reset_peak_device_buffer_bytes`: shows
+/// buffers that live inside one step only, which a sample between two steps cannot see.
+static PEAK_DEVICE_BUFFER_BYTES: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+fn bytes_slot(
+    table: &'static [std::sync::atomic::AtomicU64; 16],
+    device_id: i32,
+) -> Option<&'static std::sync::atomic::AtomicU64> {
+    usize::try_from(device_id).ok().and_then(|d| table.get(d))
+}
+
 fn live_bytes_slot(device_id: i32) -> Option<&'static std::sync::atomic::AtomicU64> {
-    usize::try_from(device_id)
-        .ok()
-        .and_then(|d| LIVE_DEVICE_BUFFER_BYTES.get(d))
+    bytes_slot(&LIVE_DEVICE_BUFFER_BYTES, device_id)
+}
+
+fn note_device_buffer_alloc(device_id: i32, nbytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(live) = live_bytes_slot(device_id) else {
+        return;
+    };
+    let now = live.fetch_add(nbytes, Relaxed) + nbytes;
+    if let Some(peak) = bytes_slot(&PEAK_DEVICE_BUFFER_BYTES, device_id) {
+        peak.fetch_max(now, Relaxed);
+    }
+}
+
+/// Highest sum of live `DeviceBuffer` sizes on `device_id` since the last reset (requested bytes).
+pub fn peak_device_buffer_bytes(device_id: i32) -> u64 {
+    bytes_slot(&PEAK_DEVICE_BUFFER_BYTES, device_id)
+        .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Starts a new peak at what is live now.
+pub fn reset_peak_device_buffer_bytes(device_id: i32) {
+    if let Some(peak) = bytes_slot(&PEAK_DEVICE_BUFFER_BYTES, device_id) {
+        peak.store(
+            live_device_buffer_bytes(device_id),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
 }
 
 /// Sum of the sizes of all live `DeviceBuffer`s on `device_id` (requested bytes, not rounded).
@@ -325,9 +362,7 @@ impl DeviceBuffer {
         let mut ptr: *mut c_void = ptr::null_mut();
         check(unsafe { ffi::onecat_vram_alloc(sess.raw(), nbytes, &mut ptr) })?;
         let device_id = sess.device_id();
-        if let Some(a) = live_bytes_slot(device_id) {
-            a.fetch_add(nbytes as u64, std::sync::atomic::Ordering::Relaxed);
-        }
+        note_device_buffer_alloc(device_id, nbytes as u64);
         Ok(Self {
             sess_raw: sess.raw(),
             ptr,
