@@ -22,11 +22,17 @@
 // before them keep the last `d_block_in` that was exchanged. It is a normal value and the same on every rank, so the experts
 // pick the same rows everywhere. Only an exchange writes `d_block_in`; the rank's packed rows before the range hold leftovers.
 //
+// The drafter capture lists the last 128 rows of a step. More than 127 rows before the next state some of them are stale, and
+// none is read there: the drafter reads the 128 positions before its anchor (`mla_dspark_engram.cu`, `mla_dspark_generic.cuh`),
+// and it drafts only from the prompt end on. Such a step captures and commits nothing (`RowSplit::capture_is_exact`).
+//
+// Not with decode context parallelism (DCP): no test covers it, so the switch refuses to arm.
+//
 // Anything new that reads the residual state must handle `held` (see `forward_prepared_layer_range`).
 
 use std::ops::Range;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
@@ -39,7 +45,7 @@ use onecat_ops::{
 use super::DeepseekV41Rank;
 use super::engram::{EngramGpuWeights, engram_gate};
 use super::engram_full::engram_full_slot;
-use super::prompt_skip::{prompt_row_tail, prompt_rows_read};
+use super::prompt_skip::{prompt_cut_reach, prompt_row_tail, prompt_rows_read};
 use super::types::DSV41_RMS_EPS;
 use crate::GraphCaptureDims;
 use crate::blocks::require_comm;
@@ -72,6 +78,24 @@ impl RowSplit {
         });
         self.rows - n..self.rows
     }
+
+    /// Whether the last `count` rows of the step are exact at the input of every layer the drafter capture reads. Rows that
+    /// `read_of` adds to fill a group do not count.
+    fn capture_is_exact(self, count: usize) -> bool {
+        self.tail.is_none_or(|(keep, gap)| {
+            count.saturating_add(gap) <= prompt_cut_reach(AUX_LAST - 1, keep)
+        })
+    }
+}
+
+/// Why this rank cannot run the switch, `None` = it can. `ready`: one TP4 group over host-mapped memory.
+fn refusal(ready: bool, tp_size: usize, hc_count: i32, dcp_size: usize) -> Option<&'static str> {
+    if !ready || tp_size != RANKS || hc_count != 4 {
+        return Some("needs one TP4 group over host-mapped memory (flat path)");
+    }
+    (dcp_size != 1).then_some(
+        "does not run with decode context parallelism: set ONECAT_DSV41_NODCP=1 or leave it off",
+    )
 }
 
 /// Switch state of one rank.
@@ -157,10 +181,9 @@ impl DeepseekV41Rank {
                 Some(c) => c.world_size() == RANKS as i32 && ops_comm::row_owned_ready(c)?,
                 None => false,
             };
-            ensure!(
-                ready && self.tp_size == RANKS && self.hc_count == 4,
-                "ONECAT_DSV41_ROW_OWNED=1 needs one TP4 group over host-mapped memory (flat path)"
-            );
+            if let Some(why) = refusal(ready, self.tp_size, self.hc_count, self.dcp_size) {
+                bail!("ONECAT_DSV41_ROW_OWNED=1 {why}");
+            }
             self.row_owned.armed = true;
             if self.rank == 0 {
                 tracing::info!(
@@ -196,6 +219,12 @@ impl DeepseekV41Rank {
         if !logits_read {
             split.tail = None;
         }
+        let captured = self.dspark.as_ref().map_or(0, |d| d.aux_capture_count);
+        let captured = usize::try_from(captured).unwrap_or(0);
+        let drop_capture = captured > 0 && !split.capture_is_exact(captured);
+        if drop_capture {
+            self.spec_drop_prefill_capture();
+        }
         // Evidence: one rank-0 line per step that takes the path. `left_out`: rows not exchanged, summed over all layers.
         if self.rank == 0 {
             let left_out: usize = (0..self.layers.len()).map(|l| split.read_of(l).start).sum();
@@ -205,6 +234,7 @@ impl DeepseekV41Rank {
                 slice = SLICE,
                 ?gap,
                 left_out,
+                drop_capture,
                 "row-owned residual step"
             );
         }
@@ -508,6 +538,58 @@ mod tests {
         let n = [24, 25, 26, 27, 28].map(|l| s.read_of(l).len());
         assert_eq!(n, [512, 400, 272, 144, 16]);
         assert_eq!(s.read_of(39).len(), GROUP, "never empty");
+    }
+
+    #[test]
+    fn decode_context_parallelism_is_refused() {
+        assert_eq!(refusal(true, 4, 4, 1), None);
+        for dcp in [0, 2, 4] {
+            let why = refusal(true, 4, 4, dcp).expect("DCP must be refused");
+            assert!(why.contains("decode context parallelism"), "{why}");
+        }
+        for (ready, tp, hc) in [(false, 4, 4), (true, 2, 4), (true, 8, 4), (true, 4, 1)] {
+            assert!(refusal(ready, tp, hc, 1).is_some_and(|w| w.contains("TP4")));
+        }
+    }
+
+    /// CHECKPOINT-34 G-1. Rows are named by their distance to the next state S: the step's last row lies `gap + 1` before it.
+    /// Layer L's output is exact for the last `reach(L)` rows before S, the drafter reads the last 128 before its anchor.
+    #[test]
+    fn a_capture_is_kept_only_when_all_its_rows_are_exact() {
+        let (keep, window) = (2_668, SLICE);
+        let exact = 255; // at layer 39's input: the row before S and the two times 127 rows below it
+        let mut dropped = 0;
+        for gap in 0..=2 * exact {
+            for count in [16, 64, window] {
+                let s = RowSplit {
+                    rank: 0,
+                    rows: 512,
+                    tail: Some((keep, gap)),
+                };
+                let farthest = gap + count;
+                assert_eq!(s.capture_is_exact(count), farthest <= exact);
+                if s.capture_is_exact(count) {
+                    let read = s.read_of(AUX_LAST - 1);
+                    assert!(read.start <= 512 - count, "captured row not exchanged");
+                } else {
+                    dropped += 1;
+                    assert!(
+                        gap >= window,
+                        "gap {gap}: a row the drafter reads was dropped"
+                    );
+                }
+            }
+        }
+        assert!(dropped > 0);
+        let all = RowSplit {
+            rank: 0,
+            rows: 512,
+            tail: None,
+        };
+        assert!(
+            all.capture_is_exact(window),
+            "without a gap every row is exact"
+        );
     }
 
     #[test]

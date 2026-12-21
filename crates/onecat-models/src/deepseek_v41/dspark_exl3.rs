@@ -421,10 +421,7 @@ impl DeepseekV41Rank {
         }
         // W16 skip step: Layers 37..39 do not run, so capture and commit nothing (stale rows otherwise).
         if self.prompt_skip_active(&mapped.forward_dims()) {
-            self.dspark_clear_aux_capture();
-            if let Some(s) = self.spec.as_mut() {
-                s.pending_prefill_ctx = None;
-            }
+            self.spec_drop_prefill_capture();
             return Ok(());
         }
         let ctx = self.dspark_prepare_prefill_aux(mapped, stream)?;
@@ -432,6 +429,14 @@ impl DeepseekV41Rank {
             s.pending_prefill_ctx = (!ctx.0.is_empty()).then_some(ctx);
         }
         Ok(())
+    }
+
+    /// Neither captures nor commits the rows of the prepared step.
+    pub(super) fn spec_drop_prefill_capture(&mut self) {
+        self.dspark_clear_aux_capture();
+        if let Some(s) = self.spec.as_mut() {
+            s.pending_prefill_ctx = None;
+        }
     }
 
     /// After every forward: commit a normal step's captured rows to the ctx ring (dspark mode).
