@@ -47,6 +47,7 @@ impl ContinuousScheduler {
         let mut max_blocks = 1usize;
         let use_mtp = self.mtp_steps > 0;
         let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
+        let mut skip_cut = self.prompt_skip_enabled().then_some(0u8); // W16: every chunk must qualify
         if hold_tails {
             let any_parked = self.running.iter().any(|s| {
                 s.is_prefilling()
@@ -93,6 +94,7 @@ impl ContinuousScheduler {
             };
 
             let end = start + chunk;
+            skip_cut = self.prompt_chunk_cut(skip_cut, idx, start, end);
             let produces_output = end == prompt_len;
             let generated_prefix = if produces_output && self.running[idx].req.token_mask.is_some()
             {
@@ -241,6 +243,7 @@ impl ContinuousScheduler {
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
 
         Some(ScheduledStep {
+            prompt_lookahead: self.plan_prompt_lookahead(&seqs),
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: token_ids.len() as i32,
@@ -258,6 +261,7 @@ impl ContinuousScheduler {
                 max_q_len,
                 max_kv_len,
                 is_pure_decode: false,
+                prompt_skip_cut: skip_cut.unwrap_or(0),
                 mtp_shifted_tokens,
                 mtp_seq_slots,
                 mtp_produces_output,
@@ -481,6 +485,7 @@ impl ContinuousScheduler {
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
         Some(ScheduledStep {
+            prompt_lookahead: Vec::new(),
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: token_ids.len() as i32,
@@ -498,6 +503,7 @@ impl ContinuousScheduler {
                 max_q_len,
                 max_kv_len,
                 is_pure_decode: false,
+                prompt_skip_cut: 0,
                 mtp_shifted_tokens,
                 mtp_seq_slots,
                 mtp_produces_output,
@@ -738,6 +744,7 @@ impl ContinuousScheduler {
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
 
         Some(ScheduledStep {
+            prompt_lookahead: Vec::new(),
             input: StepInput {
                 lora_adapter_ids: super::adapter_ids(&seqs),
                 num_tokens: actual_seqs as i32,
@@ -755,6 +762,7 @@ impl ContinuousScheduler {
                 max_q_len: 1,
                 max_kv_len,
                 is_pure_decode: true,
+                prompt_skip_cut: 0,
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),

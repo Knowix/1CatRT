@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 
 use anyhow::Result;
-use onecat_models::PrefillLaneRunner;
+use onecat_models::{GraphKvLimits, PrefillLaneRunner, key_bucket};
 use onecat_ops::{Comm, Session, SmPartition};
 use onecat_plan::{PrefillLaneTier, SM70ExecutionPlan};
 use tracing::{error, info, warn};
@@ -250,7 +250,7 @@ pub(super) fn recreate_lane_runners_after_wake(
     }
 }
 
-/// Tracks which lazy CUDA Graph buckets (`> 4`) have already been captured so the coordinator
+/// Tracks which lazy CUDA Graph buckets (`> 4`, decode: graph keys) have already been captured so the coordinator
 /// drains any in-flight Mini-PD Prefill Lane chunk and runs one-time lazy graph capture cleanly
 /// on `primary` (preventing concurrent `cudaStreamBeginCapture` vs `LaneWorker` execution).
 #[derive(Default)]
@@ -273,7 +273,7 @@ impl CapturedGraphTracker {
         work: &ScheduledWork,
         graph_buckets: &[usize],
         mtp_graph_buckets: &[usize],
-        max_kv: i32,
+        max_kv: impl Into<GraphKvLimits>,
     ) -> bool {
         if let ScheduledWork::Standard(s) = work
             && (!s.input.vision_inputs.is_empty() || !s.input.lora_adapter_ids.is_empty())
@@ -288,28 +288,22 @@ impl CapturedGraphTracker {
         work: &ScheduledWork,
         graph_buckets: &[usize],
         mtp_graph_buckets: &[usize],
-        max_kv: i32,
+        max_kv: impl Into<GraphKvLimits>,
     ) -> bool {
+        let max_kv = max_kv.into();
         match work {
             ScheduledWork::Standard(s) => {
                 let inp = &s.input;
-                if !inp.is_pure_decode
-                    || !inp.lora_adapter_ids.is_empty()
-                    || inp.max_kv_len > max_kv
-                {
+                if !inp.is_pure_decode || !inp.lora_adapter_ids.is_empty() {
                     return false;
                 }
-                let Some(b) = graph_buckets
-                    .iter()
-                    .copied()
-                    .find(|&cap| cap >= inp.num_seqs as usize)
-                else {
+                let Some(key) = max_kv.pick(graph_buckets, inp.num_seqs, inp.max_kv_len) else {
                     return false;
                 };
-                b > 4 && self.decode.insert(b)
+                key_bucket(key) > 4 && self.decode.insert(key)
             }
             ScheduledWork::MtpRound(m) => {
-                if m.round.max_kv_len > max_kv {
+                if m.round.max_kv_len > max_kv.short {
                     return false;
                 }
                 let Some(b) = mtp_graph_buckets
@@ -674,6 +668,7 @@ mod tests {
                 max_q_len: 1,
                 max_kv_len: 16,
                 is_pure_decode,
+                prompt_skip_cut: 0,
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),
@@ -692,6 +687,7 @@ mod tests {
             hicache_evict_ops: Vec::new(),
             hicache_prefetch_ops: Vec::new(),
             ngram_prefix_seeds: Vec::new(),
+            prompt_lookahead: Vec::new(),
             penalty_csr: None,
         })
     }
@@ -743,6 +739,13 @@ mod tests {
         // Reset after Sleep/Wake re-arms lazy capture guard.
         tracker.reset();
         assert!(tracker.needs_lazy_capture(&dummy_mtp(8, 7), &buckets, &buckets, 128));
+        // W22: the long graph of a bucket is its own lazy capture (dummy steps: 16 tokens).
+        let long = GraphKvLimits { short: 8, long: 16 };
+        assert!(tracker.needs_lazy_capture(&dummy_step(8, true), &buckets, &buckets, long));
+        assert!(!tracker.needs_lazy_capture(&dummy_step(8, true), &buckets, &buckets, long));
+        assert!(!tracker.needs_lazy_capture(&dummy_step(4, true), &buckets, &buckets, long));
+        assert!(tracker.needs_lazy_capture(&dummy_step(8, true), &buckets, &buckets, 128));
+        assert!(!tracker.needs_lazy_capture(&dummy_mtp(16, 7), &buckets, &buckets, long));
     }
 
     #[test]
