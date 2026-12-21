@@ -202,6 +202,10 @@ pub(super) struct Mistral5LatentMoEWeights {
     pub(super) _owned_bufs: Vec<DeviceBuffer>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "built once per layer at load; `Dense` holds DeviceBuffers, which grew by 8 bytes for weight blocks (#49)"
+)]
 pub(super) enum Mistral5FfnWeights {
     None,
     Dense(Mistral5DenseFfnWeights),
