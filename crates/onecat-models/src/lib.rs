@@ -7,6 +7,7 @@ pub mod gemma4;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
+mod long_graph;
 pub mod mistral5;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
@@ -30,6 +31,10 @@ pub use gemma4::Gemma4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
+pub use long_graph::{
+    GraphKvLimits, LONG_DECODE_GRAPH_BASE, boot_graph_keys, is_long_graph_key, key_bucket,
+    prepare_keyed_capture,
+};
 pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
@@ -88,6 +93,11 @@ pub struct StepInput {
     pub max_q_len: i32,
     pub max_kv_len: i32,
     pub is_pure_decode: bool,
+    /// Long-prompt skip hint (opt-in, `ONECAT_DSV41_PROMPT_SKIP=1`; always `false` otherwise): every row
+    /// of this step is an intermediate prompt row whose upper-layer outputs no later step reads, so a
+    /// model that supports it may stop after its last KV-source layer (DeepSeek-V4.1: Layer 20, KV only).
+    /// Set only by the single-stage prefill scheduler; models that do not support it ignore it.
+    pub prompt_skip_upper: bool,
     /// Shifted input tokens `[t_1..t_L]` for MTP prefill KV sync (`len == num_tokens` on prefill).
     pub mtp_shifted_tokens: Vec<i32>,
     /// Stable per-sequence MTP hidden/draft0 slot index (`len == num_seqs` when MTP is active).
@@ -300,6 +310,21 @@ pub trait ModelRunner: Send {
     /// Maximum `max_kv_len` valid for captured decode CUDA Graphs.
     fn graph_max_kv_len(&self) -> i32;
 
+    /// Capture length of a second set of decode graphs for steps above `graph_max_kv_len` (0 = no such set).
+    fn long_graph_max_kv_len(&self) -> i32 {
+        0
+    }
+
+    /// `prepare_graph_capture` for the second set, at `long_graph_max_kv_len`.
+    fn prepare_long_graph_capture(
+        &mut self,
+        _sess: &Session,
+        _bucket_size: usize,
+        _stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        bail!("this model has no long decode graphs")
+    }
+
     /// Number of usable KV blocks available to the scheduler (excluding the reserved dummy block).
     fn usable_kv_blocks(&self) -> usize;
 
@@ -331,6 +356,9 @@ pub trait ModelRunner: Send {
     /// Releases physical recurrent-state slots owned by finished, cancelled, or preempted
     /// logical active slots back to the decoupled physical GDN pool.
     fn release_gdn_slots(&mut self, _slots: &[i32]) {}
+
+    /// The prompt tokens that follow this eager prefill step (empty unless `ONECAT_DSV41_ENGRAM_READAHEAD=1`).
+    fn prompt_lookahead(&self, _next: &[deepseek_v41::PromptLookahead]) {}
 
     /// Active acceleration profile resolved for this model runner.
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
