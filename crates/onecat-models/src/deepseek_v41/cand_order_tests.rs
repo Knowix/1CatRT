@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use super::long_graph::{long_graph_kv_len, parse_long_graphs};
 use super::types::{
     DSV41_CAND_PRUNE_MIN_COMP, DSV41_CAND_SOURCE_LAYER, DSV41_CAND_TOPK_BLOCKS,
     DSV41_GRAPH_MAX_KV_LEN, DSV41_INDEX_TOPK, DSV41_TOPK_FLAG_DETERMINISTIC,
@@ -93,6 +94,43 @@ fn graph_and_eager_switch_regime_at_the_same_kv_length() {
             }
         }
     }
+}
+
+#[test]
+fn long_graphs_are_off_by_default_and_plain_decode_only() {
+    for v in [None, Some(""), Some("0"), Some(" off ")] {
+        assert!(!parse_long_graphs(v).unwrap(), "{v:?}");
+    }
+    assert!(parse_long_graphs(Some("1")).unwrap() && parse_long_graphs(Some("on")).unwrap());
+    for v in ["2", "true", "yes", "ON"] {
+        assert!(parse_long_graphs(Some(v)).is_err(), "{v}");
+    }
+    for max_context in [4_096, 16_383, 16_384, 16_385, 65_536, 262_144] {
+        assert_eq!(long_graph_kv_len(false, false, max_context), 0);
+        assert_eq!(long_graph_kv_len(true, true, max_context), 0, "drafting on");
+        let want = if max_context > 16_384 { max_context } else { 0 };
+        assert_eq!(long_graph_kv_len(true, false, max_context), want);
+    }
+}
+
+#[test]
+fn long_graph_runs_the_regime_eager_runs_above_the_threshold() {
+    // A long graph is captured at MAX_CONTEXT and replayed for 16,385..=MAX_CONTEXT tokens: on every index-source
+    // layer it must hold the algorithm eager picks from the real length.
+    let stride = cap_stride(262_144);
+    let cap = long_graph_kv_len(true, false, 262_144) as i32;
+    let kvs = (16_385..=262_144).filter(|k| k % 1_021 == 0 || *k < 16_500 || *k > 262_100);
+    for kv in kvs {
+        for layer in (0..43).filter(|&l| dsv41_is_index_source(l)) {
+            assert_eq!(
+                mode_b_at(layer, kv, (kv + BLOCK - 1) / BLOCK),
+                mode_b_at(layer, cap, stride),
+                "layer {layer}, kv {kv}"
+            );
+        }
+    }
+    // Negative control: at 16,384 the regimes differ, so the long graph must not run there.
+    assert!(!mode_b_at(24, 16_384, 1_024) && mode_b_at(24, cap, stride));
 }
 
 /// `onecat_attn_mla_index_topk_merge` launcher (mla_indexer_topk.cu): the warp-atomic unsorted kernel runs iff this.

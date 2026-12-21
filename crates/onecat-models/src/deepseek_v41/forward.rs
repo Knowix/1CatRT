@@ -6,7 +6,6 @@ use std::ffi::c_void;
 use std::ptr;
 
 use anyhow::Result;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::spec as ops_spec;
@@ -24,9 +23,7 @@ use crate::{
 
 use super::DeepseekV41Rank;
 use super::engram_host::order::l1_first;
-use super::types::{
-    DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS,
-};
+use super::types::{DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS};
 
 impl DeepseekV41Rank {
     /// Final PP stage: delayed mHC collapse + RMSNorm -> optional row gather -> `lm_head` -> local argmax.
@@ -456,27 +453,16 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
-        // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
-        super::engram_dump::note_graph_capture();
-        self.localkv.reset_step();
-        let dims = self.step_io.prepare_decode_graph_capture(
-            bucket_size,
-            self.dummy_kv_block,
-            self.block_size,
-            self.dummy_state_slot,
-            self.graph_max_kv_len,
-            stream,
-        )?;
-        for channel in &self.engram_channels {
-            ops_mem::memset_async(
-                DeviceMutPtr::from_buf(&channel.raw),
-                0,
-                bucket_size * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES,
-                stream,
-            )?;
-        }
-        self.spec_graph_decode_capture(bucket_size, stream)?;
-        Ok(dims)
+        self.prepare_decode_capture(bucket_size, self.graph_max_kv_len, stream)
+    }
+
+    fn prepare_long_graph_capture(
+        &mut self,
+        _sess: &Session,
+        bucket_size: usize,
+        stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        self.prepare_decode_capture(bucket_size, self.long_graph_max_kv_len, stream)
     }
 
     fn prepare_graph_replay(
@@ -606,6 +592,10 @@ impl ModelRunner for DeepseekV41Rank {
 
     fn graph_max_kv_len(&self) -> i32 {
         self.graph_max_kv_len
+    }
+
+    fn long_graph_max_kv_len(&self) -> i32 {
+        self.long_graph_max_kv_len
     }
 
     fn usable_kv_blocks(&self) -> usize {

@@ -26,11 +26,11 @@ use super::engram_late::EngramLateRank;
 use super::exl3_dense::for_each_exl3_dense_fp16;
 use super::localidx::LocalIdx;
 use super::types::{
-    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_PRUNE_MIN_COMP,
-    DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES,
-    DSV41_INDEX_TOPK, DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_TOPK_FLAG_DETERMINISTIC,
-    DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig, SPEC_HIST_ROWS,
-    dsv41_engram_channel, dsv41_graph_max_kv_len, resolve_dsv41_prefix_snapshot_slots,
+    DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
+    DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
+    DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_TOPK_FLAG_DETERMINISTIC, DSV41_WIN_RING_LEN,
+    PP_ASYNC_MAX_TOKENS, PipelineStageConfig, SPEC_HIST_ROWS, dsv41_engram_channel,
+    resolve_dsv41_prefix_snapshot_slots,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::win_rings::{
@@ -301,16 +301,8 @@ impl DeepseekV41Rank {
             };
         let max_step_tokens = plan.prefill_chunk.max(max_batch).max(256);
         let max_blocks_per_seq_cap = plan.max_context.div_ceil(plan.block_size) + 1;
-        // Decode/verify graphs are captured at `DSV41_GRAPH_MAX_KV_LEN`, not MAX_CONTEXT: a capture at MAX_CONTEXT
-        // switched Layers 24/28/32/36 to candidate pruning on every graph step, which eager uses only above 16,384
-        // tokens (A3-1). Longer decode steps run eager (engine bucket check `kv_len <= graph_max_kv_len`).
-        let graph_max_kv_len = dsv41_graph_max_kv_len(plan.max_context) as i32;
-        info!(
-            rank,
-            max_context = plan.max_context,
-            cand_prune_above = DSV41_CAND_PRUNE_MIN_COMP,
-            "DeepSeek-V4.1 graph capture kv_len={graph_max_kv_len} (decode steps above it run eager)"
-        );
+        let (graph_max_kv_len, long_graph_max_kv_len) =
+            super::long_graph::resolve_capture_lens(rank, plan.max_context)?;
         let max_comp_cap = plan.max_context.max(32768);
         let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 4) + 2048)
             .min(max_comp_cap)
@@ -997,6 +989,7 @@ impl DeepseekV41Rank {
             prefix_slot_start,
             num_prefix_slots,
             graph_max_kv_len,
+            long_graph_max_kv_len,
             idx_score_chunk_rows,
             idx_score_stride,
             engram_gather_chunk_rows,

@@ -26,7 +26,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::PoolingStrategy;
+use onecat_models::{GraphKvLimits, PoolingStrategy};
 use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
@@ -301,11 +301,7 @@ impl OnecatEngine {
         let gdn_prefix_slot_start = reports
             .first()
             .map_or((usable_gdn_slots + 1) as i32, |r| r.gdn_prefix_slot_start);
-        let graph_max_kv_len = reports
-            .iter()
-            .map(|r| r.graph_max_kv_len)
-            .min()
-            .unwrap_or(0);
+        let graph_max_kv_len = GraphKvLimits::min_over(reports.iter().map(|r| r.graph_max_kv_len));
         let kv_host_bytes_per_block = reports
             .iter()
             .map(|r| r.kv_host_bytes_per_block)

@@ -9,7 +9,7 @@ use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
 use onecat_models::{
     ForwardOutcome, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
-    StepCancelContext, StepInput, spec_graph_key,
+    StepCancelContext, StepInput, key_bucket, spec_graph_key,
 };
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
@@ -598,7 +598,7 @@ fn execute_rank_step(
     match replay_bucket {
         Some(bucket) => {
             st.runner
-                .prepare_graph_replay(&ctx.sess, &step.input, bucket, stream)?;
+                .prepare_graph_replay(&ctx.sess, &step.input, key_bucket(bucket), stream)?;
             st.graph_cache.launch(bucket as u64, stream)?;
         }
         None => {

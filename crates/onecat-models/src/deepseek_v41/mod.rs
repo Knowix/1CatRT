@@ -39,6 +39,7 @@ mod layer_probe;
 mod localidx;
 mod localkv;
 mod localkv_plan;
+mod long_graph;
 mod mla;
 mod mla_dcp;
 mod mla_proj;
@@ -184,6 +185,7 @@ pub struct DeepseekV41Rank {
     prefix_slot_start: i32,
     num_prefix_slots: usize,
     graph_max_kv_len: i32,
+    long_graph_max_kv_len: i32,
     idx_score_chunk_rows: usize,
     idx_score_stride: usize,
     engram_gather_chunk_rows: usize,
