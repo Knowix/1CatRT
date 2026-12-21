@@ -5,9 +5,10 @@
 use super::prompt_skip::{
     DSV41_PROMPT_SKIP_CUT_LAYER as CUT, DSV41_PROMPT_SKIP_KEEP_ROWS as KEEP,
     DSV41_PROMPT_SKIP_TOP_CUT_LAYER as TOP, prompt_chunk_cut_layer, prompt_chunk_skippable,
-    prompt_cut_reach,
+    prompt_cut_reach, prompt_state_end,
 };
 use super::prompt_skip_tests::{Sim, plan_chunks, simulate_cuts};
+use super::row_owned::splits;
 
 fn cuts(n: usize, targets: &[usize], layered: bool) -> Vec<usize> {
     plan_chunks(n, 0, 512, targets)
@@ -137,4 +138,85 @@ fn a_late_snapshot_at_exact_from_is_exact() {
         }
         assert!(exact_from <= n);
     }
+}
+
+/// A run of the engine's chunks with `ONECAT_DSV41_ROW_TAIL`: `less` = rows the distance to the
+/// next state is overstated by, so that many more are left out.
+fn run_tail(n: usize, p0: usize, targets: &[usize], less: usize) -> (Sim, bool) {
+    let mut sim = Sim::new(n, p0);
+    let mut ok = true;
+    for (a, b) in plan_chunks(n, p0, 512, targets) {
+        let gap = prompt_state_end(a, b, n, targets).map(|t| t - b);
+        sim.gap = gap.filter(|_| splits(b - a, 512)).map(|g| g + less);
+        sim.run_chunk(a, b, prompt_chunk_cut_layer(a, b, n, KEEP, true, targets));
+        if targets.contains(&b) || b == n {
+            ok &= sim.rings_ok_at(b).is_empty() && sim.dspark_bad_at(b) == 0;
+        }
+    }
+    ok &= sim.out_ok[39][n - 1] && sim.out_ok[19].iter().all(|&o| o);
+    (sim, ok)
+}
+
+/// Rows left out of the exchanges are never read: logits, decode windows, drafter rows, compressed rows, snapshots.
+#[test]
+fn rows_left_out_are_never_read() {
+    for n in [
+        400usize, 512, 700, 1_024, 1_300, 1_535, 2_048, 2_561, 2_668, 3_181, 4_096, 5_000, 7_596,
+        16_384,
+    ] {
+        for p0 in [0usize, 1_024, 9_008] {
+            if p0 >= n {
+                continue;
+            }
+            let replay = (n - 1) / 16 * 16;
+            for targets in [
+                vec![],
+                vec![replay],
+                vec![n / 3 / 16 * 16, replay],
+                vec![n / 2 / 16 * 16, replay],
+            ] {
+                let targets: Vec<usize> = targets.into_iter().filter(|&t| t > p0).collect();
+                let (sim, ok) = run_tail(n, p0, &targets, 0);
+                assert!(ok, "n={n} p0={p0} targets={targets:?}");
+                if n - p0 >= 400 && targets.len() == 1 && splits((replay - p0) % 512, 512) {
+                    assert!(sim.left_out > 0, "n={n} p0={p0}: nothing left out");
+                }
+                // One layer of margin (127 rows); 200 more rows are too many.
+                assert!(run_tail(n, p0, &targets, 127).1, "n={n} p0={p0} margin");
+                if sim.left_out > 0 {
+                    assert!(!run_tail(n, p0, &targets, 200).1, "n={n} p0={p0} control");
+                }
+            }
+        }
+    }
+}
+
+/// Why the scheduler raises `exact_from` to the planned state for such a step. 720 tokens, snapshot planned at 704: the
+/// first chunk runs every layer, so the skip alone sets no bound, and yet a snapshot up to row 576 would be stale.
+#[test]
+fn an_unplanned_snapshot_is_exact_only_from_the_planned_state_on() {
+    let (n, planned) = (720usize, 704usize);
+    assert_eq!(cuts(n, &[planned], true), [40, 40, 40]);
+    let stale: Vec<usize> = (528..n)
+        .step_by(16)
+        .filter(|&late| {
+            let mut sim = Sim::new(n, 0);
+            sim.gap = prompt_state_end(0, 512, n, &[planned]).map(|t| t - 512);
+            sim.run_chunk(0, 512, None);
+            sim.gap = None;
+            sim.run_chunk(512, late, None);
+            !sim.rings_ok_at(late).is_empty() || sim.dspark_bad_at(late) > 0
+        })
+        .collect();
+    assert_eq!(stale, [528, 544, 560]);
+}
+
+#[test]
+fn the_next_state_is_the_first_target_after_the_start_or_the_prompt_end() {
+    let t = [496usize, 1_024, 2_032];
+    assert_eq!(prompt_state_end(0, 496, 2_048, &t), Some(496));
+    assert_eq!(prompt_state_end(496, 1_008, 2_048, &t), Some(1_024));
+    assert_eq!(prompt_state_end(2_032, 2_048, 2_048, &t), Some(2_048));
+    assert_eq!(prompt_state_end(0, 512, 2_048, &t), None, "a target inside");
+    assert_eq!(prompt_state_end(0, 512, 2_048, &[]), Some(2_048));
 }

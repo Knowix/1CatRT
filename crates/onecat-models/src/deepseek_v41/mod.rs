@@ -54,6 +54,7 @@ mod pd_kv;
 mod pp_io;
 pub mod prompt_skip;
 mod route_log;
+mod row_owned;
 mod spec;
 mod spec_graph;
 mod spec_lookup;
@@ -114,9 +115,10 @@ pub use engram_host::readahead::{
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use prompt_skip::{
     DSV41_PROMPT_SKIP_CUT_LAYER, DSV41_PROMPT_SKIP_KEEP_ROWS, DSV41_PROMPT_SKIP_TOP_CUT_LAYER,
-    prompt_chunk_cut_layer, prompt_chunk_skippable, prompt_cut_reach, prompt_skip_keep_rows,
-    prompt_skip_layered,
+    prompt_chunk_cut_layer, prompt_chunk_skippable, prompt_cut_reach, prompt_row_tail,
+    prompt_skip_keep_rows, prompt_skip_layered, prompt_state_end,
 };
+pub use row_owned::splits as row_owned_splits;
 pub use spec_lookup::spec_lookup_requested;
 pub use types::{
     DSPARK_BLOCK_SIZE, DSPARK_VERIFY_K, DsparkDraftTicket, PP_ASYNC_MAX_TOKENS, PP_RING_SLOTS,
@@ -266,13 +268,14 @@ pub struct DeepseekV41Rank {
     engram_late: Option<engram_late::EngramLateRank>, // ONECAT_DSV41_ENGRAM_LATE=1
     hostgap: bool, // ONECAT_DSV41_HOSTGAP=1: Engram fetch hidden behind GPU work (same rows, same stream order)
     prompt_skip: prompt_skip::PromptSkip, // ONECAT_DSV41_PROMPT_SKIP=1: W16 long-prompt skip (off by default)
-    d_idx_pairs_local: DeviceBuffer,      // [idx_score_chunk_rows, 2048] UINT64
-    d_idx_pairs_ag: DeviceBuffer,         // [dcp_size, idx_score_chunk_rows, 2048] UINT64
-    d_idx_topk: DeviceBuffer,             // [max_tokens, 512] INT32
-    d_cand_blocks: DeviceBuffer,          // [max_tokens, 2048] INT32 (Stage 2/3 Layer-20 pruning)
-    d_dcp_q_ag: DeviceBuffer,             // [dcp_size, dcp_chunk_rows, local_q_heads * 512] FP16
-    d_dcp_o_lse_send: DeviceBuffer,       // [dcp_size * dcp_slot_bytes]
-    d_dcp_o_lse_recv: DeviceBuffer,       // [dcp_size * dcp_size * dcp_slot_bytes]
+    row_owned: row_owned::RowOwned, // ONECAT_DSV41_ROW_OWNED=1: residual update split by rows (off by default)
+    d_idx_pairs_local: DeviceBuffer, // [idx_score_chunk_rows, 2048] UINT64
+    d_idx_pairs_ag: DeviceBuffer,   // [dcp_size, idx_score_chunk_rows, 2048] UINT64
+    d_idx_topk: DeviceBuffer,       // [max_tokens, 512] INT32
+    d_cand_blocks: DeviceBuffer,    // [max_tokens, 2048] INT32 (Stage 2/3 Layer-20 pruning)
+    d_dcp_q_ag: DeviceBuffer,       // [dcp_size, dcp_chunk_rows, local_q_heads * 512] FP16
+    d_dcp_o_lse_send: DeviceBuffer, // [dcp_size * dcp_slot_bytes]
+    d_dcp_o_lse_recv: DeviceBuffer, // [dcp_size * dcp_size * dcp_slot_bytes]
     localcopy: localcopy::LocalCopy, // KV copies of active requests (ONECAT_DSV41_LOCALCOPY, default off)
     localkv: localkv::LocalKv, // W13 lever 3 prefill shadow (ONECAT_PREFILL_LOCALKV, default off)
     localidx: localidx::LocalIdx, // W13 #5 index-key shadow (ONECAT_PREFILL_LOCALIDX, default off)

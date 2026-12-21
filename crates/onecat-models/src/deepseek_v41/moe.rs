@@ -65,7 +65,7 @@ impl DeepseekV41Rank {
 
     /// Fused mHC transition: optionally performs 1-RTT NVLink LL AllReduce on `prev_block_out`
     /// when `fuse_ar_comm` is `Some`, expands into 4-stream `d_hidden_fp32`, collapses with
-    /// `collapse_pre` + `collapse_norm_w` -> `d_block_in`, and computes next block's
+    /// `collapse_pre` + `collapse_norm_w` -> `collapse_out`, and computes next block's
     /// `(out_pre, d_post_fp32, d_comb_fp32)` mixes in one kernel pass.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_mhc_transition(
@@ -76,6 +76,7 @@ impl DeepseekV41Rank {
         collapse_norm_w: DevicePtr,
         next_hc: &MhcWeights,
         out_pre: DeviceMutPtr,
+        collapse_out: DeviceMutPtr,
         num_tokens: i32,
         prev_block_out_fp32: bool,
         stream: OnecatStream,
@@ -88,7 +89,7 @@ impl DeepseekV41Rank {
             prev_comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
             collapse_pre_fp32: collapse_pre.as_typed_ptr::<f32>(),
             collapse_norm_w_fp16: collapse_norm_w.as_ptr(),
-            collapse_out_fp16: self.d_block_in.as_mut_ptr(),
+            collapse_out_fp16: collapse_out.as_mut_ptr(),
             collapse_cbuf_fp32: DeviceMutPtr::from_buf(&self.d_moe_out_fp32)
                 .as_typed_mut_ptr::<f32>(),
             collapse_inv_rms_fp32: DeviceMutPtr::from_buf(&self.d_hc_mixes_ws)

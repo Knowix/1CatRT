@@ -109,7 +109,7 @@ fn step_input(tokens: &[i32], t0: usize, t1: usize, slot: i32, first: bool) -> S
         max_q_len: n,
         max_kv_len: t1 as i32,
         is_pure_decode: n == 1 && t0 > 0,
-        prompt_skip_cut: 0,
+        prompt_skip: Default::default(),
         mtp_shifted_tokens: Vec::new(),
         mtp_seq_slots: Vec::new(),
         mtp_produces_output: Vec::new(),

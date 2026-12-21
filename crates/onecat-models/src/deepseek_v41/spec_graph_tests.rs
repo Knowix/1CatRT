@@ -183,7 +183,7 @@ fn decode_step(positions: Vec<i32>, slots: Vec<i32>, num_tokens: i32) -> StepInp
         max_q_len: 1,
         max_kv_len: 0,
         is_pure_decode: true,
-        prompt_skip_cut: 0,
+        prompt_skip: Default::default(),
         mtp_shifted_tokens: Vec::new(),
         mtp_seq_slots: Vec::new(),
         mtp_produces_output: Vec::new(),

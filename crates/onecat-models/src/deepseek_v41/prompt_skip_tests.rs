@@ -18,7 +18,7 @@
 
 use super::prompt_skip::{
     DSV41_PROMPT_SKIP_CUT_LAYER, DSV41_PROMPT_SKIP_KEEP_ROWS, DSV41_PROMPT_SKIP_MIN_KEEP_ROWS,
-    parse_prompt_skip, prompt_chunk_skippable,
+    parse_prompt_skip, prompt_chunk_skippable, prompt_rows_read,
 };
 use super::types::{DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, dsv41_kv_source_of};
 
@@ -48,6 +48,9 @@ pub(super) struct Sim {
     comp_ok: Vec<Vec<bool>>,   // indexed by source layer
     comp_bad: Vec<Vec<usize>>, // prefix count of stale compressed rows, per source layer
     ring: Vec<Vec<Option<(usize, bool)>>>,
+    /// The next chunk exchanges only the rows `prompt_rows_read` names for this gap (`ONECAT_DSV41_ROW_TAIL`).
+    pub(super) gap: Option<usize>,
+    pub(super) left_out: usize,
 }
 
 impl Sim {
@@ -57,6 +60,8 @@ impl Sim {
             comp_ok: vec![vec![false; n]; LAYERS],
             comp_bad: vec![vec![0; n + 1]; LAYERS],
             ring: vec![vec![None; RING]; LAYERS],
+            gap: None,
+            left_out: 0,
         };
         // A restored prefix (cache hit at `p0`) is correct by induction.
         for l in 0..LAYERS {
@@ -118,6 +123,11 @@ impl Sim {
             let commit_from = a.max(b.saturating_sub(W));
             for q in commit_from..b {
                 self.ring[l][q % RING] = Some((q, self.in_ok(l, q)));
+            }
+            if let Some(gap) = self.gap {
+                let read = prompt_rows_read(l, DSV41_PROMPT_SKIP_KEEP_ROWS, gap, b - a, 16);
+                out[..b - a - read].fill(false); // the next layer sees the old input there
+                self.left_out += b - a - read;
             }
             self.out_ok[l][a..b].copy_from_slice(&out);
         }

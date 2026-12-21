@@ -258,8 +258,10 @@ pub struct ContinuousScheduler {
     pub(super) prompt_skip_keep: Option<usize>,
     /// `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1`: chunks nearer than `keep` may stop at a higher layer.
     pub(super) prompt_skip_layered: bool,
-    /// W16 D1 guard: per running sequence id, the first row at which a state snapshot is exact again after
-    /// a long-prompt skip (end of its last skip-qualified chunk + keep). Saves and split targets below it are refused.
+    /// `ONECAT_DSV41_ROW_TAIL=1`: steps tell the model how far the next state is, and it leaves unread rows out.
+    pub(super) prompt_row_tail: bool,
+    /// W16 D1 guard: per running sequence id, the first row at which a state snapshot is exact again after a long-prompt
+    /// skip (`end + reach(cut)`) or a step that left rows out (the planned state). Saves and split targets below it are refused.
     pub(super) prompt_skip_exact_from: HashMap<u64, usize>,
     /// Prompt tokens sent ahead with a prefill step (`ONECAT_DSV41_ENGRAM_READAHEAD=1`), 0 = off.
     pub(super) lookahead_tokens: usize,
@@ -337,6 +339,7 @@ impl ContinuousScheduler {
             prefill_chunk: prefill_chunk.max(1),
             prompt_skip_keep: onecat_models::deepseek_v41::prompt_skip_keep_rows(),
             prompt_skip_layered: onecat_models::deepseek_v41::prompt_skip_layered(),
+            prompt_row_tail: onecat_models::deepseek_v41::prompt_row_tail(),
             prompt_skip_exact_from: HashMap::new(),
             lookahead_tokens: engram_readahead_tokens(),
             lookahead_writers: engram_readahead_writers(),

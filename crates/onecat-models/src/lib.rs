@@ -93,6 +93,20 @@ pub struct VisionStepInput {
     pub step_token_positions: Vec<i32>,
 }
 
+/// What a model may leave out of a prefill step because no later step reads it (opt-in; the default leaves out nothing).
+/// Models that do not support it ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromptSkipHint {
+    /// Long-prompt skip (`ONECAT_DSV41_PROMPT_SKIP=1`), `0` = run every layer: every row of this step is an intermediate
+    /// prompt row whose outputs at this layer and above no later step reads, so a model that supports it may run the layers
+    /// below it in full, write only this layer's KV and stop (DeepSeek-V4.1: 20; 21..=38 only with
+    /// `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1`).
+    pub cut: u8,
+    /// Rows from the end of this step to the next state anything reads (state snapshot or prompt end), for a step of one
+    /// sequence with `ONECAT_DSV41_ROW_TAIL=1`. The scheduler promises that no snapshot is taken before that row.
+    pub state_gap: Option<u32>,
+}
+
 /// Host-side descriptor for a single forward step (prefill, chunked prefill, or decode).
 #[derive(Debug, Clone)]
 pub struct StepInput {
@@ -114,12 +128,8 @@ pub struct StepInput {
     pub max_q_len: i32,
     pub max_kv_len: i32,
     pub is_pure_decode: bool,
-    /// Long-prompt skip hint (opt-in, `ONECAT_DSV41_PROMPT_SKIP=1`; always `0` = run every layer otherwise):
-    /// every row of this step is an intermediate prompt row whose outputs at this layer and above no later
-    /// step reads, so a model that supports it may run layers below it in full, write only this layer's KV
-    /// and stop (DeepSeek-V4.1: 20; 21..=38 only with `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1`).
-    /// Set only by the single-stage prefill scheduler; models that do not support it ignore it.
-    pub prompt_skip_cut: u8,
+    /// Prompt rows whose results nothing reads. Set only by the single-stage prefill scheduler.
+    pub prompt_skip: PromptSkipHint,
     /// Shifted input tokens `[t_1..t_L]` for MTP prefill KV sync (`len == num_tokens` on prefill).
     pub mtp_shifted_tokens: Vec<i32>,
     /// Stable per-sequence MTP hidden/draft0 slot index (`len == num_seqs` when MTP is active).

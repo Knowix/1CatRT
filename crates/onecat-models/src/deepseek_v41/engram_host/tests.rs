@@ -27,7 +27,7 @@ pub(super) fn make_single_token_step(token_id: i32, pos: i32, slot: i32) -> Step
         max_q_len: 1,
         max_kv_len: pos + 1,
         is_pure_decode: pos > 0,
-        prompt_skip_cut: 0,
+        prompt_skip: Default::default(),
         mtp_shifted_tokens: Vec::new(),
         mtp_seq_slots: Vec::new(),
         mtp_produces_output: Vec::new(),

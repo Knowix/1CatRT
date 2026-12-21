@@ -377,6 +377,64 @@ pub fn all_to_all(
     Ok(())
 }
 
+/// Whether the row-owned residual transports can run on this communicator (TP4 over host-mapped PCIe, flat path).
+/// Also loads their kernels, so call it before the first collective of a run.
+pub fn row_owned_ready(comm: &Comm) -> Result<bool> {
+    let mut ready = 0i32;
+    check(unsafe { ffi::onecat_comm_row_owned_ready(comm.raw(), &mut ready) })?;
+    Ok(ready != 0)
+}
+
+/// Sums the step's rows `step_rows` over the four ranks and writes the ones this rank owns, packed (groups of 16 rows are
+/// dealt out in turn, see `onecat/comm.h`). `rows` points at row `step_rows.start`. Same bits as [`all_reduce`] of the whole
+/// step, which ends at `step_rows.end`. The buffers must not overlap.
+pub fn reduce_scatter_rows(
+    comm: &Comm,
+    rows: DevicePtr,
+    packed: DeviceMutPtr,
+    step_rows: &std::ops::Range<usize>,
+    row_elems: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_reduce_scatter_rows(
+            comm.raw(),
+            rows.as_ptr(),
+            packed.as_mut_ptr(),
+            step_rows.start as i64,
+            step_rows.end as i64,
+            row_elems as i64,
+            dtype,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Writes every rank's packed rows of `step_rows` into `rows` (row `step_rows.start` first), in step order.
+pub fn all_gather_rows(
+    comm: &Comm,
+    packed: DevicePtr,
+    rows: DeviceMutPtr,
+    step_rows: &std::ops::Range<usize>,
+    row_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_all_gather_rows(
+            comm.raw(),
+            packed.as_ptr(),
+            rows.as_mut_ptr(),
+            step_rows.start as i64,
+            step_rows.end as i64,
+            row_bytes as i64,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 /// Pair-first DCP O+LSE hop on the switch-aware gather path (see
 /// `onecat_comm_hier_pf_exchange`). `Ok(false)` = not taken (path off or call not
 /// eligible, nothing launched): the caller keeps its all_to_all path.

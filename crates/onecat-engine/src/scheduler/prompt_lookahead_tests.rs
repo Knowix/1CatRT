@@ -216,7 +216,7 @@ fn trace(mut s: ContinuousScheduler, reqs: &[Req]) -> Trace {
         };
         out.steps
             .push(format!("{:?} {:?}", step.input, step.pending_gdn_saves));
-        out.skipped += usize::from(step.input.prompt_skip_cut != 0);
+        out.skipped += usize::from(step.input.prompt_skip.cut != 0);
         let decodes = (0..rx.len()).any(|i| {
             done[i] >= reqs[i].0.len() && s.running.iter().any(|q| q.req.id == i as u64 + 1)
         });

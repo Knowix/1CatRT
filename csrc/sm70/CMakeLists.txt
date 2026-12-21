@@ -183,6 +183,7 @@ onecat_add_test_if_exists(test_exl3_moe "tests/test_exl3_moe")
 onecat_add_test_if_exists(test_exl3_decode2 "tests/test_exl3_decode2")
 onecat_add_test_if_exists(test_prefill_comm_plan "tests/test_prefill_comm_plan")
 onecat_add_test_if_exists(test_exl3_layout "tests/test_exl3_layout")
+onecat_add_test_if_exists(test_row_owned_plan "tests/test_row_owned_plan")
 
 # Manual 4-GPU prefill bulk comm harness (not a CTest: needs four PCIe-switch V100s,
 # the lab GPU lock and the GATE 3 watcher; see lab-notes optb/prefill-comm).
@@ -211,6 +212,22 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_fp16_rows_bits.cu")
   set_target_properties(test_fp16_rows_bits PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(test_fp16_rows_bits PRIVATE 1cat_sm70 CUDA::cudart pthread m)
 endif()
+
+# Manual programs of ONECAT_DSV41_ROW_OWNED (not CTests: GPU, lab lock + pre-flight). test_row_owned_bits: one GPU,
+# mHC update of all rows against four calls of 128 packed rows. bench_row_owned, test_row_owned_chain: four GPUs over host memory,
+# the transports alone and between the flat collectives.
+foreach(row_owned_prog test_row_owned_bits bench_row_owned test_row_owned_chain)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${row_owned_prog}.cu")
+    continue()
+  endif()
+  add_executable(${row_owned_prog} "${CMAKE_CURRENT_SOURCE_DIR}/tests/${row_owned_prog}.cu")
+  target_include_directories(${row_owned_prog} PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(${row_owned_prog} PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(${row_owned_prog} PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(${row_owned_prog} PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endforeach()
 
 # Manual single-GPU lever-3 kernel test (auditor L3-2; not a CTest: it uses a GPU and runs only
 # under the lab GPU lock with the pre-flight; see lab-notes optb/prefill-comm/LEVER3-RUNLIST.md).

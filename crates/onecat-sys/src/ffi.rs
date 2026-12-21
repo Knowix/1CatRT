@@ -6559,6 +6559,26 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_row_owned_ready(comm: OnecatComm, out_ready: *mut i32) -> OnecatStatus;
+    pub fn onecat_comm_reduce_scatter_rows(
+        comm: OnecatComm,
+        rows: *const c_void,
+        packed: *mut c_void,
+        first_row: i64,
+        num_rows: i64,
+        row_elems: i64,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_all_gather_rows(
+        comm: OnecatComm,
+        packed: *const c_void,
+        rows: *mut c_void,
+        first_row: i64,
+        num_rows: i64,
+        row_bytes: i64,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_hier_pf_exchange(
         comm: OnecatComm,
         send_buf: *const c_void,

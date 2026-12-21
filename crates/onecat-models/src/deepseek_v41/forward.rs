@@ -8,7 +8,6 @@ use std::ptr;
 use anyhow::Result;
 use onecat_ops::mhc as ops_mhc;
 use onecat_ops::mla as ops_mla;
-use onecat_ops::spec as ops_spec;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr,
@@ -23,14 +22,17 @@ use crate::{
 
 use super::DeepseekV41Rank;
 use super::engram_host::order::l1_first;
-use super::types::{DSV41_IMAGE_TOKEN_ID, DSV41_RMS_EPS};
+use super::row_owned::RowSplit;
+use super::types::DSV41_IMAGE_TOKEN_ID;
 
 impl DeepseekV41Rank {
     /// Final PP stage: delayed mHC collapse + RMSNorm -> optional row gather -> `lm_head` -> local argmax.
     fn run_final_stage_lm_head(
         &self,
         sess: &Session,
+        comm: Option<&Comm>,
         num_tokens: i32,
+        held: Option<RowSplit>,
         logit_token_indices: Option<&[i32]>,
         stream: OnecatStream,
     ) -> Result<*const c_void> {
@@ -39,19 +41,9 @@ impl DeepseekV41Rank {
         {
             return Ok(ptr::null());
         }
-        ops_mhc::hc_collapse_norm_fp16(
-            &OnecatHcCollapseExpandDesc {
-                hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
-                pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
-                norm_w_fp16: self.final_norm.as_ptr(),
-                out_fp16: self.d_block_out_fp16.as_mut_ptr(),
-                num_tokens,
-                hidden_size: self.hidden_size,
-                eps: DSV41_RMS_EPS,
-                ..Default::default()
-            },
-            stream,
-        )?;
+        let out = &self.d_block_out_fp16;
+        let last = self.layers.len() - 1;
+        self.collapse_into(comm, held, last, self.final_norm, out, num_tokens, stream)?;
 
         if self.lm_head.is_sharded() || self.rank == 0 {
             let (lm_input, logit_rows) = self.lm_head.select_lm_input(
@@ -197,6 +189,12 @@ impl DeepseekV41Rank {
 
         // `d_pre_a` holds the delayed pre-mix entering each layer (initially [1,0,0,0] or received).
         let mut attn_mhc_precomputed = false;
+        // ONECAT_DSV41_ROW_OWNED: `split` = this step splits the residual update, `held` = the residual state is already
+        // packed to this rank's rows (None = all rows, as in every other step). See row_owned.rs.
+        let full_range =
+            run_ingress && single_stage && start_li == 0 && end_li >= self.layers.len();
+        let split = self.row_owned_step(comm, &dims, full_range, logit_token_indices)?;
+        let mut held: Option<RowSplit> = None;
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
         let slice_end = end_li.min(num_layers);
@@ -215,28 +213,20 @@ impl DeepseekV41Rank {
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
             if let Some(engram) = &layer.engram {
                 debug_assert!(!attn_mhc_precomputed);
-                self.run_engram(sess, comm, engram, layer.global_id, num_tokens, stream)?;
+                self.run_engram(
+                    sess,
+                    comm,
+                    engram,
+                    layer.global_id,
+                    num_tokens,
+                    held,
+                    stream,
+                )?;
             }
 
             // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
-            if (37..=39).contains(&layer.global_id)
-                && let Some(dspark) = &self.dspark
-                && dspark.aux_capture_count > 0
-            {
-                let src_idx = if dspark.aux_capture_direct {
-                    DevicePtr::null()
-                } else {
-                    DevicePtr::from_buf(&dspark.d_aux_src_idx)
-                };
-                ops_spec::tensor_aux_capture_fp16(
-                    DevicePtr::from_buf(&self.d_hidden_fp32),
-                    src_idx,
-                    DeviceMutPtr::from_buf(&dspark.d_aux_cat),
-                    dspark.aux_capture_count,
-                    (layer.global_id - 37) as i32,
-                    self.hidden_size,
-                    stream,
-                )?;
+            if (37..=39).contains(&layer.global_id) {
+                self.capture_dspark_aux(comm, layer.global_id, held, stream)?;
             }
 
             // ---- Pre-Attention Delayed mHC: mixes -> (d_pre_b, d_post, d_comb), collapse(d_pre_a) ----
@@ -244,22 +234,12 @@ impl DeepseekV41Rank {
                 self.run_mhc_mixes(
                     &layer.hc_attn,
                     DeviceMutPtr::from_buf(&self.d_pre_b),
-                    num_tokens,
+                    Self::update_rows(held, num_tokens),
                     stream,
                 )?;
-                ops_mhc::hc_collapse_norm_fp16(
-                    &OnecatHcCollapseExpandDesc {
-                        hidden_fp32: DevicePtr::from_buf(&self.d_hidden_fp32).as_typed_ptr::<f32>(),
-                        pre_fp32: DevicePtr::from_buf(&self.d_pre_a).as_typed_ptr::<f32>(),
-                        norm_w_fp16: layer.attn_norm.as_ptr(),
-                        out_fp16: self.d_block_in.as_mut_ptr(),
-                        num_tokens,
-                        hidden_size: self.hidden_size,
-                        eps: DSV41_RMS_EPS,
-                        ..Default::default()
-                    },
-                    stream,
-                )?;
+                let out = &self.d_block_in;
+                let below = li.saturating_sub(1);
+                self.collapse_into(comm, held, below, layer.attn_norm, out, num_tokens, stream)?;
             }
             if self.prompt_skip_kv_only(sess, layer, dims, stream)? {
                 break; // W16 skip step: the cut layer wrote its KV, the layers above are not needed
@@ -280,24 +260,38 @@ impl DeepseekV41Rank {
                 max_blocks_per_seq,
                 softmax_scale,
                 hidden_elems,
-                fuse_ll_ar_mhc,
+                fuse_ll_ar_mhc || split.is_some(),
                 &mut mode_a_compacted,
                 stream,
             )?;
             self.probe_attn_out(layer, fuse_ll_ar_mhc, stream)?; // W18 probe (layer_probe.rs)
 
+            if let Some(split) = split {
+                self.sum_owned_rows(comm, split, li, false, stream)?;
+                if held.is_none() {
+                    self.pack_residual(split, stream)?;
+                    held = Some(split);
+                }
+            }
+            let update_rows = Self::update_rows(held, num_tokens);
+
             // ---- Fused Post-Attention 1-RTT LL AR + FP32 mHC Transition ----
+            let (block_out, block_in) = self.residual_buffers(held, false);
             self.run_mhc_transition(
                 fused_ar_comm,
-                DevicePtr::from_buf(&self.d_block_out_fp16),
+                DevicePtr::from_buf(block_out),
                 DevicePtr::from_buf(&self.d_pre_b),
                 layer.ffn_norm,
                 &layer.hc_ffn,
                 DeviceMutPtr::from_buf(&self.d_pre_a),
-                num_tokens,
+                DeviceMutPtr::from_buf(block_in),
+                update_rows,
                 false,
                 stream,
             )?;
+            if let Some(split) = held {
+                self.exchange_rows(comm, split, li, block_in, &self.d_block_in, stream)?;
+            }
 
             // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
             let can_fuse_next_attn = li + 1 < slice_end && self.layers[li + 1].engram.is_none();
@@ -310,9 +304,12 @@ impl DeepseekV41Rank {
                 self.top_k,
                 num_tokens,
                 hidden_elems,
-                fuse_moe_ar,
+                fuse_moe_ar || split.is_some(),
                 stream,
             )?;
+            if let Some(split) = split {
+                self.sum_owned_rows(comm, split, li, true, stream)?;
+            }
             // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
             self.maybe_dump_moe(layer, num_tokens, stream)?;
             self.probe_moe(layer, fuse_moe_ar, stream)?; // W18 probe (layer_probe.rs)
@@ -320,29 +317,34 @@ impl DeepseekV41Rank {
             // W9 router-id log (diagnostic, off unless ONECAT_DSV41_ROUTE_LOG_DIR; route_log.rs).
             self.maybe_log_routes(layer.global_id, num_tokens, stream)?;
             // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
+            let (block_out, block_in) = self.residual_buffers(held, true);
             if can_fuse_next_attn {
                 let next_layer = &self.layers[li + 1];
                 self.run_mhc_transition(
                     fuse_moe_ar.then_some(comm).flatten(),
-                    DevicePtr::from_buf(&self.d_block_out_fp32),
+                    DevicePtr::from_buf(block_out),
                     DevicePtr::from_buf(&self.d_pre_a),
                     next_layer.attn_norm,
                     &next_layer.hc_attn,
                     DeviceMutPtr::from_buf(&self.d_pre_b),
-                    num_tokens,
+                    DeviceMutPtr::from_buf(block_in),
+                    update_rows,
                     true,
                     stream,
                 )?;
+                if let Some(split) = held {
+                    self.exchange_rows(comm, split, li, block_in, &self.d_block_in, stream)?;
+                }
                 attn_mhc_precomputed = true;
             } else {
                 ops_mhc::hc_expand_fp32(
                     &OnecatHcCollapseExpandDesc {
-                        block_out: self.d_block_out_fp32.as_ptr(),
+                        block_out: block_out.as_ptr(),
                         hidden_inout_fp32: DeviceMutPtr::from_buf(&self.d_hidden_fp32)
                             .as_typed_mut_ptr::<f32>(),
                         post_fp32: DevicePtr::from_buf(&self.d_post_fp32).as_typed_ptr::<f32>(),
                         comb_fp32: DevicePtr::from_buf(&self.d_comb_fp32).as_typed_ptr::<f32>(),
-                        num_tokens,
+                        num_tokens: update_rows,
                         hidden_size: self.hidden_size,
                         block_out_fp32: true,
                         ..Default::default()
@@ -378,7 +380,9 @@ impl DeepseekV41Rank {
         // 3. Last PP stage: exact delayed collapse_hc(hidden, pre, norm.weight) -> lm_head.
         Ok(ForwardOutcome::Completed(self.run_final_stage_lm_head(
             sess,
+            comm,
             num_tokens,
+            held,
             logit_token_indices,
             stream,
         )?))

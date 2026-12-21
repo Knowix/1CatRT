@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1CatRT optb/w16-skip — scheduler side of the long-prompt skip (opt-in, default OFF).
 //
-// Marks a prefill step (`StepInput::prompt_skip_cut` = 20) when every chunk in it ends at least `keep` rows
+// Marks a prefill step (`StepInput::prompt_skip` = 20) when every chunk in it ends at least `keep` rows
 // before its prompt end and no state checkpoint target falls in `(start, end + keep)`. With
 // `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1` a chunk nearer than that stops at the first layer (21..=38) whose
 // output nothing later reads (`prompt_chunk_cut_layer`); a step takes the highest cut of its chunks.
@@ -14,14 +14,28 @@
 // `exact_from = end + reach(cut)` (`keep` for cut 20; the first row at which a snapshot is exact again); split detection never adds
 // a target below it and `maybe_plan_gdn_save` refuses (and logs) any save below it. Recording happens for
 // every qualifying chunk, also in steps that end up unmarked, so the guard can only refuse more.
+//
+// Rows of a chunk (`ONECAT_DSV41_ROW_TAIL=1`): a step of one chunk also carries the distance to the next state that is read
+// (`PromptSkipHint::state_gap`), planned snapshot or prompt end. The model then leaves out rows that only an earlier
+// snapshot would read. So such a step raises `exact_from` to that planned state, also when it runs every layer.
 
 use std::collections::HashMap;
 
 use onecat_models::deepseek_v41::{
-    DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_cut_layer, prompt_cut_reach,
+    DSV41_PROMPT_SKIP_KEEP_ROWS, prompt_chunk_cut_layer, prompt_cut_reach, prompt_state_end,
+    row_owned_splits,
 };
 
+use onecat_models::PromptSkipHint;
+
 use super::ContinuousScheduler;
+
+/// A prefill chunk whose rows may be left out of exchanges: its sequence, its end, and the next state that is read.
+pub(super) struct ChunkStateEnd {
+    seq_id: u64,
+    end: usize,
+    state_end: usize,
+}
 
 impl ContinuousScheduler {
     /// Overrides the env-derived keep row count (`None` = off). Used by tests and explicit configs.
@@ -34,6 +48,13 @@ impl ContinuousScheduler {
     /// Overrides the env-derived layered switch (tests and explicit configs). No effect while the skip is off.
     pub fn with_prompt_skip_layered(mut self, on: bool) -> Self {
         self.prompt_skip_layered = on;
+        self
+    }
+
+    /// Overrides the env-derived switch for leaving rows out (tests). No effect while the layered skip is off.
+    #[cfg(test)]
+    pub(super) fn with_prompt_row_tail(mut self, on: bool) -> Self {
+        self.prompt_row_tail = on;
         self
     }
 
@@ -73,13 +94,57 @@ impl ContinuousScheduler {
             self.prompt_skip_layered,
             &seq.checkpoint_targets,
         )?;
-        let seq_id = seq.req.id;
+        self.raise_exact_from(seq.req.id, end + prompt_cut_reach(cut, keep));
+        Some(step_cut?.max(u8::try_from(cut).ok()?))
+    }
+
+    fn raise_exact_from(&mut self, seq_id: u64, row: usize) {
         let running = &self.running;
         let map = &mut self.prompt_skip_exact_from;
         map.retain(|id, _| running.iter().any(|s| s.req.id == *id));
         let from = map.entry(seq_id).or_insert(0);
-        *from = (*from).max(end + prompt_cut_reach(cut, keep));
-        Some(step_cut?.max(u8::try_from(cut).ok()?))
+        *from = (*from).max(row);
+    }
+
+    /// The next state read after chunk `[start, end)` of running sequence `idx`, when the model may leave rows of a step
+    /// with only this chunk out. Ask before the chunk's own snapshot is planned.
+    pub(super) fn prompt_chunk_state_end(
+        &self,
+        idx: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<ChunkStateEnd> {
+        let on = self.prompt_row_tail && self.prompt_skip_layered && self.prompt_skip_enabled();
+        if !on || !row_owned_splits(end - start, usize::MAX) {
+            return None;
+        }
+        let seq = &self.running[idx];
+        let len = seq.req.prompt_tokens.len();
+        Some(ChunkStateEnd {
+            seq_id: seq.req.id,
+            end,
+            state_end: prompt_state_end(start, end, len, &seq.checkpoint_targets)?,
+        })
+    }
+
+    /// The step's hint. With one chunk that may leave rows out, a snapshot before its next planned state would be stale from
+    /// now on: `exact_from` goes up to that state.
+    pub(super) fn prompt_skip_hint(
+        &mut self,
+        cut: Option<u8>,
+        chunks: &[Option<ChunkStateEnd>],
+    ) -> PromptSkipHint {
+        let state_gap = match chunks {
+            [Some(c)] => u32::try_from(c.state_end - c.end).ok(),
+            _ => None,
+        };
+        if let (Some(_), [Some(c)]) = (state_gap, chunks) {
+            self.raise_exact_from(c.seq_id, c.state_end);
+        }
+        PromptSkipHint {
+            cut: cut.unwrap_or(0),
+            state_gap,
+        }
     }
 
     /// D1 save-time guard: `false` (logged) when a state snapshot of running sequence `seq_idx` at
