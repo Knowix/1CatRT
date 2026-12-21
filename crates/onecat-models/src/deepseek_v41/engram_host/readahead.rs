@@ -11,7 +11,9 @@
 //   late or dropped read-ahead only costs time. No ticket, history or step row is touched.
 // - Steps first: a step's fetch cancels the running read-ahead and none starts before that fetch is done.
 //   What a fetch can still meet is at most one read per pool thread that the drive already has, and
-//   cache lock holds of `LOCK_ROWS` rows. The scheduler sends no tokens while a request decodes.
+//   cache lock holds of `LOCK_ROWS` rows. The scheduler sends no tokens while a request decodes, unless
+//   `ONECAT_DSV41_ENGRAM_READAHEAD_WRITERS=1`: then a decode step's fetch stops what the chunk left, and the
+//   next chunk reads the rest itself.
 // - Cancellation: each request's cancel flag is checked before every read; a new step replaces the job.
 // - Memory: one job (<= 1,024 tokens) and one scratch block (`BLOCK_TOKENS` x 24 rows) per channel.
 
@@ -28,6 +30,8 @@ use super::super::types::{DSV41_ENGRAM_HEADS, DSV41_ENGRAM_PREAD_THREADS};
 use super::{SharedEngramHost, engram_row_ids};
 
 pub const ENV_ENGRAM_READAHEAD: &str = "ONECAT_DSV41_ENGRAM_READAHEAD";
+/// Read ahead also while other requests decode (default off, needs [`ENV_ENGRAM_READAHEAD`]).
+pub const ENV_ENGRAM_READAHEAD_WRITERS: &str = "ONECAT_DSV41_ENGRAM_READAHEAD_WRITERS";
 /// Prompt tokens after the running chunk whose rows are read ahead (two 512-token chunks).
 pub const DSV41_ENGRAM_READAHEAD_TOKENS: usize = 1_024;
 /// Tokens per read block: the unit between two cache lookups.
@@ -47,11 +51,24 @@ pub struct PromptLookahead {
 
 /// `None`, empty, `0` or `off` = off; `1` or `on` = on.
 pub fn parse_engram_readahead(v: Option<&str>) -> Result<bool> {
+    parse_switch(ENV_ENGRAM_READAHEAD, v)
+}
+
+fn parse_switch(name: &str, v: Option<&str>) -> Result<bool> {
     match v.map(str::trim) {
         None | Some("" | "0" | "off") => Ok(false),
         Some("1" | "on") => Ok(true),
-        Some(v) => bail!("{ENV_ENGRAM_READAHEAD}={v}: expected 0 or 1"),
+        Some(v) => bail!("{name}={v}: expected 0 or 1"),
     }
+}
+
+/// `ONECAT_DSV41_ENGRAM_READAHEAD_WRITERS=1` (a bad value fails the model load when the read-ahead is on).
+pub fn engram_readahead_writers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var(ENV_ENGRAM_READAHEAD_WRITERS).ok();
+        parse_switch(ENV_ENGRAM_READAHEAD_WRITERS, v.as_deref()).unwrap_or(false)
+    })
 }
 
 /// Tokens the scheduler sends with a prefill step: 0 = off (a bad value fails the model load).
@@ -365,11 +382,14 @@ impl SharedEngramHost {
     pub(super) fn start_readahead_from_env(&self) -> Result<()> {
         let v = std::env::var(ENV_ENGRAM_READAHEAD).ok();
         if parse_engram_readahead(v.as_deref())? {
+            let w = std::env::var(ENV_ENGRAM_READAHEAD_WRITERS).ok();
+            let writers = parse_switch(ENV_ENGRAM_READAHEAD_WRITERS, w.as_deref())?;
             self.start_readahead(DSV41_ENGRAM_PREAD_THREADS)?;
             tracing::info!(
                 channel = self.channel,
                 tokens = DSV41_ENGRAM_READAHEAD_TOKENS,
                 threads = DSV41_ENGRAM_PREAD_THREADS,
+                writers,
                 "DeepSeek-V4.1 Engram read-ahead armed ({ENV_ENGRAM_READAHEAD})"
             );
         }

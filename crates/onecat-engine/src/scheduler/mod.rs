@@ -26,7 +26,9 @@ use onecat_kv::{
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, HybridCheckpointLevel, HybridPrefixCache,
     PagedKvPool, RadixEvictionPolicy,
 };
-use onecat_models::deepseek_v41::{PromptLookahead, engram_readahead_tokens};
+use onecat_models::deepseek_v41::{
+    PromptLookahead, engram_readahead_tokens, engram_readahead_writers,
+};
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
     HybridCheckpointLevelKind, ModelFamily, RadixEvictionPolicyKind, SchedulerPolicyConfig,
@@ -261,6 +263,8 @@ pub struct ContinuousScheduler {
     pub(super) prompt_skip_exact_from: HashMap<u64, usize>,
     /// Prompt tokens sent ahead with a prefill step (`ONECAT_DSV41_ENGRAM_READAHEAD=1`), 0 = off.
     pub(super) lookahead_tokens: usize,
+    /// Send them also while another request decodes (`ONECAT_DSV41_ENGRAM_READAHEAD_WRITERS=1`).
+    pub(super) lookahead_writers: bool,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -335,6 +339,7 @@ impl ContinuousScheduler {
             prompt_skip_layered: onecat_models::deepseek_v41::prompt_skip_layered(),
             prompt_skip_exact_from: HashMap::new(),
             lookahead_tokens: engram_readahead_tokens(),
+            lookahead_writers: engram_readahead_writers(),
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,

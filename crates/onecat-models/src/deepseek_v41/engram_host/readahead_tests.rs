@@ -108,6 +108,8 @@ fn flag_is_off_by_default_and_strict() {
         assert!(parse_engram_readahead(v).unwrap(), "{v:?}");
     }
     assert!(parse_engram_readahead(Some("2")).is_err());
+    let e = parse_switch(ENV_ENGRAM_READAHEAD_WRITERS, Some("yes")).unwrap_err();
+    assert!(e.to_string().starts_with(ENV_ENGRAM_READAHEAD_WRITERS));
 }
 
 /// Off: no thread, no guard, and tokens handed to the host change nothing.

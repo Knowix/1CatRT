@@ -4,6 +4,9 @@
 // `ONECAT_DSV41_ENGRAM_READAHEAD=1`: a prefill step carries up to `lookahead_tokens` prompt tokens that
 // follow its rows, so DeepSeek-V4.1 can read their Engram rows from disk while the step computes. The
 // step itself (rows, chunking, slots) is the same as without the flag.
+//
+// While another request decodes nothing is sent, unless `ONECAT_DSV41_ENGRAM_READAHEAD_WRITERS=1`. The next step is
+// planned after this one has computed, so the rows are read during the chunk; the decode step's own fetch stops the rest.
 
 use std::sync::atomic::Ordering;
 
@@ -19,9 +22,16 @@ impl ContinuousScheduler {
         self
     }
 
+    /// Overrides the env-derived switch. Used by tests.
+    #[cfg(test)]
+    pub(crate) fn with_lookahead_writers(mut self, on: bool) -> Self {
+        self.lookahead_writers = on;
+        self
+    }
+
     /// The tokens after the rows this step gives each of its sequences, in step order. Empty when off,
     /// on pipeline stages or a Prefill Lane, and when any running request decodes from the next step on
-    /// (its row reads must not share the drive with a read-ahead).
+    /// (its row reads must not share the drive with a read-ahead) and `lookahead_writers` is off.
     pub(super) fn plan_prompt_lookahead(&self, seqs: &[ScheduledSeqMeta]) -> Vec<PromptLookahead> {
         let mut left = self.lookahead_tokens;
         // `kv_len` already counts this step's rows.
@@ -29,7 +39,7 @@ impl ContinuousScheduler {
         if left == 0
             || self.policy.pp_stages() > 1
             || self.prefill_lane_enabled()
-            || self.running.iter().any(decodes_next)
+            || (!self.lookahead_writers && self.running.iter().any(decodes_next))
         {
             return Vec::new();
         }
