@@ -65,7 +65,7 @@ impl EmbedVocabParallel {
         ops_mem::stream_sync(stream)?;
         Ok(Self {
             table,
-            rows: table_rows as i32,
+            rows: super::vram_fit::embed_lookup_rows(table_rows)? as i32,
             map,
             ids,
         })

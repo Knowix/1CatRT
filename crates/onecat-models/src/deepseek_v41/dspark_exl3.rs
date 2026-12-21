@@ -51,6 +51,7 @@ use super::types::{
     DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_NUM_EXPERTS,
     DSPARK_NUM_LAYERS, DsparkLayer, MhcWeights, MoeWeights, linear_forward_fast,
 };
+use super::vram_fit::{MARKOV_EMBED, MarkovHost, markov_host_on};
 
 /// Raw (converted) tensors of drafter layer `l`, canonical names.
 pub(super) fn dspark_layer_raw_names(l: usize) -> Vec<String> {
@@ -196,10 +197,17 @@ impl DeepseekV41Rank {
         };
 
         // Raw: host conversion, one upload per tensor.
+        let markov_on_host = markov_host_on()?;
+        let mut markov_host = None;
         let mut raw_bufs = Vec::with_capacity(plan.raw_jobs.len());
         let mut raw: BTreeMap<String, DevicePtr> = BTreeMap::new();
         for job in &plan.raw_jobs {
             let bytes = read_raw_job(&st, job)?;
+            if markov_on_host && job.canonical == MARKOV_EMBED {
+                markov_host = Some(MarkovHost::new(sess, &bytes, stream)?);
+                raw.insert(job.canonical.clone(), DevicePtr::null());
+                continue;
+            }
             let buf = sess.alloc_buffer(bytes.len())?;
             buf.copy_from_host_slice(&bytes, stream)?;
             ops_mem::stream_sync(stream)?; // `bytes` is pageable
@@ -306,7 +314,8 @@ impl DeepseekV41Rank {
             main_proj_col: split == MainProjSplit::Col,
             main_norm: get("main_norm.weight")?,
             final_norm: get("norm.weight")?,
-            markov_embed: get("markov_embed.weight")?,
+            markov_embed: get(MARKOV_EMBED)?,
+            markov_host,
             markov_head_bf16: get("markov_head.weight")?,
             layers,
             markov_force_gather: true,

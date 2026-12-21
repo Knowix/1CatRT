@@ -415,6 +415,7 @@ impl DeepseekV41Rank {
         // The persistent fast path has no probability output: ONECAT_DSV41_SPEC_CONF uses the
         // per-step path below.
         if dspark.conf_buf.is_none()
+            && dspark.markov_host.is_none()
             && (self.tp_size == 1 || (p2p_ll.is_some() && !dspark.markov_force_gather))
         {
             let p2p_raw = if self.tp_size > 1 {
@@ -446,12 +447,13 @@ impl DeepseekV41Rank {
             self.run_dspark_markov_conf(tp_comm, batch_size, steps_i32, ws_ptr, ws_bytes, stream)?;
         } else {
             for step in 0..steps_i32 {
+                let (embed, prev) = dspark.stage_markov_rows(b, stream)?;
                 ops_spec::spec_markov_step_local_argmax_bf16(
                     &OnecatSpecMarkovDesc {
                         base_logits_fp16: self.lm_head.d_logits.as_ptr(),
-                        markov_embed_fp16: dspark.markov_embed.as_ptr(),
+                        markov_embed_fp16: embed.as_ptr(),
                         markov_head_bf16: dspark.markov_head_bf16.as_ptr(),
-                        prev_or_anchor_tokens: dspark.markov_prev_ptr().as_typed_ptr::<i32>(),
+                        prev_or_anchor_tokens: prev.as_typed_ptr::<i32>(),
                         out_pair_fp32: DeviceMutPtr::from_buf(&dspark.d_markov_local_pair)
                             .as_typed_mut_ptr::<f32>(),
                         workspace: ws_ptr.as_mut_ptr(),

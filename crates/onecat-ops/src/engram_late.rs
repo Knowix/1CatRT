@@ -50,6 +50,14 @@ impl HostMapped {
         Ok(out)
     }
 
+    /// A mapped copy of `bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        let m = Self::new(bytes.len())?;
+        // SAFETY: a fresh allocation of exactly this length; no kernel reads it yet.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), m.host_ptr(), bytes.len()) };
+        Ok(m)
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.bytes

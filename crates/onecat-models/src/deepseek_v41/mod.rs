@@ -57,6 +57,7 @@ mod spec_window;
 mod stage_graph;
 mod types;
 mod verify;
+mod vram_fit;
 mod vram_trace;
 mod weights;
 mod win_rings;

@@ -71,12 +71,13 @@ impl DeepseekV41Rank {
         let gather_ptr = DeviceMutPtr::from_buf_offset(conf_buf, off_gather);
         let conf_ptr = DeviceMutPtr::from_buf_offset(conf_buf, off_conf);
         for step in 0..steps_i32 {
+            let (embed, prev) = dspark.stage_markov_rows(b, stream)?;
             ops_spec::spec_markov_step_local_argmax_lse_bf16(
                 &OnecatSpecMarkovDesc {
                     base_logits_fp16: self.lm_head.d_logits.as_ptr(),
-                    markov_embed_fp16: dspark.markov_embed.as_ptr(),
+                    markov_embed_fp16: embed.as_ptr(),
                     markov_head_bf16: dspark.markov_head_bf16.as_ptr(),
-                    prev_or_anchor_tokens: dspark.markov_prev_ptr().as_typed_ptr::<i32>(),
+                    prev_or_anchor_tokens: prev.as_typed_ptr::<i32>(),
                     out_pair_fp32: local_ptr.as_typed_mut_ptr::<f32>(),
                     workspace: ws_ptr.as_mut_ptr(),
                     workspace_bytes: ws_bytes,
