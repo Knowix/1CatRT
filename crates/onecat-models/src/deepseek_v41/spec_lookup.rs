@@ -186,33 +186,49 @@ pub fn continuation(hist: &[i32], n: usize, min_match: usize) -> Option<Vec<i32>
     })
 }
 
-/// TEST ONLY (branch optb/w20-lookup-ab, never serving): `ONECAT_DSV41_SPEC_AB=1` switches the arm
-/// with every request, so one engine process compares them on the same load and link state:
-/// 0 = DSpark cut at 4 drafts, 1 = DSpark at K, 2 = DSpark at K + lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AbSwitch(u64);
+/// TEST ONLY (branch optb/w20-lookup-ab10, never serving): `ONECAT_DSV41_SPEC_AB=<digits>` names
+/// the arm of every request in order, so one engine process compares them on the same load and link
+/// state: 0 = DSpark cut at 4 drafts, 1 = DSpark at K, 2 = DSpark at K + lookup. Requests after the
+/// last digit run arm 0. Every rank reads the same string and sees the same steps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbSwitch {
+    plan: Vec<u8>,
+    request: usize,
+}
 
 pub const ENV_SPEC_AB: &str = "ONECAT_DSV41_SPEC_AB";
 
 impl AbSwitch {
-    pub fn parse(v: Option<&str>) -> Option<Self> {
-        (v.map(str::trim) == Some("1")).then_some(Self(0))
+    /// `None` when unset; an empty or any other string is an error.
+    pub fn parse(v: Option<&str>) -> Result<Option<Self>> {
+        let Some(v) = v.map(str::trim) else {
+            return Ok(None);
+        };
+        ensure!(
+            !v.is_empty() && v.bytes().all(|c| (b'0'..=b'2').contains(&c)),
+            "{ENV_SPEC_AB}: one digit 0, 1 or 2 per request, got {v:?}"
+        );
+        Ok(Some(Self {
+            plan: v.bytes().map(|c| c - b'0').collect(),
+            request: 0,
+        }))
     }
 
     /// A new request starts with the step that holds its position 0 (every rank sees the same steps).
     pub fn observe_prefill(&mut self, input: &crate::StepInput) {
         let start = input.query_start_loc.first().copied().unwrap_or(0).max(0) as usize;
         if input.num_seqs == 1 && input.positions.get(start) == Some(&0) {
-            self.0 += 1;
+            self.request += 1;
         }
     }
 
-    pub fn arm(&self) -> u64 {
-        self.0 % 3
+    pub fn arm(&self) -> u8 {
+        let i = self.request.checked_sub(1);
+        i.and_then(|i| self.plan.get(i)).copied().unwrap_or(0)
     }
 
-    pub fn request(&self) -> u64 {
-        self.0
+    pub fn request(&self) -> usize {
+        self.request
     }
 }
 
@@ -241,7 +257,12 @@ impl DeepseekV41Rank {
         let (drafts, wide) = if round.materialize_logits {
             (cfg.fill(hist, &drafts, cfg.width), cfg.width)
         } else {
-            match self.spec.as_ref().and_then(|s| s.ab).map(|a| a.arm()) {
+            match self
+                .spec
+                .as_ref()
+                .and_then(|s| s.ab.as_ref())
+                .map(|a| a.arm())
+            {
                 Some(0) => cfg.widen(&[], drafts, w.min(4)),
                 Some(1) => cfg.widen(&[], drafts, w),
                 _ => cfg.widen(hist, drafts, w),

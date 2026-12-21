@@ -530,7 +530,7 @@ impl Dsv41Spec {
             engram_prefetch,
             ab: super::spec_lookup::AbSwitch::parse(
                 get(super::spec_lookup::ENV_SPEC_AB).as_deref(),
-            ),
+            )?,
             window,
         }))
     }
@@ -560,7 +560,7 @@ impl Dsv41Spec {
             }
         }
         let every = self.cfg.log_every;
-        if let Some(ab) = self.ab.filter(|_| self.rank == 0) {
+        if let Some(ab) = self.ab.as_ref().filter(|_| self.rank == 0) {
             info!(
                 round = self.stats.rounds,
                 arm = ab.arm(),
