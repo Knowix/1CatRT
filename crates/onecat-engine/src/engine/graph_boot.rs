@@ -10,6 +10,10 @@
 // switch they are captured at load, up to N rows, short set and long set, AFTER the graphs captured at load today, so a
 // failure there costs none of those.
 //
+// `ONECAT_VRAM_FLOOR_MIB=N`: after all captures of the load, each rank must still have N MiB of free VRAM, else the
+// engine does not start. Meant for a KV pool sized close to the end of the card: better no start than a failed
+// allocation while several chats are open. Together with `ONECAT_GRAPH_BOOT_ROWS` no graph is left for later.
+//
 // Always on: every rank reads the shared abort flag before any rank may start the next capture (`Lockstep::meet`).
 // Without that a capture that fails at once could be seen by a slower rank one step too early; the ranks then waited at
 // different barriers for ever. Cost: host barriers on capture paths only, none in a step whose graph is there.
@@ -28,6 +32,7 @@ use super::rank_worker_init::{ActiveRankState, RankCtx, capture_decode_bucket_lo
 
 const ENV_FAIL_SOFT: &str = "ONECAT_LONG_GRAPH_FAIL_SOFT";
 const ENV_BOOT_ROWS: &str = "ONECAT_GRAPH_BOOT_ROWS";
+const ENV_VRAM_FLOOR: &str = "ONECAT_VRAM_FLOOR_MIB";
 
 /// Both switches of one load.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,6 +67,39 @@ impl GraphBootOpts {
         let var = |k: &str| std::env::var(k).ok();
         Self::parse(var(ENV_FAIL_SOFT).as_deref(), var(ENV_BOOT_ROWS).as_deref())
     }
+}
+
+/// Refuses a start that leaves less free VRAM than the floor; unset, empty, `0` or `off` = no floor.
+fn vram_floor(var: Option<&str>, rank: usize, free_bytes: u64) -> Result<()> {
+    let floor = match var.map(str::trim) {
+        None | Some("" | "0" | "off") => return Ok(()),
+        Some(x) => match x.parse::<u64>() {
+            Ok(n @ 1..=32_768) => n,
+            _ => bail!("{ENV_VRAM_FLOOR}={x}: expected 0/off or MiB up to 32768"),
+        },
+    };
+    let free = free_bytes >> 20;
+    if free < floor {
+        bail!(
+            "{ENV_VRAM_FLOOR}={floor}: rank {rank} has {free} MiB of free VRAM after the load; raise the KV headroom"
+        );
+    }
+    info!(
+        rank,
+        free_mib = free,
+        floor_mib = floor,
+        "free VRAM after the load is above the floor"
+    );
+    Ok(())
+}
+
+/// Called by each rank after its last capture, when no barrier of the load is left.
+pub(super) fn check_vram_floor(rank: usize, free_bytes: u64) -> Result<()> {
+    vram_floor(
+        std::env::var(ENV_VRAM_FLOOR).ok().as_deref(),
+        rank,
+        free_bytes,
+    )
 }
 
 /// Decode-graph keys captured at load, in order: rows 1, 2, 4 (short set, then long set), then with `boot_rows` the

@@ -133,6 +133,22 @@ fn switches_parse_and_default_to_off() {
 }
 
 #[test]
+fn vram_floor_refuses_a_tight_start_only_when_set() {
+    let mib = |n: u64| n << 20;
+    for off in [None, Some(""), Some("0"), Some("off")] {
+        assert!(vram_floor(off, 0, 0).is_ok());
+    }
+    assert!(vram_floor(Some("400"), 0, mib(400)).is_ok());
+    let err = vram_floor(Some(" 400 "), 3, mib(400) - 1)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rank 3 has 399 MiB"), "{err}");
+    for bad in ["-1", "4e2", "32769", "yes"] {
+        assert!(vram_floor(Some(bad), 0, mib(32_000)).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn both_off_is_the_old_loop() {
     for long_kv in [0, LONG_KV] {
         for fail in [
@@ -165,7 +181,10 @@ fn off_a_failed_long_capture_blocks_the_8_row_short_graph() {
     assert!(abort);
     assert_eq!(ends[0].captured, [1, 2, 4]);
     assert_eq!(ends[0].tried, [1, 2, 4, L + 1], "8 is never tried");
-    assert!(ends[0].failed.contains(&8), "and is given up at its first step");
+    assert!(
+        ends[0].failed.contains(&8),
+        "and is given up at its first step"
+    );
 }
 
 /// The default path (all switches unset), many times: a capture that fails at once, at load and on first use. Before

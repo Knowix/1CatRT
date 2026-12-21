@@ -713,6 +713,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         spec_batch_limit = mtp_max_b,
         "measured resident capacity after eager graph capture"
     );
+    super::graph_boot::check_vram_floor(ctx.rank, after_graph.free_vram_bytes)?;
     let report = RankInitReport {
         accel: runner.accel_profile().cloned(),
         rank: ctx.rank,
