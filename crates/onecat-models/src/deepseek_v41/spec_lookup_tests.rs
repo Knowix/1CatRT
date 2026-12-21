@@ -203,8 +203,10 @@ fn rounds_emit_the_greedy_stream_with_and_without_lookup() {
 
 #[test]
 fn ab_switch_changes_with_every_request() {
-    assert!(AbSwitch::parse(None).is_none() && AbSwitch::parse(Some("0")).is_none());
-    let mut ab = AbSwitch::parse(Some("1")).unwrap();
+    assert!(AbSwitch::parse(None).unwrap().is_none());
+    assert!(AbSwitch::parse(Some("")).is_err() && AbSwitch::parse(Some("0,1")).is_err());
+    let mut ab = AbSwitch::parse(Some("012")).unwrap().unwrap();
+    assert_eq!((ab.arm(), ab.request()), (0, 0));
     let step = |positions: Vec<i32>| crate::StepInput {
         query_start_loc: vec![0, positions.len() as i32],
         num_seqs: 1,
@@ -218,5 +220,5 @@ fn ab_switch_changes_with_every_request() {
         ab.observe_prefill(&step(vec![9])); // a plain decode step
         arms.push(ab.arm());
     }
-    assert_eq!(arms, [1, 2, 0, 1]);
+    assert_eq!(arms, [0, 1, 2, 0]);
 }
