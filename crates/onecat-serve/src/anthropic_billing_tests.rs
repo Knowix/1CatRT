@@ -49,19 +49,30 @@ fn common_prefix_chars(a: &str, b: &str) -> usize {
 }
 
 #[test]
-fn switch_is_on_only_for_exactly_1() {
-    assert!(switch_value_on(Some("1")));
-    for v in [
-        None,
-        Some(""),
-        Some("0"),
-        Some("true"),
-        Some(" 1"),
-        Some("1 "),
-        Some("yes"),
-    ] {
-        assert!(!switch_value_on(v), "{v:?}");
+fn switch_parse_is_strict() {
+    assert_eq!(parse_switch(Some("1")), Ok(true));
+    for v in [None, Some(""), Some("0")] {
+        assert_eq!(parse_switch(v), Ok(false), "{v:?}");
     }
+    for v in [
+        "true", "on", "yes", "TRUE", " 1", "1 ", "01", "2", "-1", "0 ", "off", "1\n",
+    ] {
+        let err = parse_switch(Some(v)).expect_err(v);
+        assert!(err.starts_with(DROP_BILLING_LINE_ENV), "{err}");
+        assert!(err.contains(&format!("{v:?}")), "{err}");
+    }
+}
+
+/// The start check reads the real environment, so it agrees with the pure parse for whatever the
+/// test run sets: unset -> Ok(false), `1` -> Ok(true), a wrong value -> refused. Run the test binary
+/// with the variable unset, `1` and e.g. `true` to see all three.
+#[test]
+fn start_check_follows_the_strict_parse_of_the_environment() {
+    let raw = std::env::var(DROP_BILLING_LINE_ENV).ok();
+    let expect = parse_switch(raw.as_deref());
+    let got = check_switch_at_start().map_err(|e| e.to_string());
+    assert_eq!(got, expect);
+    assert_eq!(drop_billing_line_enabled(), expect == Ok(true));
 }
 
 #[test]
@@ -156,6 +167,9 @@ fn line_in_user_text_stays_in_the_rendered_prompt() {
     assert_eq!(on.matches(BILLING_LINE_PREFIX).count(), 2, "{on}");
     assert!(on.contains(&format!("{LINE_A}\nplease keep this")));
     assert!(on.contains(&format!("before\n{LINE_A}\nafter")));
+    if drop_billing_line_enabled() {
+        return; // the test run sets the switch: the route itself strips, so there is no off arm
+    }
     let off = render(&body, false);
     assert_eq!(off.matches(BILLING_LINE_PREFIX).count(), 3);
 }
@@ -205,6 +219,11 @@ fn claude_code_like(line: Option<&str>, task: &str) -> Value {
 fn two_sessions_share_system_and_tools_with_the_rule() {
     let a = claude_code_like(Some(LINE_A), "Run echo hi.");
     let b = claude_code_like(Some(LINE_B), "List the files.");
+    if drop_billing_line_enabled() {
+        // The test run sets the switch: the route strips every render, the off arm cannot be built.
+        assert_eq!(render(&a, false), render(&a, true));
+        return;
+    }
     let (ra, rb) = (render(&a, true), render(&b, true));
     assert_eq!(ra, render(&claude_code_like(None, "Run echo hi."), false));
     assert_eq!(
