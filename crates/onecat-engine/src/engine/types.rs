@@ -773,3 +773,7 @@ pub(super) fn update_stats(
         *shared.radix_digest_hashes.write() = scheduler.radix_digest(64);
     }
 }
+
+#[cfg(test)]
+#[path = "prefix_gate_tests.rs"]
+mod prefix_gate_tests;

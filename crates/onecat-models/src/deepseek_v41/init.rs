@@ -787,7 +787,7 @@ impl DeepseekV41Rank {
         )?;
         let pre_ring_info = device_query(sess.device_id())?;
         // `ONECAT_DSV41_PREFIX_SNAPSHOTS=0`: no prefix-snapshot state rings (the scheduler then runs
-        // without the hybrid prefix cache, `with_hybrid_prefix_cache` needs > 0 slots). Default: on.
+        // without any prefix reuse, `ModelConfig::allows_kv_prefix_reuse`). Default: on.
         let prefix_snapshots_on =
             std::env::var("ONECAT_DSV41_PREFIX_SNAPSHOTS").map_or(true, |v| v.trim() != "0");
         // DSpark reserve active: prefix slots leave one full context of KV, rings pooled (win_rings.rs).
