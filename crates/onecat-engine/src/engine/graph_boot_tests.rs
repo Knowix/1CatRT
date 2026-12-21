@@ -3,11 +3,14 @@
 
 use std::sync::Arc;
 
+use super::super::local_copy::twin_in_lockstep;
 use super::*;
 
 const BUCKETS: [usize; 4] = [1, 2, 4, 8];
 const L: usize = LONG_DECODE_GRAPH_BASE;
 const LONG_KV: i32 = 262_144;
+/// Key of a local-copy twin in these tests.
+const C: usize = onecat_models::LOCAL_COPY_GRAPH_BASE;
 
 fn opts(soft: &str, rows: &str) -> Result<GraphBootOpts> {
     GraphBootOpts::parse(Some(soft), Some(rows))
@@ -49,6 +52,18 @@ fn run(
     fails: &[(usize, usize)],
     later: &[usize],
 ) -> (Vec<RankEnd>, bool) {
+    run_with(long_kv, soft, boot_rows, fails, later, false)
+}
+
+/// `run`; with `twins` each captured graph gets its local-copy twin (key `C | key`), as `capture_copy_graph` does.
+fn run_with(
+    long_kv: i32,
+    soft: bool,
+    boot_rows: usize,
+    fails: &[(usize, usize)],
+    later: &[usize],
+    twins: bool,
+) -> (Vec<RankEnd>, bool) {
     let barrier = Arc::new(Barrier::new(4));
     let abort = Arc::new(AtomicBool::new(false));
     let ends = std::thread::scope(|s| {
@@ -64,7 +79,7 @@ fn run(
                         soft,
                     };
                     let mut tried = Vec::new();
-                    let mut capture = |key: usize| -> Result<bool> {
+                    let mut lockstep = |key: usize| -> Result<bool> {
                         tried.push(key);
                         if fails.contains(&(rank, key)) {
                             abort.store(true, Ordering::Release);
@@ -73,8 +88,18 @@ fn run(
                         barrier.wait();
                         if rank == 3 {
                             std::thread::yield_now(); // often the last rank to read the flag
+                            if twins {
+                                std::thread::sleep(std::time::Duration::from_micros(50));
+                            }
                         }
                         Ok(!abort.load(Ordering::Acquire))
+                    };
+                    let mut capture = |key: usize| -> Result<bool> {
+                        let ok = lockstep(key)?;
+                        if ok && twins {
+                            return twin_in_lockstep(&barrier, || lockstep(C | key));
+                        }
+                        Ok(ok)
                     };
                     let keys = boot_keys(&BUCKETS, 8, long_kv, boot_rows);
                     let mut g = ls.at_load(keys, &mut capture).unwrap();
@@ -201,6 +226,26 @@ fn default_path_ranks_never_part_after_a_failed_capture() {
         assert!(abort);
         assert_eq!(ends[0].captured, [1, 2, 4]);
         assert_eq!(ends[0].tried, [1, 2, 4, 8], "tried once");
+    }
+}
+
+/// Local copies on, 500 times: a twin that fails at once, at load and on first use, while rank 3 is still about to read
+/// the flag of the base graph. Without the barrier in `twin_in_lockstep` the first of these runs hangs.
+#[test]
+fn ranks_never_part_when_a_local_copy_twin_fails_at_once() {
+    let (ends, abort) = run_with(0, false, 0, &[], &[8, 8], true);
+    assert!(!abort);
+    assert_eq!(ends[0].tried, [1, C | 1, 2, C | 2, 4, C | 4, 8, C | 8]);
+    for i in 0..500 {
+        let rank = i % 4;
+        let (ends, abort) = run_with(0, false, 0, &[(rank, C | 2)], &[8, 8], true);
+        assert!(abort);
+        assert_eq!(ends[0].captured, [1], "2 counts only with its twin");
+        assert_eq!(ends[0].tried, [1, C | 1, 2, C | 2]);
+        let (ends, abort) = run_with(0, false, 0, &[(rank, C | 8)], &[8, 8, 1], true);
+        assert!(abort);
+        assert_eq!(ends[0].captured, [1, 2, 4]);
+        assert_eq!(ends[0].tried[6..], [8, C | 8], "tried once");
     }
 }
 
