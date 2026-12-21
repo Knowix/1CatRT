@@ -9,6 +9,10 @@
 // `ONECAT_GRAPH_BOOT_ROWS=N` (5..=64): row counts above 4 are captured on first use, which makes that step slow. With the
 // switch they are captured at load, up to N rows, short set and long set, AFTER the graphs captured at load today, so a
 // failure there costs none of those.
+//
+// Always on: every rank reads the shared abort flag before any rank may start the next capture (`Lockstep::meet`).
+// Without that a capture that fails at once could be seen by a slower rank one step too early; the ranks then waited at
+// different barriers for ever. Cost: host barriers on capture paths only, none in a step whose graph is there.
 
 use std::collections::HashSet;
 use std::sync::Barrier;
@@ -110,12 +114,9 @@ impl<'a> Lockstep<'a> {
         }
     }
 
-    /// With the soft switch: no rank goes on before all are here, so none can change the abort flag while another one
-    /// still has to read it. Without the switch: nothing, as before.
+    /// No rank goes on before all are here, so none can change the abort flag while another one still has to read it.
     fn meet(&self) {
-        if self.soft {
-            self.barrier.wait();
-        }
+        self.barrier.wait();
     }
 
     /// Books a failed capture of `key`. Every rank calls it after the same failed capture (the capture returns
@@ -182,6 +183,9 @@ impl<'a> Lockstep<'a> {
         let blocked = self.abort.load(Ordering::Acquire);
         self.meet();
         if blocked {
+            // The flag stays set after a failed capture, so this key is given up here: later steps with it do not
+            // come back to the barrier.
+            failed.insert(key);
             return Ok(());
         }
         let ok = capture()?;

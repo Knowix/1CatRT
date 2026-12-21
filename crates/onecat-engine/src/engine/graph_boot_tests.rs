@@ -40,9 +40,8 @@ struct RankEnd {
 /// Runs load, then the steps `later` (keys chosen by the coordinator), on four ranks. `fails` = (rank, key) captures
 /// that fail on that one rank. The capture stand-in has the two barriers and the shared flag of
 /// `capture_decode_bucket_lockstep`, and reads the flag after the last barrier, as that function does. On a GPU a whole
-/// forward lies between a rank's look at the flag and its next failure; here it fails at once. So without the soft
-/// switch the stand-in has two more barriers in place of that time. With the switch it has none: `Lockstep::meet` must
-/// be enough.
+/// forward lies between a rank's look at the flag and its next failure; here it fails at once, so `Lockstep::meet`
+/// alone must keep the ranks together, with the soft switch and without it.
 fn run(
     long_kv: i32,
     soft: bool,
@@ -67,9 +66,6 @@ fn run(
                     let mut tried = Vec::new();
                     let mut capture = |key: usize| -> Result<bool> {
                         tried.push(key);
-                        if !soft {
-                            barrier.wait();
-                        }
                         if fails.contains(&(rank, key)) {
                             abort.store(true, Ordering::Release);
                         }
@@ -78,18 +74,11 @@ fn run(
                         if rank == 3 {
                             std::thread::yield_now(); // often the last rank to read the flag
                         }
-                        let ok = !abort.load(Ordering::Acquire);
-                        if !soft {
-                            barrier.wait();
-                        }
-                        Ok(ok)
+                        Ok(!abort.load(Ordering::Acquire))
                     };
                     let keys = boot_keys(&BUCKETS, 8, long_kv, boot_rows);
                     let mut g = ls.at_load(keys, &mut capture).unwrap();
                     for &key in later {
-                        if !soft {
-                            barrier.wait();
-                        }
                         ls.first_use(key, &mut g.captured, &mut g.failed, || capture(key))
                             .unwrap();
                     }
@@ -176,6 +165,24 @@ fn off_a_failed_long_capture_blocks_the_8_row_short_graph() {
     assert!(abort);
     assert_eq!(ends[0].captured, [1, 2, 4]);
     assert_eq!(ends[0].tried, [1, 2, 4, L + 1], "8 is never tried");
+    assert!(ends[0].failed.contains(&8), "and is given up at its first step");
+}
+
+/// The default path (all switches unset), many times: a capture that fails at once, at load and on first use. Before
+/// `Lockstep::meet` always waited, these runs hung (`long-graphs/ISSUE-capture-race.md`).
+#[test]
+fn default_path_ranks_never_part_after_a_failed_capture() {
+    for i in 0..300 {
+        let rank = i % 4;
+        for bad in [1, 2, 4] {
+            let (ends, abort) = run(0, false, 0, &[(rank, bad)], &[8, 8]);
+            assert!(abort && !ends[0].captured.contains(&bad));
+        }
+        let (ends, abort) = run(0, false, 0, &[(rank, 8)], &[8, 8, 1]);
+        assert!(abort);
+        assert_eq!(ends[0].captured, [1, 2, 4]);
+        assert_eq!(ends[0].tried, [1, 2, 4, 8], "tried once");
+    }
 }
 
 #[test]
