@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod graph_boot;
 mod lane_boot;
 mod lane_worker;
 mod local_copy;
