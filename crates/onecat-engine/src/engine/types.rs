@@ -13,7 +13,8 @@ use onecat_kv::{
 };
 use onecat_models::blocks::{PoolingStrategy, step_io};
 use onecat_models::{
-    ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate, StepInput,
+    GraphKvLimits, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate,
+    StepInput,
 };
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
@@ -207,6 +208,7 @@ pub(super) struct LookaheadPlan {
 
 pub(super) struct StepDispatch {
     pub(super) input: StepInput,
+    /// Decode-graph key (`GraphKvLimits::pick`): the bucket, or its long graph; `None` = eager.
     pub(super) graph_bucket: Option<usize>,
     pub(super) lookahead: Option<LookaheadPlan>,
     pub(super) sampling: Vec<SamplingParams>,
@@ -509,7 +511,7 @@ pub(super) struct RankInitReport {
     pub(super) usable_gdn_slots: usize,
     pub(super) num_gdn_prefix_slots: usize,
     pub(super) gdn_prefix_slot_start: i32,
-    pub(super) graph_max_kv_len: i32,
+    pub(super) graph_max_kv_len: GraphKvLimits,
     pub(super) kv_host_bytes_per_block: usize,
     pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) supports_embeddings: bool,
