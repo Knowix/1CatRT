@@ -25,6 +25,7 @@ use super::types::{
     DSV41_IMAGE_TOKEN_ID, EngramRowCodec,
 };
 
+pub(super) mod order;
 pub(super) mod readahead;
 
 const DSV41_ENGRAM_PINNED_TOKENS: usize = 4096;
@@ -285,6 +286,7 @@ pub(super) fn load_shared_engram_host(
         readahead: Mutex::new(None),
     });
     host.start_readahead_from_env()?;
+    order::check_env(channel)?;
     hosts.push(Arc::downgrade(&host));
     Ok(host)
 }
@@ -338,6 +340,7 @@ pub(super) fn engram_row_ids(
 }
 
 impl SharedEngramHost {
+    #[cfg(test)]
     pub(super) fn start_fetch_for_step(
         &self,
         rank: usize,
@@ -347,7 +350,7 @@ impl SharedEngramHost {
         async_bg: bool,
     ) -> Result<EngramTicket> {
         Ok(self
-            .start_fetch(rank, tp_size, input, padded_tokens, async_bg, false)?
+            .start_fetch(rank, tp_size, input, padded_tokens, async_bg, false, None)?
             .0)
     }
 
@@ -367,6 +370,8 @@ impl SharedEngramHost {
 
     /// `late`: the step's rows go to a late ring slot when it fits (returned arm, same for every
     /// rank of the step); otherwise, and with `late` off, to the ticket's payload as before.
+    /// `after`: read once that fetch of the same step is done (`order.rs`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_fetch(
         &self,
         rank: usize,
@@ -375,6 +380,7 @@ impl SharedEngramHost {
         padded_tokens: usize,
         async_bg: bool,
         late: bool,
+        after: Option<&order::FetchAfter<'_>>,
     ) -> Result<(EngramTicket, Option<LateArm>)> {
         ensure!(
             (1..=8).contains(&tp_size) && rank < tp_size,
@@ -530,8 +536,12 @@ impl SharedEngramHost {
             let ticket_c = Arc::clone(&ticket);
 
             let step_fetch = self.readahead_step_fetch(); // stops a running read-ahead; None when off
+            let held = after.map(order::FetchAfter::hold);
             let run_fill = move || {
-                let _step_fetch = step_fetch;
+                let (_step_fetch, held) = (step_fetch, held);
+                if let Some(first) = &held {
+                    first.wait(num_tokens);
+                }
                 let res = if let (Some(arm), Some(ring)) = (late_arm, ring) {
                     ring.fill(arm, |dst| {
                         fill_engram_rows_cached(

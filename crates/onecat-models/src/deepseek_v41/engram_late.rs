@@ -177,6 +177,7 @@ impl DeepseekV41Rank {
                 padded_tokens,
                 true,
                 true,
+                None,
             )?;
             let mut pending = channel
                 .pending

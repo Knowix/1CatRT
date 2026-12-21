@@ -284,7 +284,7 @@ fn late_rows_are_the_ticket_rows_and_ranks_share_one_arm() {
         let want = read_ticket_bytes(&base.start_fetch_for_step(0, 1, &step, 2, false).unwrap());
         let mut arms = Vec::new();
         for r in 0..tp {
-            let (ticket, arm) = late.start_fetch(r, tp, &step, 2, true, true).unwrap();
+            let (ticket, arm) = late.start_fetch(r, tp, &step, 2, true, true, None).unwrap();
             wait_ticket(&ticket);
             arms.push(arm.expect("late arm"));
         }
@@ -303,7 +303,9 @@ fn late_rows_are_the_ticket_rows_and_ranks_share_one_arm() {
     let step = make_single_token_step(13, 11, 1);
     let want = read_ticket_bytes(&base.start_fetch_for_step(0, 1, &step, 65, false).unwrap());
     for r in 0..tp {
-        let (ticket, arm) = late.start_fetch(r, tp, &step, 65, false, true).unwrap();
+        let (ticket, arm) = late
+            .start_fetch(r, tp, &step, 65, false, true, None)
+            .unwrap();
         assert!(arm.is_none());
         assert_eq!(read_ticket_bytes(&ticket), want);
     }
