@@ -4,7 +4,7 @@
 use onecat_kv::{PagedKvPool, SparseCheckpointPolicy};
 use tokio::sync::mpsc;
 
-use super::prefill_order::{overtake_limit, parse_decode_share, parse_short_first};
+use super::prefill_order::{overtake_limit, parse_decode_share, parse_on_off, parse_short_first};
 use super::*;
 
 fn sched(blocks: usize, slots: usize) -> ContinuousScheduler {
@@ -82,8 +82,11 @@ fn malformed_values_are_errors_and_every_default_is_off() {
     assert!(parse_short_first(Some("100")).is_err() && parse_short_first(Some("4k")).is_err());
     assert_eq!(parse_decode_share(Some(" 25 ")), Ok(25));
     assert!(parse_decode_share(Some("76")).is_err() && parse_decode_share(Some("-1")).is_err());
+    assert_eq!(parse_on_off("X", Some("0")), Ok(0));
+    assert_eq!(parse_on_off("X", Some("1")), Ok(1));
+    assert!(parse_on_off("X", Some("on")).is_err());
     let s = sched(1_000, 5);
-    assert!(s.prefill_short_first == 0);
+    assert!(s.prefill_short_first == 0 && !s.prefill_one_prompt);
     assert!(s.short_first_prefill_order().is_none());
 }
 
@@ -195,14 +198,33 @@ fn decode_share_follows_the_measured_times_and_ends_with_the_writers() {
 }
 
 #[test]
+fn one_prompt_per_step_leaves_the_room_empty() {
+    // The last 8 tokens after the final block boundary (592) are a step of their own.
+    for (on, prompts, rows) in [(false, 2, 512), (true, 1, 80)] {
+        let mut s = sched(4_000, 5).with_prefill_one_prompt(on);
+        s.enqueue(req(1, 0, 600, 1).0);
+        s.enqueue(req(2, 0, 700, 1).0);
+        run(&mut s);
+        let (ids, n, _) = run(&mut s);
+        assert_eq!((ids.len(), n), (prompts, rows), "one prompt: {on}");
+        while s.has_work() {
+            let step = next(&mut s);
+            assert!(!on || step.input.is_pure_decode || step.seqs.len() == 1);
+            s.commit_step_fast(&step, &vec![10; step.seqs.len()]);
+        }
+    }
+}
+
+#[test]
 fn switches_do_nothing_on_pipeline_stages() {
     let mut s = sched(40_000, 5)
         .with_prefill_short_first(4_096)
         .with_prefill_decode_share(25)
+        .with_prefill_one_prompt(true)
         .with_pp_stages(4);
     s.enqueue(req(1, 8_000, 3_000, 1).0);
     s.enqueue(req(2, 8_000, 3_500, 1).0);
     run(&mut s);
     assert!(s.running_count() == 2);
-    assert!(s.short_first_prefill_order().is_none());
+    assert!(s.short_first_prefill_order().is_none() && !s.prefill_step_closed(1));
 }

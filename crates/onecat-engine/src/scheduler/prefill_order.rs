@@ -9,6 +9,10 @@
 // tokens at admission, 4096 when switch A is off), the writing chats get this share of the time instead of
 // exactly one decode step per chunk. Short prompts keep the engine's rule. One step always runs.
 //
+// `ONECAT_PREFILL_ONE_PROMPT=1` (proposed by W13): a prefill step holds rows of one prompt only. Today the
+// next prompt fills the room a finished prompt leaves, which costs that prompt the DCP fast path and can cost
+// a step the long-prompt skip. Price: one partly filled step per prompt.
+//
 // DCP mode: one prompt at a time can be read on the fast path (`ONECAT_PREFILL_LOCALKV`, localkv_plan.rs). It
 // must be alone in its steps, start at row 0 and never be interrupted; else every later chunk of it costs about
 // 1 to 2 s more. So switch A does not interrupt a prompt while it is on that path: a short prompt then waits
@@ -28,6 +32,7 @@ use super::{ActiveSequence, ContinuousScheduler, SchedulePolicy};
 
 const ENV_SHORT_FIRST: &str = "ONECAT_PREFILL_SHORT_FIRST";
 const ENV_DECODE_SHARE: &str = "ONECAT_PREFILL_DECODE_SHARE";
+const ENV_ONE_PROMPT: &str = "ONECAT_PREFILL_ONE_PROMPT";
 /// Prompts above this many tokens count as long for switch B when switch A is off.
 const LONG_PROMPT_TOKENS: usize = 4_096;
 
@@ -75,6 +80,20 @@ pub(super) fn env_switch(
 pub(super) fn short_first_from_env() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     env_switch(&N, ENV_SHORT_FIRST, parse_short_first)
+}
+
+/// Parses an on/off switch: unset, empty and `0` are off, `1` is on.
+pub(super) fn parse_on_off(name: &str, v: Option<&str>) -> Result<usize, String> {
+    match v.map(str::trim) {
+        None | Some("" | "0") => Ok(0),
+        Some("1") => Ok(1),
+        Some(s) => Err(format!("{name}={s}: expected 0 or 1")),
+    }
+}
+
+pub(super) fn one_prompt_from_env() -> bool {
+    static ON: OnceLock<usize> = OnceLock::new();
+    env_switch(&ON, ENV_ONE_PROMPT, |v| parse_on_off(ENV_ONE_PROMPT, v)) == 1
 }
 
 pub(super) fn decode_share_from_env() -> usize {
@@ -167,6 +186,17 @@ impl ContinuousScheduler {
     pub fn with_prefill_decode_share(mut self, percent: usize) -> Self {
         self.policy.share.percent = percent.min(75) as u64;
         self
+    }
+
+    /// Overrides the env-derived one-prompt-per-step switch (tests and explicit configs).
+    pub fn with_prefill_one_prompt(mut self, on: bool) -> Self {
+        self.prefill_one_prompt = on;
+        self
+    }
+
+    /// Whether a prefill step that already holds a prompt must not take another one.
+    pub(super) fn prefill_step_closed(&self, prompts: usize) -> bool {
+        self.prefill_one_prompt && prompts > 0 && self.prefill_switches_allowed()
     }
 
     /// Switch B: arms the decode share when the step's first prompt is a long one and other chats write.

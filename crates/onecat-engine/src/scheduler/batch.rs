@@ -63,7 +63,10 @@ impl ContinuousScheduler {
 
         let prefill_order = self.prefill_step_order(hold_tails);
         for &idx in &prefill_order {
-            if !self.running[idx].is_prefilling() || remaining_budget == 0 {
+            if !self.running[idx].is_prefilling()
+                || remaining_budget == 0
+                || self.prefill_step_closed(seqs.len())
+            {
                 continue;
             }
             let seq_id = self.running[idx].req.id;

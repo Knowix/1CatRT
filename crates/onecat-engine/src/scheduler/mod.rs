@@ -266,6 +266,8 @@ pub struct ContinuousScheduler {
     pub(super) prefill_short_first: usize,
     /// Per request id, the tokens of later prompts read ahead of it (guard of the switch above).
     pub(super) prefill_overtaken: HashMap<u64, usize>,
+    /// `ONECAT_PREFILL_ONE_PROMPT=1`: a prefill step holds rows of one prompt only.
+    pub(super) prefill_one_prompt: bool,
     /// Rows one prompt can keep on the DCP prefill fast path (`ONECAT_PREFILL_LOCALKV`), 0 = none.
     pub(super) prefill_fast_rows: usize,
     /// `(request id, rows read)` of the prompt on that path.
@@ -348,6 +350,7 @@ impl ContinuousScheduler {
             lookahead_tokens: engram_readahead_tokens(),
             prefill_short_first: prefill_order::short_first_from_env(),
             prefill_overtaken: HashMap::new(),
+            prefill_one_prompt: prefill_order::one_prompt_from_env(),
             prefill_fast_rows,
             prefill_fast_track: None,
             max_context,
