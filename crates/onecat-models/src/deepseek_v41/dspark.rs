@@ -71,7 +71,7 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        let rope_ptr = DevicePtr::from_buf(&self.window_rope_cache);
+        let rope_ptr = self.window_rope_cache.ptr();
         for (li, layer) in dspark.layers.iter().enumerate() {
             linear_forward_fast(
                 &layer.wkv,
@@ -179,7 +179,7 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
         let hidden_elems = (t as usize) * (self.hidden_size as usize);
         let softmax_scale = (self.head_dim as f32).sqrt().recip();
-        let rope_ptr = DevicePtr::from_buf(&self.window_rope_cache);
+        let rope_ptr = self.window_rope_cache.ptr();
 
         if let Some(vp) = &self.embed_vp {
             // Vocab-parallel table (VP_EMBED=1): same rows as the full table, one FP16 all-reduce.

@@ -168,8 +168,7 @@ impl DeepseekV41Rank {
             ops_mla::rope_apply_tail64_fp16(
                 &OnecatRopeTailDesc {
                     x_inout: self.d_idx_k.as_mut_ptr(),
-                    cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
-                        .as_typed_ptr::<f32>(),
+                    cos_sin_cache: self.compressed_rope_cache.ptr().as_typed_ptr::<f32>(),
                     positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
                     num_tokens,
                     num_heads: 1,
@@ -216,8 +215,7 @@ impl DeepseekV41Rank {
         ops_mla::rope_apply_tail64_fp16(
             &OnecatRopeTailDesc {
                 x_inout: self.d_comp_latent.as_mut_ptr(),
-                cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
-                    .as_typed_ptr::<f32>(),
+                cos_sin_cache: self.compressed_rope_cache.ptr().as_typed_ptr::<f32>(),
                 positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
                 num_tokens,
                 num_heads: 1,
@@ -345,9 +343,9 @@ impl DeepseekV41Rank {
 
     fn layer_rope_cache(&self, layer: &DeepseekV41Layer) -> DevicePtr {
         if layer.ratio > 0 {
-            DevicePtr::from_buf(&self.compressed_rope_cache)
+            self.compressed_rope_cache.ptr()
         } else {
-            DevicePtr::from_buf(&self.window_rope_cache)
+            self.window_rope_cache.ptr()
         }
     }
 

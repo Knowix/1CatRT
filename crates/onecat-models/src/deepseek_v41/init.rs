@@ -6,8 +6,7 @@ use std::sync::Mutex;
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::mla as ops_mla;
-use onecat_ops::{DeviceMutPtr, DevicePtr, Event, PinnedBuf, Session, Stream, device_query};
+use onecat_ops::{DevicePtr, Event, PinnedBuf, Session, Stream, device_query};
 use onecat_plan::{AccelDecision, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -381,20 +380,8 @@ impl DeepseekV41Rank {
 
         // Dual RoPE caches: window (base=10k) and compressed (base=160k YaRN).
         let max_rope_pos = plan.max_context.max(16384) as i32;
-        let window_rope_cache = sess.alloc_buffer((max_rope_pos as usize) * 64 * 4)?;
-        let compressed_rope_cache = sess.alloc_buffer((max_rope_pos as usize) * 64 * 4)?;
-        ops_mla::rope_init_cache(
-            DeviceMutPtr::from_buf(&window_rope_cache),
-            max_rope_pos,
-            false,
-            stream,
-        )?;
-        ops_mla::rope_init_cache(
-            DeviceMutPtr::from_buf(&compressed_rope_cache),
-            max_rope_pos,
-            true,
-            stream,
-        )?;
+        let (window_rope_cache, compressed_rope_cache) =
+            super::rope_host::build_rope_tables(sess, rank, max_rope_pos, stream)?;
 
         // Allocate scratch buffers BEFORE KV caches so we can size KV caches to actual free VRAM!
         let d_hidden_fp32 =
