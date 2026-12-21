@@ -42,7 +42,8 @@ impl DeepseekV41Rank {
             return Ok(ptr::null());
         }
         let out = &self.d_block_out_fp16;
-        self.collapse_into(comm, held, self.final_norm, out, num_tokens, stream)?;
+        let last = self.layers.len() - 1;
+        self.collapse_into(comm, held, last, self.final_norm, out, num_tokens, stream)?;
 
         if self.lm_head.is_sharded() || self.rank == 0 {
             let (lm_input, logit_rows) = self.lm_head.select_lm_input(
@@ -192,7 +193,7 @@ impl DeepseekV41Rank {
         // packed to this rank's rows (None = all rows, as in every other step). See row_owned.rs.
         let full_range =
             run_ingress && single_stage && start_li == 0 && end_li >= self.layers.len();
-        let split = self.row_owned_step(comm, &dims, full_range)?;
+        let split = self.row_owned_step(comm, &dims, full_range, logit_token_indices)?;
         let mut held: Option<RowSplit> = None;
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
@@ -237,7 +238,8 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
                 let out = &self.d_block_in;
-                self.collapse_into(comm, held, layer.attn_norm, out, num_tokens, stream)?;
+                let below = li.saturating_sub(1);
+                self.collapse_into(comm, held, below, layer.attn_norm, out, num_tokens, stream)?;
             }
             if self.prompt_skip_kv_only(sess, layer, dims, stream)? {
                 break; // W16 skip step: the cut layer wrote its KV, the layers above are not needed
@@ -265,7 +267,7 @@ impl DeepseekV41Rank {
             self.probe_attn_out(layer, fuse_ll_ar_mhc, stream)?; // W18 probe (layer_probe.rs)
 
             if let Some(split) = split {
-                self.sum_owned_rows(comm, split, false, stream)?;
+                self.sum_owned_rows(comm, split, li, false, stream)?;
                 if held.is_none() {
                     self.pack_residual(split, stream)?;
                     held = Some(split);
@@ -288,7 +290,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
             if let Some(split) = held {
-                self.exchange_rows(comm, split, block_in, &self.d_block_in, stream)?;
+                self.exchange_rows(comm, split, li, block_in, &self.d_block_in, stream)?;
             }
 
             // ---- 384-choose-6 Volta QPN MXFP4 MoE + Async-Overlapped FP8 Shared Expert ----
@@ -306,7 +308,7 @@ impl DeepseekV41Rank {
                 stream,
             )?;
             if let Some(split) = split {
-                self.sum_owned_rows(comm, split, true, stream)?;
+                self.sum_owned_rows(comm, split, li, true, stream)?;
             }
             // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
             self.maybe_dump_moe(layer, num_tokens, stream)?;
@@ -331,7 +333,7 @@ impl DeepseekV41Rank {
                     stream,
                 )?;
                 if let Some(split) = held {
-                    self.exchange_rows(comm, split, block_in, &self.d_block_in, stream)?;
+                    self.exchange_rows(comm, split, li, block_in, &self.d_block_in, stream)?;
                 }
                 attn_mhc_precomputed = true;
             } else {

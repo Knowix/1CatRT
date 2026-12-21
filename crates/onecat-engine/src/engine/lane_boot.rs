@@ -668,7 +668,7 @@ mod tests {
                 max_q_len: 1,
                 max_kv_len: 16,
                 is_pure_decode,
-                prompt_skip_cut: 0,
+                prompt_skip: Default::default(),
                 mtp_shifted_tokens: Vec::new(),
                 mtp_seq_slots: Vec::new(),
                 mtp_produces_output: Vec::new(),

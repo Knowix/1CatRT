@@ -18,6 +18,11 @@
 // (255 rows for Layer 38, 2,414 for Layer 21). The chunk runs the layers below its cut in full, writes the
 // cut layer's window ring (same kernels, same row count) and stops. Tests: `prompt_skip_layered_tests.rs`.
 //
+// Rows of a chunk (optb/row-tail, `ONECAT_DSV41_ROW_TAIL=1` on top of the layered cut and `ONECAT_DSV41_ROW_OWNED`,
+// default OFF): the same reach holds per row. Below its cut a chunk still ends some rows before the first state anything
+// reads, so of Layer L's output only the last `reach(L) - gap` rows are read (`prompt_rows_read`). The kernels run on all rows;
+// the others are left out of the exchanges between the ranks (row_owned.rs).
+//
 // Switch: `ONECAT_DSV41_PROMPT_SKIP=1` (read once by the scheduler and by every rank), optional
 // `ONECAT_DSV41_PROMPT_SKIP_KEEP=<rows>` (clamped up to the default 2,668). Unset = no change anywhere.
 
@@ -75,6 +80,42 @@ pub fn prompt_skip_layered() -> bool {
         let v = std::env::var("ONECAT_DSV41_PROMPT_SKIP_LAYERED").ok();
         prompt_skip_keep_rows().is_some() && v.as_deref().map(str::trim) == Some("1")
     })
+}
+
+/// `ONECAT_DSV41_ROW_TAIL=1` (only together with the layered skip and the row-owned residual).
+pub fn prompt_row_tail() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let one = |k: &str| std::env::var(k).is_ok_and(|v| v.trim() == "1");
+        prompt_skip_layered() && one("ONECAT_DSV41_ROW_OWNED") && one("ONECAT_DSV41_ROW_TAIL")
+    })
+}
+
+/// Where the first state after chunk `[start, end)` is read: the next checkpoint target or the prompt end. `None` when a
+/// target lies inside the chunk.
+pub fn prompt_state_end(
+    start: usize,
+    end: usize,
+    prompt_len: usize,
+    checkpoint_targets: &[usize],
+) -> Option<usize> {
+    let next = checkpoint_targets.iter().filter(|&&t| t > start).min();
+    let at = next.map_or(prompt_len, |&t| t.min(prompt_len));
+    (at >= end).then_some(at)
+}
+
+/// How many of the last rows of a chunk of `rows` rows anything reads of layer `layer`'s output, in whole groups of
+/// `group` rows and at least one: all below Layer 20 (its compressed KV is read for every row), then `reach(layer) - gap`,
+/// with `gap` rows from the chunk's end to [`prompt_state_end`].
+pub fn prompt_rows_read(layer: usize, keep: usize, gap: usize, rows: usize, group: usize) -> usize {
+    if layer < DSV41_PROMPT_SKIP_CUT_LAYER {
+        return rows;
+    }
+    prompt_cut_reach(layer, keep)
+        .saturating_sub(gap)
+        .max(1)
+        .next_multiple_of(group)
+        .min(rows)
 }
 
 /// Rows that must lie between a chunk's end and the first state anything reads (prompt end or checkpoint
@@ -138,6 +179,8 @@ pub(super) struct PromptSkip {
     first_pos: i32,
     rows: i32,
     seqs: i32,
+    /// Rows from the noted step's end to the next state that is read (`ONECAT_DSV41_ROW_TAIL`), `None` = not known.
+    state_gap: Option<usize>,
 }
 
 impl PromptSkip {
@@ -161,7 +204,7 @@ impl PromptSkip {
 
     /// Re-evaluated on every eager prepare: the scheduler hint plus the model's own guards.
     pub(super) fn note_step(&mut self, input: &StepInput) {
-        let cut = usize::from(input.prompt_skip_cut);
+        let cut = usize::from(input.prompt_skip.cut);
         let top = if prompt_skip_layered() {
             DSV41_PROMPT_SKIP_TOP_CUT_LAYER
         } else {
@@ -174,9 +217,19 @@ impl PromptSkip {
             && input.max_q_len >= PROMPT_SKIP_MIN_Q_LEN
             && input.logit_token_indices.is_empty();
         self.cut = if skip { cut } else { 0 };
+        self.state_gap = input
+            .prompt_skip
+            .state_gap
+            .filter(|_| self.on && prompt_row_tail() && !input.is_pure_decode)
+            .map(|g| g as usize);
         self.first_pos = input.positions.first().copied().unwrap_or(-1);
         self.rows = input.num_tokens;
         self.seqs = input.num_seqs;
+    }
+
+    /// `(keep, gap)` for [`prompt_rows_read`] when the noted step may leave rows out of the exchanges.
+    pub(super) fn row_tail(&self) -> Option<(usize, usize)> {
+        prompt_skip_keep_rows().zip(self.state_gap)
     }
 
     /// Active for this forward (a graph capture has decode/verify dims, so a stale flag never cuts it).

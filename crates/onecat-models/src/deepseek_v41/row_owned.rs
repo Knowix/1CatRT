@@ -17,7 +17,14 @@
 // - those kernels work in groups of 16, 8 or 1 rows, and a group of 16 stays together at a multiple of 16;
 // - a rank always updates 128 rows, also when it owns fewer (400 rows: 112 or 96). Nobody reads the rest.
 //
+// `ONECAT_DSV41_ROW_TAIL=1` (default OFF): of layer L's output only the last rows of the step are read again near a prompt's
+// end (`prompt_rows_read`), so both sums and both exchanges of the layer take only those (`RowSplit::read_of`). The groups
+// before them keep the last `d_block_in` that was exchanged. It is a normal value and the same on every rank, so the experts
+// pick the same rows everywhere. Only an exchange writes `d_block_in`; the rank's packed rows before the range hold leftovers.
+//
 // Anything new that reads the residual state must handle `held` (see `forward_prepared_layer_range`).
+
+use std::ops::Range;
 
 use anyhow::{Result, ensure};
 use onecat_ops::comm as ops_comm;
@@ -32,6 +39,7 @@ use onecat_ops::{
 use super::DeepseekV41Rank;
 use super::engram::{EngramGpuWeights, engram_gate};
 use super::engram_full::engram_full_slot;
+use super::prompt_skip::{prompt_row_tail, prompt_rows_read};
 use super::types::DSV41_RMS_EPS;
 use crate::GraphCaptureDims;
 use crate::blocks::require_comm;
@@ -52,6 +60,18 @@ pub(super) struct RowSplit {
     rank: usize,
     /// Rows of the step.
     rows: usize,
+    /// `(keep, gap)` of [`prompt_rows_read`] when the step leaves rows out (`ONECAT_DSV41_ROW_TAIL`).
+    tail: Option<(usize, usize)>,
+}
+
+impl RowSplit {
+    /// The rows of layer `layer`'s output that anything reads.
+    fn read_of(self, layer: usize) -> Range<usize> {
+        let n = self.tail.map_or(self.rows, |(keep, gap)| {
+            prompt_rows_read(layer, keep, gap, self.rows, GROUP)
+        });
+        self.rows - n..self.rows
+    }
 }
 
 /// Switch state of one rank.
@@ -74,7 +94,7 @@ impl RowOwned {
 }
 
 /// Whether a step of `rows` rows splits the residual. The same on every rank.
-fn splits(rows: usize, max_step_rows: usize) -> bool {
+pub fn splits(rows: usize, max_step_rows: usize) -> bool {
     rows > (RANKS - 1) * SLICE
         && rows <= RANKS * SLICE
         && rows.is_multiple_of(GROUP)
@@ -87,7 +107,7 @@ fn step_group(rank: usize, i: usize) -> usize {
 }
 
 /// The rows a drafter capture lists, when they are whole groups in a row.
-fn capture_rows(src: &[i32]) -> Option<std::ops::Range<usize>> {
+fn capture_rows(src: &[i32]) -> Option<Range<usize>> {
     let first = usize::try_from(*src.first()?).ok()?;
     let whole = first.is_multiple_of(GROUP) && src.len().is_multiple_of(GROUP);
     let rising = src
@@ -127,6 +147,7 @@ impl DeepseekV41Rank {
         comm: Option<&Comm>,
         dims: &GraphCaptureDims,
         full_range: bool,
+        logit_token_indices: Option<&[i32]>,
     ) -> Result<Option<RowSplit>> {
         if !self.row_owned.on {
             return Ok(None);
@@ -145,6 +166,7 @@ impl DeepseekV41Rank {
                 tracing::info!(
                     slice = SLICE,
                     max_step_rows = self.step_io.max_step_tokens,
+                    row_tail = prompt_row_tail(),
                     "DeepSeek-V4.1 row-owned residual armed (ONECAT_DSV41_ROW_OWNED)"
                 );
             }
@@ -162,14 +184,31 @@ impl DeepseekV41Rank {
         {
             return Ok(None);
         }
-        // Evidence: one rank-0 line per step that takes the path.
-        if self.rank == 0 {
-            tracing::info!(rows, slice = SLICE, "row-owned residual step");
-        }
-        Ok(Some(RowSplit {
+        let mut split = RowSplit {
             rank: self.rank,
             rows,
-        }))
+            tail: self.prompt_skip.row_tail(),
+        };
+        // Logits of any other row than the last ones: exchange everything.
+        let read = split.read_of(self.layers.len() - 1);
+        let logits_read =
+            logit_token_indices.is_some_and(|l| l.iter().all(|&r| read.contains(&(r as usize))));
+        if !logits_read {
+            split.tail = None;
+        }
+        // Evidence: one rank-0 line per step that takes the path. `left_out`: rows not exchanged, summed over all layers.
+        if self.rank == 0 {
+            let left_out: usize = (0..self.layers.len()).map(|l| split.read_of(l).start).sum();
+            let gap = split.tail.map(|t| t.1);
+            tracing::info!(
+                rows,
+                slice = SLICE,
+                ?gap,
+                left_out,
+                "row-owned residual step"
+            );
+        }
+        Ok(Some(split))
     }
 
     /// Rows the mHC update runs on.
@@ -195,26 +234,28 @@ impl DeepseekV41Rank {
         }
     }
 
-    /// Sums this rank's rows of the block output (attention FP16, or experts FP32) over the ranks, packed, into the first
-    /// of [`Self::residual_buffers`].
+    /// Sums this rank's rows of layer `layer`'s block output (attention FP16, or experts FP32) over the ranks, packed, into
+    /// the first of [`Self::residual_buffers`].
     pub(super) fn sum_owned_rows(
         &self,
         comm: Option<&Comm>,
         split: RowSplit,
+        layer: usize,
         moe: bool,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (rows, dtype) = if moe {
-            (&self.d_block_out_fp32, OnecatDtype::ONECAT_DTYPE_FP32)
+        let (rows, elem, dtype) = if moe {
+            (&self.d_block_out_fp32, 4, OnecatDtype::ONECAT_DTYPE_FP32)
         } else {
-            (&self.d_block_out_fp16, OnecatDtype::ONECAT_DTYPE_FP16)
+            (&self.d_block_out_fp16, 2, OnecatDtype::ONECAT_DTYPE_FP16)
         };
+        let (read, h) = (split.read_of(layer), self.hidden_size as usize);
         ops_comm::reduce_scatter_rows(
             require_comm(comm, "row-owned block sum")?,
-            DevicePtr::from_buf(rows),
+            DevicePtr::from_buf_offset(rows, read.start * h * elem),
             DeviceMutPtr::from_buf(self.residual_buffers(Some(split), moe).0),
-            &(0..split.rows),
-            self.hidden_size as usize,
+            &read,
+            h,
             dtype,
             stream,
         )
@@ -236,30 +277,35 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
-    /// Fills the FP16 rows `rows` of every rank from the packed rows each of them wrote.
+    /// Fills the FP16 rows `rows` of every rank from the packed rows each of them wrote after layer `layer`'s block sum.
     pub(super) fn exchange_rows(
         &self,
         comm: Option<&Comm>,
         split: RowSplit,
+        layer: usize,
         packed: &DeviceBuffer,
         rows: &DeviceBuffer,
         stream: OnecatStream,
     ) -> Result<()> {
+        let (read, row_bytes) = (split.read_of(layer), (self.hidden_size as usize) * 2);
         ops_comm::all_gather_rows(
             require_comm(comm, "row-owned exchange")?,
             DevicePtr::from_buf(packed),
-            DeviceMutPtr::from_buf(rows),
-            &(0..split.rows),
-            (self.hidden_size as usize) * 2,
+            DeviceMutPtr::from_buf_offset(rows, read.start * row_bytes),
+            &read,
+            row_bytes,
             stream,
         )
     }
 
-    /// Delayed collapse with `d_pre_a` and RMSNorm into the FP16 rows `out`; on a split step packed first, then exchanged.
+    /// Delayed collapse of layer `layer`'s output with `d_pre_a` and RMSNorm into the FP16 rows `out`; on a split step
+    /// packed first, then exchanged.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn collapse_into(
         &self,
         comm: Option<&Comm>,
         held: Option<RowSplit>,
+        layer: usize,
         norm_w: DevicePtr,
         out: &DeviceBuffer,
         num_tokens: i32,
@@ -280,7 +326,7 @@ impl DeepseekV41Rank {
             stream,
         )?;
         match held {
-            Some(split) => self.exchange_rows(comm, split, to, out, stream),
+            Some(split) => self.exchange_rows(comm, split, layer, to, out, stream),
             None => Ok(()),
         }
     }
@@ -440,6 +486,28 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|&n| n == 1));
+    }
+
+    #[test]
+    fn a_split_without_a_gap_takes_all_rows_and_with_one_the_last_groups() {
+        let mut s = RowSplit {
+            rank: 1,
+            rows: 496,
+            tail: None,
+        };
+        assert!((0..40).all(|l| s.read_of(l) == (0..496)));
+        s.tail = Some((2_668, 0));
+        assert!((0..=36).all(|l| s.read_of(l) == (0..496)));
+        assert_eq!([37, 38, 39].map(|l| s.read_of(l).len()), [384, 256, 128]);
+        // The first chunk of 2,048 tokens: 1,520 rows before the snapshot at 2,032, stops at layer 29.
+        s = RowSplit {
+            rank: 0,
+            rows: 512,
+            tail: Some((2_668, 1_520)),
+        };
+        let n = [24, 25, 26, 27, 28].map(|l| s.read_of(l).len());
+        assert_eq!(n, [512, 400, 272, 144, 16]);
+        assert_eq!(s.read_of(39).len(), GROUP, "never empty");
     }
 
     #[test]
