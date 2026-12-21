@@ -60,8 +60,7 @@ impl DeepseekV41Rank {
         ops_mla::rope_apply_tail64_fp16(
             &OnecatRopeTailDesc {
                 x_inout: self.d_idx_q.as_mut_ptr(),
-                cos_sin_cache: DevicePtr::from_buf(&self.compressed_rope_cache)
-                    .as_typed_ptr::<f32>(),
+                cos_sin_cache: self.compressed_rope_cache.ptr().as_typed_ptr::<f32>(),
                 positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
                 num_tokens,
                 num_heads: self.local_idx_heads,

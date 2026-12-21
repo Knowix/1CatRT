@@ -56,6 +56,7 @@ mod nodcp;
 mod pd_kv;
 mod pp_io;
 pub mod prompt_skip;
+mod rope_host;
 mod route_log;
 mod row_owned;
 mod spec;
@@ -223,12 +224,12 @@ pub struct DeepseekV41Rank {
     engram_channels: Vec<EngramChannel>,
 
     // Persistent RoPE caches & KV/Index/C2 caches (FP16 Window Ring + INT8 DCP Compressed KV)
-    window_rope_cache: DeviceBuffer, // [max_pos, 64] FP32 (base=10k)
-    compressed_rope_cache: DeviceBuffer, // [max_pos, 64] FP32 (base=160k YaRN)
-    win_ring_caches: WinRings,       // per layer: [total_slots, 144, 512] FP16 (win_rings.rs)
-    comp_kv_i8: Vec<DeviceBuffer>,   // per KV source/mirror: [phys_blocks, comp_bs, 512] INT8
+    window_rope_cache: rope_host::RopeTable, // [max_pos, 64] FP32 (base=10k); VRAM or host (ONECAT_DSV41_ROPE_HOST)
+    compressed_rope_cache: rope_host::RopeTable, // [max_pos, 64] FP32 (base=160k YaRN)
+    win_ring_caches: WinRings, // per layer: [total_slots, 144, 512] FP16 (win_rings.rs)
+    comp_kv_i8: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 512] INT8
     comp_kv_scales: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 8] FP32
-    k_idx_i8: Vec<DeviceBuffer>,     // per KV source/mirror: [phys_blocks, comp_bs, 128] INT8
+    k_idx_i8: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 128] INT8
     k_idx_scales: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 2] FP32
     comp_cache_ratios: Vec<i32>,
     c2_partial_states: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots, 2, 512] FP32
