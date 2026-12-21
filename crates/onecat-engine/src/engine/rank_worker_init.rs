@@ -21,6 +21,7 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
+use super::local_copy::{capture_copy_graph, capture_key};
 use super::sampler::SamplerBuffers;
 use super::spec_extra_capture::capture_extra_verify_widths;
 use super::types::{
@@ -312,7 +313,7 @@ pub(super) fn capture_decode_bucket_lockstep(
         let res = (|| -> Result<()> {
             graph_cache.begin_capture(stream)?;
             let fwd = runner.forward_prepared(&ctx.sess, ctx.comm.as_ref(), dims, None, stream);
-            let end = graph_cache.end_capture(bucket as u64, stream);
+            let end = graph_cache.end_capture(capture_key(runner, bucket), stream);
             fwd?;
             end?;
             Ok(())
@@ -346,7 +347,7 @@ pub(super) fn capture_decode_bucket_lockstep(
         }
         return Ok(false);
     }
-    Ok(true)
+    capture_copy_graph(ctx, runner, graph_cache, bucket, strict_fail, stream)
 }
 
 #[allow(clippy::too_many_arguments)]

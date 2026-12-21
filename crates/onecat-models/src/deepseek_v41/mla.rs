@@ -258,6 +258,13 @@ impl DeepseekV41Rank {
             max_blocks_per_seq,
             stream,
         )?;
+        self.localcopy_write(
+            comp.comp_cache_slot,
+            layer.ratio,
+            num_tokens,
+            max_blocks_per_seq,
+            stream,
+        )?;
 
         // Save exported KV/index rows if the next PP stage mirrors this source.
         if let Some((exp_layer, _)) = self.export_kv_source

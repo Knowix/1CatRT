@@ -39,6 +39,27 @@ pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
 
+/// Key base of the decode graphs that read local KV copies (`LocalCopyGraphs`): `base | key` of the decode
+/// graph they replace. Above every other key of the shared `GraphCache` (the range below it, from
+/// `0x40000`, is left to other decode-graph sets).
+pub const LOCAL_COPY_GRAPH_BASE: usize = 0x80000;
+
+/// A second set of decode graphs that a runner picks per step after `prepare_graph_replay`. The choice must
+/// be the same on every rank.
+pub trait LocalCopyGraphs {
+    /// While on, `prepare_graph_capture` + `forward_prepared` record the local-copy graph.
+    fn set_capturing(&mut self, on: bool);
+    fn capturing(&self) -> bool;
+    /// Key to launch for the step just prepared: `key`, or `LOCAL_COPY_GRAPH_BASE | key` with the copies
+    /// brought up to date on `stream`.
+    fn launch_key(
+        &mut self,
+        comm: Option<&Comm>,
+        key: usize,
+        stream: OnecatStream,
+    ) -> Result<usize>;
+}
+
 /// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
 /// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
 /// inside each phase's `0x10000`-key range (`k <= 7`, `bucket_size <= 255`).
@@ -275,6 +296,11 @@ pub trait ModelRunner: Send {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()>;
+
+    /// The runner's local-copy decode graphs; `None` = it has none (default).
+    fn local_copy(&mut self) -> Option<&mut dyn LocalCopyGraphs> {
+        None
+    }
 
     /// Device pointer to FP16 logits `[bucket_size_or_num_seqs, local_or_full_vocab]` on rank 0 (or all ranks when sharded).
     fn logits_ptr(&self) -> *const c_void;

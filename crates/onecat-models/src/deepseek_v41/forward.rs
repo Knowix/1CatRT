@@ -429,6 +429,7 @@ impl DeepseekV41Rank {
         let async_engram = input.num_tokens > 32 || self.hostgap;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
         self.localkv_prepare(input, stream)?;
+        self.localcopy.note_step(input);
         self.upload_step_noting_skip(input, stream)
     }
 }
@@ -456,6 +457,7 @@ impl ModelRunner for DeepseekV41Rank {
         // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
         super::engram_dump::note_graph_capture();
         self.localkv.reset_step();
+        self.localcopy.prepare_capture(bucket_size, stream)?;
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
@@ -487,6 +489,7 @@ impl ModelRunner for DeepseekV41Rank {
         let mapped = self.spec_map_step(input)?;
         let input = mapped.as_ref().unwrap_or(input);
         self.spec_graph_decode_replay(input, bucket_size, stream)?;
+        self.localcopy.plan_step(input, self.block_size);
         self.vram_rt.before_step(input.num_tokens);
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
@@ -570,6 +573,10 @@ impl ModelRunner for DeepseekV41Rank {
         self.lm_head.logits_ptr()
     }
 
+    fn local_copy(&mut self) -> Option<&mut dyn crate::LocalCopyGraphs> {
+        self.localcopy.is_on().then_some(self as _)
+    }
+
     fn lm_head_is_sharded(&self) -> bool {
         self.lm_head.is_sharded()
     }
@@ -637,6 +644,7 @@ impl ModelRunner for DeepseekV41Rank {
 
     fn release_gdn_slots(&mut self, slots: &[i32]) {
         self.spec_release(slots);
+        self.localcopy.release(slots);
     }
 
     fn prompt_lookahead(&self, next: &[super::PromptLookahead]) {
