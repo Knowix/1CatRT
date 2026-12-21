@@ -5,11 +5,13 @@
 mod lane_boot;
 mod lane_worker;
 mod lora;
+mod park_host;
 mod pd_api;
 mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
+mod spec_extra_capture;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
@@ -341,8 +343,9 @@ impl OnecatEngine {
         }));
 
         // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and
-        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available.
-        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
+        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available;
+        // a model with such state and 0 slots runs without any prefix reuse (`build`).
+        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
         let uses_ngram_drafter =
             plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
         let sched_cfg = SchedulerRebuildConfig {
