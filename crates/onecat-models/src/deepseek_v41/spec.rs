@@ -430,6 +430,7 @@ pub struct Dsv41Spec {
     pub phases: PhaseTimer,
     /// `ONECAT_DSV41_SPEC_ENGRAM_PREFETCH=1` (`spec_prefetch.rs`); off by default.
     pub engram_prefetch: bool,
+    pub ab: Option<super::spec_lookup::AbSwitch>, // TEST ONLY
     pub window: SpecWindow, // ONECAT_DSV41_SPEC_CONF / _WINDOW (spec_window.rs); off by default
 }
 
@@ -527,6 +528,9 @@ impl Dsv41Spec {
             graphs,
             phases,
             engram_prefetch,
+            ab: super::spec_lookup::AbSwitch::parse(
+                get(super::spec_lookup::ENV_SPEC_AB).as_deref(),
+            ),
             window,
         }))
     }
@@ -536,6 +540,9 @@ impl Dsv41Spec {
     }
 
     pub fn observe_prefill(&mut self, input: &StepInput, sampled: &[i32]) {
+        if let Some(ab) = self.ab.as_mut() {
+            ab.observe_prefill(input);
+        }
         self.ngram.observe_prefill(input, sampled);
     }
 
@@ -553,6 +560,14 @@ impl Dsv41Spec {
             }
         }
         let every = self.cfg.log_every;
+        if let Some(ab) = self.ab.filter(|_| self.rank == 0) {
+            info!(
+                round = self.stats.rounds,
+                arm = ab.arm(),
+                request = ab.request(),
+                "DSV41 spec ab"
+            );
+        }
         self.window.observe(sync, self.stats.rounds, every);
         if self.rank == 0
             && every > 0
@@ -759,4 +774,4 @@ impl DeepseekV41Rank {
 
 #[cfg(test)]
 #[path = "spec_tests.rs"]
-mod tests;
+pub(super) mod tests;
