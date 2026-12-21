@@ -108,7 +108,8 @@ use onecat_weights::WeightArena;
 use crate::blocks::{StepDeviceStaging, UnifiedLmHead};
 
 pub use engram_host::readahead::{
-    DSV41_ENGRAM_READAHEAD_TOKENS, ENV_ENGRAM_READAHEAD, PromptLookahead, engram_readahead_tokens,
+    DSV41_ENGRAM_READAHEAD_TOKENS, ENV_ENGRAM_READAHEAD, ENV_ENGRAM_READAHEAD_WRITERS,
+    PromptLookahead, engram_readahead_tokens, engram_readahead_writers,
 };
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use prompt_skip::{

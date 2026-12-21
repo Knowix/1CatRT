@@ -51,6 +51,7 @@ fn off_by_default() {
     let kv = PagedKvPool::new(64, 16, false);
     let s = ContinuousScheduler::new(kv, 16, 4, 512, 65_536, false, 0, 0, vec![63]);
     assert_eq!(s.lookahead_tokens, 0);
+    assert!(!s.lookahead_writers);
 }
 
 /// Flag-off identity: the same steps, inputs and order; off carries no tokens at all.
@@ -299,4 +300,51 @@ fn two_requests_one_decoding() {
     assert_eq!(off.steps, on.steps);
     assert_eq!((off.carried, on.carried_beside_decode), (0, 0));
     assert!(on.carried > 5, "{} steps carried tokens", on.carried);
+}
+
+/// `ONECAT_DSV41_ENGRAM_READAHEAD_WRITERS=1`: the same steps, and prefill steps carry their tokens while the
+/// other request decodes. Without the read-ahead itself the switch sends nothing. `trace` checks every token.
+#[test]
+fn with_writers_on_tokens_are_sent_beside_a_decoder() {
+    let two = |tokens, writers| {
+        let kv = PagedKvPool::new(4_096, 16, false);
+        ContinuousScheduler::new(kv, 16, 2, 512, 65_536, false, 0, 0, vec![63])
+            .with_prompt_skip_keep(Some(KEEP))
+            .with_lookahead_tokens(tokens)
+            .with_lookahead_writers(writers)
+    };
+    let reqs = [(prompt(1, 700), 40, None), (prompt(2, 7_588), 3, Some(700))];
+    let off = trace(two(1_024, false), &reqs);
+    let on = trace(two(1_024, true), &reqs);
+    let alone = trace(two(0, true), &reqs);
+    assert_eq!(off.steps, on.steps);
+    assert_eq!(off.steps, alone.steps);
+    assert_eq!((off.carried_beside_decode, alone.carried), (0, 0));
+    assert!(on.carried_beside_decode > 10 && on.skipped > 0);
+}
+
+/// Five requests at once (four short ones that write, one long prompt): the same steps with and without.
+#[test]
+fn five_requests_have_the_same_steps_with_writers_on() {
+    let five = |tokens, writers| {
+        let kv = PagedKvPool::new(4_096, 16, false);
+        ContinuousScheduler::new(kv, 16, 5, 512, 65_536, false, 0, 0, vec![63])
+            .with_prompt_skip_keep(Some(KEEP))
+            .with_lookahead_tokens(tokens)
+            .with_lookahead_writers(writers)
+    };
+    let mut reqs: Vec<Req> = (1..5)
+        .map(|i| (prompt(i, 40 + i as usize), 40, Some(0)))
+        .collect();
+    reqs.push((prompt(5, 7_588), 3, Some(0)));
+    let (off, on) = (
+        trace(five(0, false), &reqs),
+        trace(five(1_024, true), &reqs),
+    );
+    assert_eq!(off.steps, on.steps);
+    assert!(
+        on.carried_beside_decode > 10,
+        "{}",
+        on.carried_beside_decode
+    );
 }
