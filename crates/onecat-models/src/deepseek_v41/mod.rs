@@ -38,6 +38,7 @@ mod host_park;
 mod init;
 mod kv_fp4_emul;
 mod layer_probe;
+mod lm_head_main;
 mod localcopy;
 mod localcopy_plan;
 mod localidx;
@@ -91,6 +92,8 @@ mod engram_v9c_check;
 mod engram_wkv_tests;
 #[cfg(test)]
 mod exl3_gpu_check;
+#[cfg(test)]
+mod lm_head_main_gpu_check;
 #[cfg(test)]
 mod localcopy_tests;
 #[cfg(test)]

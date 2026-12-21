@@ -127,6 +127,21 @@ pub fn effective_format_ex(
     }
 }
 
+/// [`effective_format_ex`] plus `ONECAT_DSV41_LMHEAD_MAIN=int8` (`lm_head_main.rs`): the head becomes INT8-QPN8
+/// whatever the store format; every other prefix as before.
+pub fn effective_format_head(
+    format: Dsv41DenseFormat,
+    prefix: &str,
+    quant_indexer: bool,
+    head_int8: bool,
+) -> Dsv41DenseFormat {
+    if head_int8 && prefix == "lm_head" {
+        Dsv41DenseFormat::Int8Qpn8
+    } else {
+        effective_format_ex(format, prefix, quant_indexer)
+    }
+}
+
 /// INT8-QPN8 scale block rows: `wo_a` keeps one block per group so `run_grouped_wo_a` can slice groups.
 pub fn int8_block_rows(prefix: &str, rows: usize, wo_a_group_rows: usize) -> usize {
     if prefix.ends_with(".attn.wo_a") && wo_a_group_rows > 0 && rows.is_multiple_of(wo_a_group_rows)
@@ -149,6 +164,8 @@ pub struct DenseStore {
     format: Dsv41DenseFormat,
     wo_a_group_rows: usize,
     quant_indexer: bool,
+    /// `ONECAT_DSV41_LMHEAD_MAIN=int8`: `lm_head` is packed to INT8-QPN8 and its FP16 source freed.
+    head_int8: bool,
     weights: BTreeMap<String, LinearWeight>,
     owned: Vec<DeviceBuffer>,
     /// `owned[..in_block]` already lie in a weight block.
@@ -163,6 +180,7 @@ impl DenseStore {
             format,
             wo_a_group_rows,
             quant_indexer: quant_indexer_from_env(),
+            head_int8: false,
             weights: BTreeMap::new(),
             owned: Vec::new(),
             in_block: 0,
@@ -179,6 +197,12 @@ impl DenseStore {
     /// Overrides `ONECAT_DSV41_DENSE_INDEXER_QUANT` (tests, offline checks).
     pub fn with_quant_indexer(mut self, on: bool) -> Self {
         self.quant_indexer = on;
+        self
+    }
+
+    /// `ONECAT_DSV41_LMHEAD_MAIN=int8` (`lm_head_main.rs`; init passes the parsed switch, tests set it).
+    pub fn with_head_int8(mut self, on: bool) -> Self {
+        self.head_int8 = on;
         self
     }
 
@@ -262,7 +286,8 @@ impl DenseStore {
         let (n, k) = (i32::try_from(rows)?, i32::try_from(cols)?);
         self.stats.tensors += 1;
         self.stats.fp16_bytes_in += rows * cols * 2;
-        let w = match effective_format_ex(self.format, prefix, self.quant_indexer) {
+        let w = match effective_format_head(self.format, prefix, self.quant_indexer, self.head_int8)
+        {
             Dsv41DenseFormat::Fp16 | Dsv41DenseFormat::Fp8Official => {
                 let w = LinearWeight::Fp16 {
                     weight: DevicePtr::from_buf(&buf),
@@ -639,6 +664,53 @@ mod dense_fmt_tests {
         assert_eq!((8192 / 4) / DSV41_WO_A_GROUP_ROWS, 2);
         assert!(LinearWeight::check_int8_qpn8(5120, 576, 5120).is_err());
         assert!(LinearWeight::check_int8_qpn8(5120, 2048, 5120).is_ok());
+    }
+
+    /// W20 `ONECAT_DSV41_LMHEAD_MAIN=int8`: only `lm_head` changes, to INT8-QPN8 in one scale block, whatever
+    /// the store format; off keeps every earlier answer.
+    #[test]
+    fn head_int8_moves_only_the_head() {
+        let all = [
+            Dsv41DenseFormat::Fp16,
+            Dsv41DenseFormat::Fp8Block32,
+            Dsv41DenseFormat::Int8Qpn8,
+            Dsv41DenseFormat::Fp8Official,
+        ];
+        let prefixes = [
+            "lm_head",
+            "layers.2.attn.wq_a",
+            "layers.2.attn.indexer.wq_b",
+            "layers.2.attn.compressor.wkv",
+            "layers.2.attn.indexer.wk",
+            "layers.2.attn.wo_a",
+            "mtp.0.lm_head",
+        ];
+        for f in all {
+            for p in prefixes {
+                for qi in [false, true] {
+                    assert_eq!(
+                        effective_format_head(f, p, qi, false),
+                        effective_format_ex(f, p, qi),
+                        "{p} off"
+                    );
+                    let on = effective_format_head(f, p, qi, true);
+                    if p == "lm_head" {
+                        assert_eq!(on, Dsv41DenseFormat::Int8Qpn8, "{p} {f:?}");
+                    } else {
+                        assert_eq!(on, effective_format_ex(f, p, qi), "{p} on");
+                    }
+                }
+            }
+        }
+        let (n, k) = (129_280 / 4, 5_120);
+        assert_eq!(int8_block_rows("lm_head", n, DSV41_WO_A_GROUP_ROWS), n);
+        assert!(LinearWeight::check_int8_qpn8(n as i32, k, n as i32).is_ok());
+        assert!(!DenseStore::new(Dsv41DenseFormat::Fp8Block32, 0).head_int8);
+        assert!(
+            DenseStore::new(Dsv41DenseFormat::Fp8Block32, 0)
+                .with_head_int8(true)
+                .head_int8
+        );
     }
 
     #[test]

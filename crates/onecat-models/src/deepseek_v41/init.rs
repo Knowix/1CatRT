@@ -14,8 +14,7 @@ use tracing::info;
 
 use crate::LinearWeight;
 use crate::blocks::{
-    LmHeadConfig, LmHeadWeight, StepDeviceStaging, StepStagingConfig, UnifiedLmHead,
-    resolve_max_batch,
+    LmHeadConfig, StepDeviceStaging, StepStagingConfig, UnifiedLmHead, resolve_max_batch,
 };
 
 use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
@@ -122,7 +121,10 @@ impl DeepseekV41Rank {
         // dense tensors of this rank are inserted first, unchanged; the EXL3 loader then skips every prefix
         // already in the store (`DenseStore::contains`).
         let dense_format = Dsv41DenseFormat::from_env()?;
-        let mut dense_store = DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS);
+        // W20 `ONECAT_DSV41_LMHEAD_MAIN` (lm_head_main.rs): checked here, before any weight is read.
+        let head_int8 = super::lm_head_main::int8_from_env()?;
+        let mut dense_store =
+            DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS).with_head_int8(head_int8);
         let mut blocks = super::weight_block::WeightBlocks::from_env()?;
         if let Dsv41DenseSource::Official(dir) = Dsv41DenseSource::from_env()? {
             if arena.has(&format!("layers.{start_layer}.attn.wq_a.weight")) {
@@ -264,33 +266,16 @@ impl DeepseekV41Rank {
         let final_norm = arena
             .get_opt("norm.weight")
             .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-        // EXL3 checkpoints: the FP16 head shard comes from the dense store, not the arena.
-        let head_src = match (arena.get_opt("lm_head.weight"), dense.get("lm_head")) {
-            (Some((meta, p)), _) => Some((
-                DevicePtr::from_raw(p),
-                meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32,
-            )),
-            (None, Some(LinearWeight::Fp16 { weight, n, .. })) => Some((*weight, *n)),
-            (None, Some(other)) => {
-                bail!("lm_head from the EXL3 dense store must be FP16, got {other:?}")
-            }
-            (None, None) => None,
-        };
-        let (lm_head_ptr, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
-            match head_src {
-                Some((ptr, n)) => {
-                    if n == vocab_size {
-                        (ptr, vocab_size, 0, false)
-                    } else if n > 0 && n * (tp_size as i32) == vocab_size {
-                        (ptr, n, (rank as i32) * n, true)
-                    } else {
-                        bail!(
-                            "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
-                        );
-                    }
-                }
-                None => (DevicePtr::null(), 0, 0, false),
-            };
+        // EXL3: the head comes from the dense store (INT8-QPN8 under ONECAT_DSV41_LMHEAD_MAIN=int8), else the arena.
+        let (lm_head_weight, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
+            super::lm_head_main::head_source(
+                head_int8,
+                arena
+                    .get_opt("lm_head.weight")
+                    .map(|(meta, p)| (meta.shape.first().copied(), DevicePtr::from_raw(p))),
+                dense.get("lm_head"),
+                (rank, tp_size, vocab_size, hidden_size),
+            )?;
 
         let max_batch = resolve_max_batch(plan);
         let dummy_state_slot = max_batch as i32;
@@ -648,7 +633,7 @@ impl DeepseekV41Rank {
             }
             None => None,
         };
-        let has_lm_head = !lm_head_ptr.is_null();
+        let has_lm_head = lm_head_weight.is_active();
         let mut lm_head = UnifiedLmHead::new(
             sess,
             LmHeadConfig {
@@ -670,11 +655,7 @@ impl DeepseekV41Rank {
                 },
                 lm_head_policy: plan.accel.lm_head.policy,
                 top1_policy: plan.accel.lm_head_top1.policy,
-                weight: if has_lm_head {
-                    LmHeadWeight::RawFp16(lm_head_ptr)
-                } else {
-                    LmHeadWeight::Inactive
-                },
+                weight: lm_head_weight,
             },
             stream,
         )?;
