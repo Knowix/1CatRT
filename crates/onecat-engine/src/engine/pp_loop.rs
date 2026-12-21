@@ -294,6 +294,7 @@ pub(super) fn pp_coordinator_loop(
             max_q_len: scheduled.input.max_q_len,
             max_kv_len: scheduled.input.max_kv_len,
             is_pure_decode: scheduled.input.is_pure_decode,
+            prompt_skip: Default::default(),
             mtp_shifted_tokens: Vec::new(),
             mtp_seq_slots: Vec::new(),
             mtp_produces_output: Vec::new(),
