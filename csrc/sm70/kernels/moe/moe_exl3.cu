@@ -34,6 +34,9 @@
 #include "moe_exl3_layout.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
 
 namespace {
 
@@ -902,6 +905,20 @@ OnecatStatus grouped_run(const OnecatMoeExl3Desc& d, int t0, int nt, int L,
   return onecat::sm70::check_kernel_launch("exl3_moe_post_rows");
 }
 
+// Log line of a grouped step whose rows do not fit the workspace and that therefore runs in several
+// token ranges: same result per row, one more routing pass and expert pass per range. One counter for
+// the process (all ranks). The first 8 splits are printed, then every power of two, so text that
+// splits in every layer cannot flood the log.
+void note_grouped_split(int device, int tokens, int rows, size_t cap, size_t workspace_bytes) {
+  static std::atomic<uint64_t> splits{0};
+  const uint64_t n = splits.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n > 8 && (n & (n - 1)) != 0) return;
+  std::fprintf(stderr,
+               "[1cat-moe] EXL3 expert step split: device %d, %d tokens have %d rows on this rank, the "
+               "%zu MiB workspace holds %zu; splits so far %llu\n",
+               device, tokens, rows, workspace_bytes >> 20, cap, static_cast<unsigned long long>(n));
+}
+
 }  // namespace
 
 // ============================================================================
@@ -1098,6 +1115,7 @@ extern "C" OnecatStatus onecat_moe_exl3_forward_grouped(OnecatSession sess,
     ONECAT_CUDA_CHECK(cudaStreamSynchronize(cs));
     if (L < 0 || static_cast<size_t>(L) > cap || L > kMaxGridY) {
       if (nt == 1) return fail("onecat_moe_exl3_forward_grouped: rows do not fit");
+      note_grouped_split(onecat::sm70::resolve_device(sess, stream), nt, L, cap, d.workspace_bytes);
       nt = (nt + 1) / 2;  // same ids, fewer tokens: route again
       continue;
     }

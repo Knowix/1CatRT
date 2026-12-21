@@ -17,6 +17,10 @@
 //      routing, EP -1 slots, all-remote steps, uniform rates, ksplit 1 / 2 / 4
 //      and a small workspace (token-range halving); `--bench-prefill` times
 //      both paths at T = 512 / 1024 / 2048 with 96 local experts.
+//   7. `--split96` (alone): one prefill step of the engine (512 tokens, top 6, 96 local experts of
+//      DeepSeek-V4.1 shape) with the 96 MiB workspace of ONECAT_DSV41_WORKSPACE_MIB=96. Most cases
+//      need more rows than fit, so the step is split; bit-identical to the per-slot forward and to
+//      the unsplit grouped step.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero getenv().
 
 #include "onecat/ops.h"
@@ -24,6 +28,7 @@
 #include "onecat/types.h"
 
 #include "kernels/common/exl3_trellis.cuh"
+#include "kernels/moe/moe_exl3_layout.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1249,16 +1254,75 @@ bool bench_prefill() {
   return ok;
 }
 
+// The grouped step at the engine's prefill size with a 96 MiB workspace (see 7 at the top).
+bool test_split96(OnecatSession sess, OnecatStream stream) {
+  bool ok = true;
+  std::mt19937_64 rng(0x96A0);
+  const int H = 5120, I = 2304, E = 96, T = 512, top_k = 6, S = T * top_k;
+  const size_t ws96 = size_t{96} << 20;
+  namespace lay = onecat::sm70::exl3_layout;
+  const size_t cap = lay::rows_capacity(ws96 - lay::grouped_index_layout(S, E).total, H, I, 1);
+  std::vector<int> r13(E), r2(E);
+  for (int e = 0; e < E; ++e) {  // the mix of bench_prefill()
+    r13[e] = (e % 8 == 0) ? 2 : (e % 8 == 1) ? 4 : 3;
+    r2[e] = (e % 8 == 2) ? 2 : (e % 8 == 3) ? 4 : 3;
+  }
+  const MoeWeights m = make_moe(rng, H, I, r13, r2, false);
+  const DevMoe dm(m);
+  struct Case {
+    const char* name;
+    int e_global;  // experts over all ranks; 0 = every token picks the same 6 local experts
+    bool must_split;
+  };
+  const Case cases[] = {
+      {"evenly spread", 384, false},   // about 768 rows, as in ordinary text
+      {"46 percent on this rank", 208, false},  // about 1,418 rows, under the limit of 1,572
+      {"60 percent on this rank", 160, true},
+      {"all on this rank", 96, true},
+      {"one repeated token", 0, true},
+  };
+  for (const Case& c : cases) {
+    std::vector<int32_t> ids;
+    std::vector<float> wts;
+    make_ids(rng, T, top_k, c.e_global ? c.e_global : E, E, false, ids, wts);
+    if (!c.e_global) {
+      for (int s = top_k; s < S; ++s) {
+        ids[s] = ids[s % top_k];
+        wts[s] = wts[s % top_k];
+      }
+    }
+    size_t rows = 0;
+    for (int32_t e : ids) rows += e >= 0;
+    Dev<uint16_t> dx(random_x(rng, static_cast<size_t>(T) * H, 1.f));
+    Dev<int32_t> dids(ids);
+    Dev<float> dw(wts);
+    const OnecatMoeExl3Desc d = dm.desc(m, dx.p, dids.p, dw.p, T, top_k, 1, 0, 10.f);
+    std::vector<float> ref, whole, part;
+    if (!run_per_slot(d, ref, sess, stream)) return false;
+    if (!run_grouped(d, 0, whole, sess, stream)) return false;
+    if (!run_grouped(d, ws96, part, sess, stream)) return false;
+    const size_t d1 = bit_diffs(ref, part), d2 = bit_diffs(whole, part);
+    EXPECT((rows > cap) == c.must_split, "split96 %s: %zu rows, %zu fit", c.name, rows, cap);
+    EXPECT(d1 == 0 && d2 == 0, "split96 %s: %zu / %zu values differ", c.name, d1, d2);
+    std::printf("[%s] split96 %-24s T=%d rows on this rank=%zu, 96 MiB hold %zu -> %s: %zu values differ from "
+                "per-slot, %zu from the unsplit step, of %zu\n",
+                d1 || d2 || (rows > cap) != c.must_split ? "FAIL" : "PASS", c.name, T, rows, cap,
+                rows > cap ? "split" : "whole", d1, d2, ref.size());
+  }
+  return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string real_dir;
-  bool do_bench = false, bench_only = false, do_bench_prefill = false;
+  bool do_bench = false, bench_only = false, do_bench_prefill = false, split96 = false;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--real") && i + 1 < argc) real_dir = argv[++i];
     else if (!std::strcmp(argv[i], "--bench")) do_bench = true;
     else if (!std::strcmp(argv[i], "--bench-only")) do_bench = bench_only = true;
     else if (!std::strcmp(argv[i], "--bench-prefill")) do_bench_prefill = bench_only = true;
+    else if (!std::strcmp(argv[i], "--split96")) split96 = bench_only = true;
   }
   OnecatSession sess = nullptr;
   if (onecat_session_create(0, &sess) != ONECAT_OK) {
@@ -1279,6 +1343,7 @@ int main(int argc, char** argv) {
   if (!real_dir.empty()) ok = test_real(real_dir, sess, stream) && ok;
   if (do_bench) ok = bench(sess, stream) && ok;
   if (do_bench_prefill) ok = bench_prefill() && ok;
+  if (split96) ok = test_split96(sess, stream) && ok;
   onecat_session_destroy(sess);
   if (ok && g_failures == 0) {
     std::printf("\n[PASS] test_exl3_moe\n");
