@@ -347,6 +347,7 @@ impl OnecatEngine {
         let uses_ngram_drafter = (plan.accel.spec.policy == SpecAccelPolicy::NgramLookup
             && plan.accel.spec.active)
             || onecat_models::deepseek_v41::spec_lookup_requested(model_cfg.family);
+        crate::scheduler::set_answer_snapshot_think_end(tokenizer.token_to_id("</think>"));
         let sched_cfg = SchedulerRebuildConfig {
             block_size: plan.block_size,
             max_concurrency: plan.max_concurrency,

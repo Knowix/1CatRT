@@ -378,6 +378,9 @@ impl Drop for ParkHost {
 }
 
 #[cfg(test)]
+#[path = "answer_snap_chat_tests.rs"]
+mod answer_snap_chat;
+#[cfg(test)]
 #[path = "park_chat_sim_tests.rs"]
 mod chat_sim;
 #[cfg(test)]

@@ -4,6 +4,8 @@
 // SGLang LPM/FCFS Admission, AdmissionWatermark, UnifiedRadixCache Checkpoints & MTP k=1..7.
 
 mod adaptive_spec;
+mod answer_snap;
+pub use answer_snap::set_answer_snapshot_think_end;
 mod batch;
 mod commit;
 mod detokenizer;
@@ -125,6 +127,8 @@ pub(super) struct ActiveSequence {
     pub(super) penalty_counts: HashMap<i32, i32>,
     /// Most recent sampled token's optional logprob metadata (used by PD Prefill handoff).
     pub(super) last_logprob: Option<crate::request::TokenLogprobInfo>,
+    /// W25 answer-snapshot bookkeeping (`ONECAT_ANSWER_SNAPSHOT_EVERY`, unused when off).
+    pub(super) answer_snap: answer_snap::SeqAnswerSnap,
 }
 
 impl ActiveSequence {
@@ -296,6 +300,10 @@ pub struct ContinuousScheduler {
     pub(super) supports_dynamic_k: bool,
     pub(super) uses_ngram_prefix_seed: bool,
     pub(super) eos_token_ids: Vec<i32>,
+    /// W25 `ONECAT_ANSWER_SNAPSHOT_EVERY`: answer snapshot every this many tokens, 0 = off.
+    pub(super) answer_snap_every: usize,
+    /// `</think>` token id (think point of answer snapshots), if the model has one.
+    pub(super) answer_snap_think_end: Option<i32>,
     pub(super) vocab_size: usize,
     pub(super) lpm_max_wait_steps: u64,
     pub(super) enqueue_seq: u64,
@@ -342,6 +350,7 @@ impl ContinuousScheduler {
         };
         let prefill_fast_rows =
             onecat_models::deepseek_v41::prefill_localkv_rows(kv_pool.block_size());
+        let answer_snap_every = answer_snap::every_from_env(kv_pool.block_size());
         let mut free_mtp_slots = VecDeque::with_capacity(mtp_slot_cap);
         for s in 0..mtp_slot_cap {
             free_mtp_slots.push_back(s as i32);
@@ -382,6 +391,8 @@ impl ContinuousScheduler {
             supports_dynamic_k: true,
             uses_ngram_prefix_seed: false,
             eos_token_ids,
+            answer_snap_every,
+            answer_snap_think_end: answer_snap::think_end_token(),
             vocab_size: i32::MAX as usize,
             lpm_max_wait_steps: DEFAULT_LPM_MAX_WAIT_STEPS,
             enqueue_seq: 0,
@@ -1201,6 +1212,7 @@ impl ContinuousScheduler {
                 all_tokens,
                 penalty_counts,
                 last_logprob: None,
+                answer_snap: Default::default(),
             };
             self.running.insert(place, seq);
             self.refresh_shared_waits();

@@ -587,3 +587,30 @@ fn paged_kv_pool_and_hybrid_cache_unit_eviction_reclaims_exclusive_kv_and_offloa
     pool.register_sequence(3, &p3, true).unwrap();
     pool.free_sequence(3);
 }
+
+#[test]
+fn spare_alloc_takes_free_then_superseded_and_never_a_live_checkpoint() {
+    let mut cache = HybridPrefixCache::new_gdn(16, 3);
+    let s0 = cache.alloc_checkpoint_slot_spare().unwrap();
+    let s1 = cache.alloc_checkpoint_slot_spare().unwrap();
+    let s2 = cache.alloc_checkpoint_slot_spare().unwrap();
+    cache.insert_checkpoint(0xB1, 16, HybridStateKind::GdnSlot(s0));
+    cache.insert_checkpoint(0xB2, 32, HybridStateKind::GdnSlot(s1));
+    cache.insert_checkpoint_with_tier(
+        0xB3,
+        48,
+        HybridStateKind::GdnSlot(s2),
+        CheckpointTier::Periodic,
+    );
+    // Pool full of live Endpoint / Periodic checkpoints: the spare path refuses.
+    assert_eq!(cache.alloc_checkpoint_slot_spare(), None);
+    assert!(cache.contains(0xB1) && cache.contains(0xB2) && cache.contains(0xB3));
+    // A linear extension demotes 0xB1 to Superseded: exactly that one is reclaimed.
+    cache.mark_parent_extended(0xB1, 0xB2);
+    assert_eq!(cache.alloc_checkpoint_slot_spare(), Some(s0));
+    assert!(!cache.contains(0xB1) && cache.contains(0xB2) && cache.contains(0xB3));
+    assert_eq!(cache.alloc_checkpoint_slot_spare(), None);
+    // A recycled slot is handed out again.
+    cache.recycle_gdn_slot(s0);
+    assert_eq!(cache.alloc_checkpoint_slot_spare(), Some(s0));
+}

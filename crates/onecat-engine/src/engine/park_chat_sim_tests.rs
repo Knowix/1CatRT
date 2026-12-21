@@ -668,11 +668,9 @@ impl Sim {
             && step.hicache_prefetch_ops.is_empty()
             && self.s.running_count() == step.seqs.len()
             && self.s.waiting_count() == 0
-            && step
-                .input
-                .seq_lens
-                .iter()
-                .all(|&l| !(l as usize).is_multiple_of(BS))
+            && step.input.seq_lens.iter().all(|&l| {
+                !(l as usize).is_multiple_of(BS) && !self.s.answer_snapshot_due(l as usize + 1)
+            })
             && step.seqs.iter().all(|m| {
                 let l = &self.live[&m.seq_id];
                 l.until - l.text.len() >= 2

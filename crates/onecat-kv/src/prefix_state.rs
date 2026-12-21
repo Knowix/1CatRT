@@ -382,6 +382,19 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Allocates a checkpoint slot only from the free list or by reclaiming an unpinned
+    /// `Superseded` snapshot; never evicts a live `Endpoint`, `Periodic` or fork checkpoint.
+    /// Used by optional snapshots that must not push out other requests' prompt snapshots.
+    pub fn alloc_checkpoint_slot_spare(&mut self) -> Option<i32> {
+        if let Some(slot) = self.free_gdn_slots.pop_front() {
+            return Some(slot);
+        }
+        self.evict_one_by_cost(|_, e| {
+            e.tier == CheckpointTier::Superseded && matches!(e.state, HybridStateKind::GdnSlot(_))
+        })?;
+        self.free_gdn_slots.pop_front()
+    }
+
     /// Returns an unused GDN checkpoint slot back to the checkpoint free-list.
     pub fn recycle_gdn_slot(&mut self, slot: i32) {
         self.push_free_gdn_slot(slot);

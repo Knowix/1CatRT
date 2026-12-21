@@ -1220,7 +1220,29 @@ impl ContinuousScheduler {
         if pending.is_empty() || self.hybrid_cache.is_none() {
             return;
         }
+        let think_end = self.answer_snap_think_end;
         for &(seq_id, token_count, dst_prefix_slot, boundary_hash, tier) in pending {
+            // W25 answer snapshot (beyond the prompt): chained to the previous one of the answer.
+            let answer = self
+                .running
+                .iter()
+                .find(|s| {
+                    s.req.id == seq_id
+                        && s.all_tokens.len() >= token_count
+                        && token_count > s.req.prompt_tokens.len()
+                })
+                .map(|s| {
+                    let mut state = s.answer_snap;
+                    let parent = super::answer_snap::chain_answer_snapshot(
+                        &mut state,
+                        &s.all_tokens,
+                        s.req.prompt_tokens.len(),
+                        token_count,
+                        boundary_hash,
+                        think_end,
+                    );
+                    (state, parent)
+                });
             let seq_meta = self
                 .running
                 .iter()
@@ -1255,7 +1277,11 @@ impl ContinuousScheduler {
                         rebuild_tokens,
                     );
                     attached = true;
-                    if tier == CheckpointTier::Endpoint && !is_fork {
+                    if let Some((_, parent)) = answer {
+                        if let super::answer_snap::AnswerParent::Demote(ph) = parent {
+                            hc.mark_parent_extended(ph, boundary_hash);
+                        }
+                    } else if tier == CheckpointTier::Endpoint && !is_fork {
                         if let Some(ph) = parent_hash {
                             hc.mark_parent_extended(ph, boundary_hash);
                         }
@@ -1269,6 +1295,11 @@ impl ContinuousScheduler {
             }
             if attached {
                 self.kv_pool.attach_state_anchor(boundary_hash);
+                if let Some((state, _)) = answer
+                    && let Some(seq) = self.running.iter_mut().find(|s| s.req.id == seq_id)
+                {
+                    seq.answer_snap = state;
+                }
             }
         }
         self.sync_state_unit_evictions(true);

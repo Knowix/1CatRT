@@ -257,6 +257,7 @@ impl ContinuousScheduler {
             all_tokens,
             penalty_counts,
             last_logprob: None,
+            answer_snap: Default::default(),
         });
     }
 

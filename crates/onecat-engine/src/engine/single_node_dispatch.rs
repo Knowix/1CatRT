@@ -99,6 +99,10 @@ pub(super) fn plan_lookahead(
         if seq_len <= 0 || seq_len % bs == 0 || (seq_len as usize) + 2 > ctx.sched_cfg.max_context {
             return None;
         }
+        // W25: the next step may carry an answer snapshot; only a scheduled step copies state.
+        if ctx.scheduler.answer_snapshot_due(seq_len as usize + 1) {
+            return None;
+        }
         let gen_count = *ctx.seq_generated.get(&meta.seq_id)?;
         if meta.sampling.max_tokens.saturating_sub(gen_count) < 2 {
             return None;

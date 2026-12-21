@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Production Axum HTTP/SSE server (OpenAI, Responses, Anthropic, Tokenize, Prometheus, Router).
 
+#[cfg(test)]
+mod answer_rerender_tests;
 pub mod anthropic;
 mod anthropic_stream;
 mod anthropic_types;

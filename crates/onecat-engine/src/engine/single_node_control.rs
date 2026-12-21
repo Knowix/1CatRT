@@ -40,6 +40,8 @@ pub(super) fn requeue_unexecuted_step_ops(
     let had_ops = !step.released_gdn_slots.is_empty()
         || !step.hicache_evict_ops.is_empty()
         || !step.hicache_prefetch_ops.is_empty();
+    // The GPU ran this step ahead without its state copies: never commit them.
+    scheduler.drop_unexecuted_saves(step);
     if !step.released_gdn_slots.is_empty() {
         scheduler.requeue_released_gdn_slots(&step.released_gdn_slots);
         step.released_gdn_slots.clear();

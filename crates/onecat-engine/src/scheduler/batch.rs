@@ -741,6 +741,7 @@ impl ContinuousScheduler {
             }
         }
         let penalty_csr = self.build_penalty_csr_for_seqs(&seqs);
+        let (save_gdn_copies, pending_gdn_saves) = self.plan_answer_saves(&seqs);
         let hicache_evict_ops = self.kv_pool.take_evict_ops();
         let hicache_prefetch_ops = std::mem::take(&mut self.pending_hicache_prefetch);
 
@@ -783,12 +784,12 @@ impl ContinuousScheduler {
             seqs,
             penalty_csr,
             restore_gdn_copies: Vec::new(),
-            save_gdn_copies: Vec::new(),
+            save_gdn_copies,
             released_gdn_slots: self.take_released_gdn_slots(),
             hicache_evict_ops,
             hicache_prefetch_ops,
             pinned_restore_hashes: Vec::new(),
-            pending_gdn_saves: Vec::new(),
+            pending_gdn_saves,
             ngram_prefix_seeds: Vec::new(),
         })
     }
