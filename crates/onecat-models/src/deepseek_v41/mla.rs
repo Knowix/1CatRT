@@ -18,6 +18,8 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::dense_gemv::GemvLane;
+use super::kv_fp4_emul;
 use super::types::{
     CompressorWeights, DSV41_RMS_EPS, DSV41_SLIDING_WINDOW, DSV41_WIN_RING_LEN, DeepseekV41Layer,
     linear_forward_fast,
@@ -25,7 +27,7 @@ use super::types::{
 
 impl DeepseekV41Rank {
     #[allow(clippy::too_many_arguments)]
-    fn run_mla_compressor(
+    pub(super) fn run_mla_compressor(
         &self,
         sess: &Session,
         layer: &DeepseekV41Layer,
@@ -179,6 +181,16 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+            if self.kv_emul.key {
+                kv_fp4_emul::round_rows(
+                    DeviceMutPtr::from_buf(&self.d_idx_k),
+                    num_tokens,
+                    self.idx_dim,
+                    32,
+                    kv_fp4_emul::KIND_FP4_E8M0,
+                    stream,
+                )?;
+            }
             ops_mla::attn_paged_latent_write_int8(
                 &OnecatPagedLatentInt8WriteDesc {
                     src_fp16: self.d_idx_k.as_ptr(),
@@ -202,6 +214,13 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+            self.localidx_shadow_write(
+                idx.idx_cache_slot,
+                layer.ratio,
+                num_tokens,
+                max_blocks_per_seq,
+                stream,
+            )?;
         }
 
         // Rotate compressed latent at `pos - (ratio-1)` and write per-64-group INT8 into DCP cache.
@@ -220,6 +239,16 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        if self.kv_emul.latent {
+            kv_fp4_emul::round_rows(
+                DeviceMutPtr::from_buf(&self.d_comp_latent),
+                num_tokens,
+                512,
+                16,
+                kv_fp4_emul::KIND_FP4_E4M3,
+                stream,
+            )?;
+        }
         ops_mla::attn_paged_latent_write_int8(
             &OnecatPagedLatentInt8WriteDesc {
                 src_fp16: self.d_comp_latent.as_ptr(),
@@ -240,6 +269,21 @@ impl DeepseekV41Rank {
                 virtual_dummy_block: self.dummy_kv_block,
                 phys_dummy_block: self.phys_dummy_kv_block,
             },
+            stream,
+        )?;
+        self.localkv_shadow_write(
+            layer.global_id,
+            comp.comp_cache_slot,
+            layer.ratio,
+            num_tokens,
+            max_blocks_per_seq,
+            stream,
+        )?;
+        self.localcopy_write(
+            comp.comp_cache_slot,
+            layer.ratio,
+            num_tokens,
+            max_blocks_per_seq,
             stream,
         )?;
 
@@ -263,32 +307,16 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_layer_attention(
+    /// MLA Q / window-KV projections and ring prep. `Ok(true)`: the indexer's Q was projected in the same launch.
+    pub(super) fn run_mla_qkv_ring_prep(
         &self,
         sess: &Session,
-        comm: Option<&Comm>,
         layer: &DeepseekV41Layer,
-        num_seqs: i32,
         num_tokens: i32,
-        max_q_len: i32,
-        max_kv_len: i32,
-        max_blocks_per_seq: i32,
-        softmax_scale: f32,
-        hidden_elems: usize,
-        skip_output_ar: bool,
-        mode_a_compacted: &mut bool,
+        direct_ring_write: bool,
         stream: OnecatStream,
-    ) -> Result<()> {
-        let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
-        let ws_bytes = self.d_workspace.len();
-        let rope_cache_ptr = if layer.ratio > 0 {
-            DevicePtr::from_buf(&self.compressed_rope_cache)
-        } else {
-            DevicePtr::from_buf(&self.window_rope_cache)
-        };
-        let direct_ring_write = max_q_len <= 16;
-
+    ) -> Result<bool> {
+        let rope_cache_ptr = self.layer_rope_cache(layer);
         // ---- MLA Q & Window KV Projections (fused wq_a+wkv & wq_b+idx.wq_b on QPN8) ----
         let idx_q_precomputed = self.run_mla_qkv_proj(
             sess,
@@ -314,7 +342,7 @@ impl DeepseekV41Rank {
                     self.d_kv_latent.as_mut_ptr()
                 },
                 win_ring_fp16: if direct_ring_write {
-                    self.win_ring_caches[layer.win_cache_slot].as_mut_ptr()
+                    self.win_ring_caches.mut_ptr(layer.win_cache_slot)
                 } else {
                     ptr::null_mut()
                 },
@@ -333,6 +361,87 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
+        if self.kv_emul.ring {
+            // The official window KV is FP8 (model.py `_window_kv`): round the rows the attention reads.
+            if direct_ring_write {
+                kv_fp4_emul::round_ring_rows(
+                    DeviceMutPtr::from_raw(self.win_ring_caches.mut_ptr(layer.win_cache_slot)),
+                    DevicePtr::from_buf(&self.step_io.d_token_to_seq),
+                    DevicePtr::from_buf(&self.step_io.d_state_slots),
+                    DevicePtr::from_buf(&self.step_io.d_positions),
+                    num_tokens,
+                    DSV41_WIN_RING_LEN,
+                    stream,
+                )?;
+            } else {
+                kv_fp4_emul::round_rows(
+                    DeviceMutPtr::from_buf(&self.d_kv_latent),
+                    num_tokens,
+                    512,
+                    32,
+                    kv_fp4_emul::KIND_FP8_E8M0,
+                    stream,
+                )?;
+            }
+        }
+        Ok(idx_q_precomputed)
+    }
+
+    fn layer_rope_cache(&self, layer: &DeepseekV41Layer) -> DevicePtr {
+        if layer.ratio > 0 {
+            DevicePtr::from_buf(&self.compressed_rope_cache)
+        } else {
+            DevicePtr::from_buf(&self.window_rope_cache)
+        }
+    }
+
+    /// Commits the last min(q_len, 128) prefill rows of `d_kv_latent` into the 144-entry FP16 window ring.
+    pub(super) fn commit_prefill_ring(
+        &self,
+        layer: &DeepseekV41Layer,
+        num_seqs: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        ops_mla::attn_mla_ring_commit_fp16(
+            &OnecatMlaRingCommitDesc {
+                kv_normed_fp16: self.d_kv_latent.as_ptr(),
+                win_ring_fp16: self.win_ring_caches.mut_ptr(layer.win_cache_slot),
+                query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
+                    .as_typed_ptr::<i32>(),
+                state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
+                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                num_seqs,
+                window_size: DSV41_SLIDING_WINDOW,
+                win_ring_len: DSV41_WIN_RING_LEN,
+            },
+            stream,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_layer_attention(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        layer: &DeepseekV41Layer,
+        num_seqs: i32,
+        num_tokens: i32,
+        max_q_len: i32,
+        max_kv_len: i32,
+        max_blocks_per_seq: i32,
+        softmax_scale: f32,
+        hidden_elems: usize,
+        skip_output_ar: bool,
+        mode_a_compacted: &mut bool,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
+        let ws_bytes = self.d_workspace.len();
+        let rope_cache_ptr = self.layer_rope_cache(layer);
+        let direct_ring_write = max_q_len <= 16;
+
+        let idx_q_precomputed =
+            self.run_mla_qkv_ring_prep(sess, layer, num_tokens, direct_ring_write, stream)?;
 
         if let Some(comp) = &layer.compressor {
             self.run_mla_compressor(
@@ -362,40 +471,38 @@ impl DeepseekV41Rank {
         }
 
         // ---- DCP-Sharded FP16 Window Ring + INT8 Group-64 Compressed Top-512 Attention ----
-        self.run_mla_dcp_attention(
-            sess,
-            comm,
-            layer,
-            num_tokens,
-            max_blocks_per_seq,
-            direct_ring_write,
-            rope_cache_ptr,
-            softmax_scale,
-            stream,
-        )?;
-
-        // Commit last min(q_len, 128) prefill tokens into the 144-entry FP16 Window Ring.
-        if !direct_ring_write {
-            ops_mla::attn_mla_ring_commit_fp16(
-                &OnecatMlaRingCommitDesc {
-                    kv_normed_fp16: self.d_kv_latent.as_ptr(),
-                    win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_mut_ptr(),
-                    query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc)
-                        .as_typed_ptr::<i32>(),
-                    state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots)
-                        .as_typed_ptr::<i32>(),
-                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
-                    num_seqs,
-                    window_size: DSV41_SLIDING_WINDOW,
-                    win_ring_len: DSV41_WIN_RING_LEN,
-                },
+        if self.localkv_attn_on(comm, layer, direct_ring_write) {
+            self.run_localkv_dcp_attention(
+                sess,
+                comm,
+                layer,
+                num_tokens,
+                max_blocks_per_seq,
+                rope_cache_ptr,
+                softmax_scale,
+                stream,
+            )?;
+        } else {
+            self.run_mla_dcp_attention(
+                sess,
+                comm,
+                layer,
+                num_tokens,
+                max_blocks_per_seq,
+                direct_ring_write,
+                rope_cache_ptr,
+                softmax_scale,
                 stream,
             )?;
         }
 
+        if !direct_ring_write {
+            self.commit_prefill_ring(layer, num_seqs, stream)?;
+        }
+
         // Grouped low-rank output projection: wo_a -> wo_b + TP4 FP16 AllReduce.
         self.run_grouped_wo_a(sess, &layer.wo_a, num_tokens, stream)?;
-        linear_forward_fast(
+        self.dense_fwd(
             &layer.wo_b,
             sess,
             DevicePtr::from_buf(&self.d_o_mid),
@@ -403,6 +510,7 @@ impl DeepseekV41Rank {
             num_tokens,
             ws_ptr,
             ws_bytes,
+            GemvLane::Main,
             stream,
         )?;
         if self.tp_size > 1 && !skip_output_ar {

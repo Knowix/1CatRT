@@ -172,13 +172,11 @@ pub(super) fn build_pp_scheduler(
     eos_token_ids: &[i32],
 ) -> ContinuousScheduler {
     let pd_role = plan.scheduler.pd_role;
-    let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_prefix_slots);
+    let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
     let allow_prefix_reuse = if pd_role == PdRole::Decode {
         plan.enable_prefix_cache
     } else {
-        plan.enable_prefix_cache
-            && (model_cfg.num_gdn_layers() == 0
-                || (has_recurrent_prefix_state && num_prefix_slots > 0))
+        plan.enable_prefix_cache && model_cfg.allows_kv_prefix_reuse(num_prefix_slots)
     };
     plan.enable_prefix_cache = allow_prefix_reuse;
 
