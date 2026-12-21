@@ -222,6 +222,19 @@ bool is_nvlink_disabled_by_env() noexcept {
   return disabled;
 }
 
+bool is_dsv41_comp_rows8_by_env() noexcept {
+  static const bool on = []() {
+    const char* v = std::getenv("ONECAT_DSV41_COMP_ROWS8");
+    const bool set = v != nullptr && v[0] == '1' && v[1] == '\0';
+    if (set) {
+      std::fprintf(stderr,
+                   "[onecat] ONECAT_DSV41_COMP_ROWS8=1: compressor products of 5-8 rows on the GEMV kernel\n");
+    }
+    return set;
+  }();
+  return on;
+}
+
 }  // namespace onecat::detail
 
 extern "C" {
