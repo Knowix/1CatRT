@@ -279,7 +279,7 @@ mod tests {
             max_q_len: 10,
             max_kv_len: 10,
             is_pure_decode: false,
-            prompt_skip_upper: false,
+            prompt_skip_cut: 0,
             mtp_shifted_tokens: vec![],
             mtp_seq_slots: vec![3],
             mtp_produces_output: vec![false],

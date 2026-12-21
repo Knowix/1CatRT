@@ -8,8 +8,9 @@
 //     which receives the last min(q_len, 128) rows of each chunk (`attn_mla_ring_commit_fp16`);
 //   - compressed KV / index keys of the source layer (2, 8, 14, 20) at row r <- its input at r,
 //     written before the attention, read for every row <= r (top-k over all of them);
-//   - a skipped chunk runs Layers 0..19 and only the compressor of Layer 20 (no window, no ring
-//     commit), nothing above.
+//   - a skipped chunk with cut 20 runs Layers 0..19 and only the compressor of Layer 20 (no window, no
+//     ring commit), nothing above; with a layered cut 21..=38 it runs the layers below the cut and only
+//     the window-ring commit of the cut layer (`prompt_skip_layered_tests.rs`).
 // Checks: last-row logits (Layer 39 output), the decode window of every layer, DSpark context rows
 // (inputs of Layers 37..39 for `[n-128, n)`: the first draft round reads `[anchor-128, anchor)` with anchor = the
 // KV length n, `dspark_exl3.rs` `base_kv_lens`, kernel `mla_dspark_engram.cu`; auditor CHECKPOINT-14 section 2), every
@@ -28,29 +29,29 @@ const RING: usize = DSV41_WIN_RING_LEN as usize;
 const DSPARK_BACK: usize = 128;
 
 #[derive(Debug, Default, Clone, PartialEq)]
-struct Failures {
-    logits: bool,
-    decode_ring: Vec<usize>,
-    dspark_rows: usize,
-    comp_rows: usize,
-    snapshots: Vec<usize>,
+pub(super) struct Failures {
+    pub(super) logits: bool,
+    pub(super) decode_ring: Vec<usize>,
+    pub(super) dspark_rows: usize,
+    pub(super) comp_rows: usize,
+    pub(super) snapshots: Vec<usize>,
 }
 
 impl Failures {
-    fn ok(&self) -> bool {
+    pub(super) fn ok(&self) -> bool {
         *self == Failures::default()
     }
 }
 
-struct Sim {
-    out_ok: Vec<Vec<bool>>,
+pub(super) struct Sim {
+    pub(super) out_ok: Vec<Vec<bool>>,
     comp_ok: Vec<Vec<bool>>,   // indexed by source layer
     comp_bad: Vec<Vec<usize>>, // prefix count of stale compressed rows, per source layer
     ring: Vec<Vec<Option<(usize, bool)>>>,
 }
 
 impl Sim {
-    fn new(n: usize, p0: usize) -> Self {
+    pub(super) fn new(n: usize, p0: usize) -> Self {
         let mut s = Sim {
             out_ok: vec![vec![false; n]; LAYERS],
             comp_ok: vec![vec![false; n]; LAYERS],
@@ -72,9 +73,10 @@ impl Sim {
         l == 0 || self.out_ok[l - 1][r]
     }
 
-    fn run_chunk(&mut self, a: usize, b: usize, skip: bool) {
+    /// `cut`: `None` = every layer.
+    pub(super) fn run_chunk(&mut self, a: usize, b: usize, cut: Option<usize>) {
         for l in 0..LAYERS {
-            if skip && l > CUT {
+            if cut.is_some_and(|c| l > c) {
                 break;
             }
             if l >= 2 && Some(l) == dsv41_kv_source_of(l) {
@@ -84,8 +86,15 @@ impl Sim {
                         self.comp_bad[l][r] + usize::from(!self.comp_ok[l][r]);
                 }
             }
-            if skip && l == CUT {
+            if cut == Some(CUT) && l == CUT {
                 break; // compressor only: no window KV, no ring commit, no output
+            }
+            if cut == Some(l) {
+                // layered cut: only the window-ring commit of this layer
+                for q in a.max(b.saturating_sub(W))..b {
+                    self.ring[l][q % RING] = Some((q, self.in_ok(l, q)));
+                }
+                break;
             }
             // visible window KV for q in [a - (W-1), b): ring before the chunk, the chunk itself after.
             let lo = a.saturating_sub(W - 1);
@@ -114,7 +123,7 @@ impl Sim {
         }
     }
 
-    fn rings_ok_at(&self, t: usize) -> Vec<usize> {
+    pub(super) fn rings_ok_at(&self, t: usize) -> Vec<usize> {
         (0..LAYERS)
             .filter(|&l| {
                 (t.saturating_sub(W - 1)..t).any(|q| self.ring[l][q % RING] != Some((q, true)))
@@ -122,7 +131,7 @@ impl Sim {
             .collect()
     }
 
-    fn dspark_bad_at(&self, t: usize) -> usize {
+    pub(super) fn dspark_bad_at(&self, t: usize) -> usize {
         (t.saturating_sub(DSPARK_BACK)..t)
             .filter(|&r| (37..=39).any(|l| !self.in_ok(l, r)))
             .count()
@@ -130,7 +139,12 @@ impl Sim {
 }
 
 /// Scheduler-like chunking from `p0`: `chunk` rows, cut at checkpoint targets (`choose_prefill_chunk`).
-fn plan_chunks(n: usize, p0: usize, chunk: usize, targets: &[usize]) -> Vec<(usize, usize)> {
+pub(super) fn plan_chunks(
+    n: usize,
+    p0: usize,
+    chunk: usize,
+    targets: &[usize],
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut a = p0;
     while a < n {
@@ -144,20 +158,22 @@ fn plan_chunks(n: usize, p0: usize, chunk: usize, targets: &[usize]) -> Vec<(usi
     out
 }
 
-fn simulate(
+/// `cut_of(start, end)` = the cut the scheduler rule gives the chunk. Returns the failures and the layer
+/// rows not run (39 - cut layers above the cut per row; the cut layer itself counts as run).
+pub(super) fn simulate_cuts(
     n: usize,
     p0: usize,
     chunk: usize,
-    keep: usize,
     targets: &[usize],
+    cut_of: impl Fn(usize, usize) -> Option<usize>,
 ) -> (Failures, usize) {
     let mut sim = Sim::new(n, p0);
     let mut f = Failures::default();
-    let mut skipped_rows = 0;
+    let mut saved = 0;
     for (a, b) in plan_chunks(n, p0, chunk, targets) {
-        let skip = prompt_chunk_skippable(a, b, n, keep, targets);
-        skipped_rows += if skip { b - a } else { 0 };
-        sim.run_chunk(a, b, skip);
+        let cut = cut_of(a, b);
+        saved += cut.map_or(0, |c| (LAYERS - 1 - c) * (b - a));
+        sim.run_chunk(a, b, cut);
         if targets.contains(&b) && (!sim.rings_ok_at(b).is_empty() || sim.dspark_bad_at(b) > 0) {
             f.snapshots.push(b);
         }
@@ -169,7 +185,20 @@ fn simulate(
         .filter(|&l| Some(l) == dsv41_kv_source_of(l))
         .map(|l| sim.comp_ok[l][..n].iter().filter(|&&o| !o).count())
         .sum();
-    (f, skipped_rows)
+    (f, saved)
+}
+
+fn simulate(
+    n: usize,
+    p0: usize,
+    chunk: usize,
+    keep: usize,
+    targets: &[usize],
+) -> (Failures, usize) {
+    let (f, saved) = simulate_cuts(n, p0, chunk, targets, |a, b| {
+        prompt_chunk_skippable(a, b, n, keep, targets).then_some(CUT)
+    });
+    (f, saved / (LAYERS - 1 - CUT))
 }
 
 #[test]
@@ -267,7 +296,7 @@ fn skip_without_checkpoint_guard_would_corrupt_snapshots() {
         sim.run_chunk(
             a,
             b,
-            prompt_chunk_skippable(a, b, n, DSV41_PROMPT_SKIP_KEEP_ROWS, &[]),
+            prompt_chunk_skippable(a, b, n, DSV41_PROMPT_SKIP_KEEP_ROWS, &[]).then_some(CUT),
         );
         if b == 8_192 {
             stale = !sim.rings_ok_at(b).is_empty();

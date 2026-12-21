@@ -12,6 +12,12 @@
 // Analysis and GPU plan: lab-notes/optb/w16-skip/PROPOSAL.md. Same lever as maya-volta-deepseek's
 // `MAYA_DS4_PROMPT_SKIP` (`yoco_keep` = (40 - 20) x 127 + 128 = 2,668).
 //
+// Layered cut (optb/w16-layered, `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1` on top, default OFF): a chunk nearer to
+// the prompt end than `keep` still has layers nothing reads. Every layer reaches 127 rows further back than
+// the one above it, so Layer L's output is read at most `keep - 127 x (L - 19)` rows before the end
+// (255 rows for Layer 38, 2,414 for Layer 21). The chunk runs the layers below its cut in full, writes the
+// cut layer's window ring (same kernels, same row count) and stops. Tests: `prompt_skip_layered_tests.rs`.
+//
 // Switch: `ONECAT_DSV41_PROMPT_SKIP=1` (read once by the scheduler and by every rank), optional
 // `ONECAT_DSV41_PROMPT_SKIP_KEEP=<rows>` (clamped up to the default 2,668). Unset = no change anywhere.
 
@@ -21,7 +27,7 @@ use anyhow::{Result, anyhow, ensure};
 use onecat_ops::{OnecatStream, Session};
 
 use super::DeepseekV41Rank;
-use super::types::DeepseekV41Layer;
+use super::types::{DSV41_SLIDING_WINDOW, DeepseekV41Layer};
 use crate::{GraphCaptureDims, StepInput};
 
 /// Last KV / index / candidate source layer: the cut. Rows of a skip step stop after its compressor.
@@ -32,6 +38,11 @@ pub const DSV41_PROMPT_SKIP_KEEP_ROWS: usize = 2_668;
 /// last-row logits and the DSpark rows `[n-128, n)`. Not a setting: the enforced keep is 2,668.
 pub const DSV41_PROMPT_SKIP_MIN_KEEP_ROWS: usize = 2_541;
 const _: () = assert!(DSV41_PROMPT_SKIP_KEEP_ROWS >= DSV41_PROMPT_SKIP_MIN_KEEP_ROWS);
+/// Highest cut of the layered skip. Layers 38 and 39 (their outputs and the DSpark rows, inputs of 37..39 in
+/// the last 128 rows) are never closer than 255 rows to a skipped chunk's end.
+pub const DSV41_PROMPT_SKIP_TOP_CUT_LAYER: usize = 38;
+/// Rows each layer looks back beyond the row itself (`mla_dcp_compact_keys`: `[pos-127, pos]`).
+const LOOK_BACK: usize = DSV41_SLIDING_WINDOW as usize - 1;
 /// Decode (q_len 1) and verify (q_len <= 16) steps never skip.
 const PROMPT_SKIP_MIN_Q_LEN: i32 = 17;
 
@@ -57,6 +68,48 @@ pub fn parse_prompt_skip(flag: Option<&str>, keep: Option<&str>) -> Option<usize
     )
 }
 
+/// `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1` (only together with the skip itself).
+pub fn prompt_skip_layered() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = std::env::var("ONECAT_DSV41_PROMPT_SKIP_LAYERED").ok();
+        prompt_skip_keep_rows().is_some() && v.as_deref().map(str::trim) == Some("1")
+    })
+}
+
+/// Rows that must lie between a chunk's end and the first state anything reads (prompt end or checkpoint
+/// target) for the chunk to stop at layer `cut`: `keep` for Layer 20 (compressor only, no window ring),
+/// else the reach of the cut layer's output.
+pub fn prompt_cut_reach(cut: usize, keep: usize) -> usize {
+    if cut <= DSV41_PROMPT_SKIP_CUT_LAYER {
+        keep
+    } else {
+        keep.saturating_sub(LOOK_BACK * (cut + 1 - DSV41_PROMPT_SKIP_CUT_LAYER))
+    }
+}
+
+/// The layer at which prefill chunk `[start, end)` may stop (that layer writes KV only), or `None` = run
+/// every layer. Without `layered` this is [`prompt_chunk_skippable`] with cut 20.
+pub fn prompt_chunk_cut_layer(
+    start: usize,
+    end: usize,
+    prompt_len: usize,
+    keep: usize,
+    layered: bool,
+    checkpoint_targets: &[usize],
+) -> Option<usize> {
+    if prompt_chunk_skippable(start, end, prompt_len, keep, checkpoint_targets) {
+        return Some(DSV41_PROMPT_SKIP_CUT_LAYER);
+    }
+    if !layered {
+        return None;
+    }
+    (DSV41_PROMPT_SKIP_CUT_LAYER + 1..=DSV41_PROMPT_SKIP_TOP_CUT_LAYER).find(|&cut| {
+        let reach = prompt_cut_reach(cut, keep);
+        prompt_chunk_skippable(start, end, prompt_len, reach, checkpoint_targets)
+    })
+}
+
 /// Whether prefill chunk `[start, end)` of a `prompt_len`-row prompt may stop after the cut layer:
 /// it ends `keep` rows before the prompt end, and no state checkpoint target `t` lies in
 /// `(start, end + keep)` (a snapshot there would hold stale Layer 21..39 window rings).
@@ -79,7 +132,8 @@ pub fn prompt_chunk_skippable(
 #[derive(Debug, Default)]
 pub(super) struct PromptSkip {
     on: bool,
-    step: bool,
+    /// The noted step's cut layer, 0 = the step runs every layer.
+    cut: usize,
     /// Evidence for the per-step log line: first position, rows and sequences of the noted step.
     first_pos: i32,
     rows: i32,
@@ -95,6 +149,7 @@ impl PromptSkip {
         if on {
             tracing::info!(
                 keep = prompt_skip_keep_rows(),
+                layered = prompt_skip_layered(),
                 "DeepSeek-V4.1 long-prompt skip armed (ONECAT_DSV41_PROMPT_SKIP)"
             );
         }
@@ -106,12 +161,19 @@ impl PromptSkip {
 
     /// Re-evaluated on every eager prepare: the scheduler hint plus the model's own guards.
     pub(super) fn note_step(&mut self, input: &StepInput) {
-        self.step = self.on
-            && input.prompt_skip_upper
+        let cut = usize::from(input.prompt_skip_cut);
+        let top = if prompt_skip_layered() {
+            DSV41_PROMPT_SKIP_TOP_CUT_LAYER
+        } else {
+            DSV41_PROMPT_SKIP_CUT_LAYER
+        };
+        let skip = self.on
+            && (DSV41_PROMPT_SKIP_CUT_LAYER..=top).contains(&cut)
             && !input.is_pure_decode
             && input.num_tokens > 0
             && input.max_q_len >= PROMPT_SKIP_MIN_Q_LEN
             && input.logit_token_indices.is_empty();
+        self.cut = if skip { cut } else { 0 };
         self.first_pos = input.positions.first().copied().unwrap_or(-1);
         self.rows = input.num_tokens;
         self.seqs = input.num_seqs;
@@ -119,7 +181,7 @@ impl PromptSkip {
 
     /// Active for this forward (a graph capture has decode/verify dims, so a stale flag never cuts it).
     pub(super) fn active(&self, dims: &GraphCaptureDims) -> bool {
-        self.step && dims.max_q_len >= PROMPT_SKIP_MIN_Q_LEN
+        self.cut != 0 && dims.max_q_len >= PROMPT_SKIP_MIN_Q_LEN
     }
 }
 
@@ -139,9 +201,10 @@ impl DeepseekV41Rank {
         self.prompt_skip.active(dims)
     }
 
-    /// Layer-loop hook right after the pre-attention mHC (so `d_block_in` is Layer 20's normed input,
-    /// bit-identical to the full run). On a skip step at the cut layer: compressor only (compressed KV,
-    /// index keys, local-KV shadow), then `Ok(true)` = stop the loop. Otherwise `Ok(false)`, no work.
+    /// Layer-loop hook right after the pre-attention mHC (so `d_block_in` is the cut layer's normed input,
+    /// bit-identical to the full run). On a skip step at the cut layer: KV only, then `Ok(true)` = stop the
+    /// loop. Layer 20: compressed KV, index keys and local-KV shadow. Layers 21..=38 (layered): the window
+    /// ring, through the full run's own projection, ring-prep and commit calls. Otherwise `Ok(false)`, no work.
     pub(super) fn prompt_skip_kv_only(
         &self,
         sess: &Session,
@@ -149,36 +212,56 @@ impl DeepseekV41Rank {
         dims: GraphCaptureDims,
         stream: OnecatStream,
     ) -> Result<bool> {
-        if !self.prompt_skip_active(&dims) || layer.global_id < DSV41_PROMPT_SKIP_CUT_LAYER {
+        let cut = self.prompt_skip.cut;
+        if !self.prompt_skip_active(&dims) || layer.global_id < cut {
             return Ok(false);
         }
         ensure!(
-            layer.global_id == DSV41_PROMPT_SKIP_CUT_LAYER,
-            "prompt skip: reached layer {} past the cut",
+            layer.global_id == cut,
+            "prompt skip: reached layer {} past the cut {cut}",
             layer.global_id
         );
-        let comp = layer
-            .compressor
-            .as_ref()
-            .ok_or_else(|| anyhow!("prompt skip: layer 20 has no compressor"))?;
-        self.run_mla_compressor(
-            sess,
-            layer,
-            comp,
-            dims.num_seqs,
-            dims.num_tokens,
-            dims.max_blocks_per_seq,
-            stream,
-        )?;
+        if cut == DSV41_PROMPT_SKIP_CUT_LAYER {
+            let comp = layer
+                .compressor
+                .as_ref()
+                .ok_or_else(|| anyhow!("prompt skip: layer 20 has no compressor"))?;
+            self.run_mla_compressor(
+                sess,
+                layer,
+                comp,
+                dims.num_seqs,
+                dims.num_tokens,
+                dims.max_blocks_per_seq,
+                stream,
+            )?;
+        } else {
+            ensure!(
+                layer.compressor.is_none(),
+                "prompt skip: layer {cut} owns a compressor"
+            );
+            self.run_mla_qkv_ring_prep(sess, layer, dims.num_tokens, false, stream)?;
+            self.commit_prefill_ring(layer, dims.num_seqs, stream)?;
+        }
         // Evidence (CP-14 sec. 6): one rank-0 line per step that took the skip, after every model guard.
         if self.rank == 0 {
-            tracing::info!(
-                first_pos = self.prompt_skip.first_pos,
-                rows = self.prompt_skip.rows,
-                seqs = self.prompt_skip.seqs,
-                cut_layer = DSV41_PROMPT_SKIP_CUT_LAYER,
-                "W16 prompt skip step: layer 20 KV only, layers 21-39 skipped"
-            );
+            if cut == DSV41_PROMPT_SKIP_CUT_LAYER {
+                tracing::info!(
+                    first_pos = self.prompt_skip.first_pos,
+                    rows = self.prompt_skip.rows,
+                    seqs = self.prompt_skip.seqs,
+                    cut_layer = cut,
+                    "W16 prompt skip step: layer 20 KV only, layers 21-39 skipped"
+                );
+            } else {
+                tracing::info!(
+                    first_pos = self.prompt_skip.first_pos,
+                    rows = self.prompt_skip.rows,
+                    seqs = self.prompt_skip.seqs,
+                    cut_layer = cut,
+                    "W16 layered skip step: cut layer window KV only, layers above it skipped"
+                );
+            }
         }
         Ok(true)
     }
