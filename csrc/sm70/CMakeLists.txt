@@ -253,6 +253,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_nodcp.cu")
   target_link_libraries(test_mla_nodcp PRIVATE 1cat_sm70 CUDA::cudart pthread m)
 endif()
 
+# Manual single-GPU W18 test of ONECAT_DSV41_WORKSPACE_MIB=96 on the indexer above 87K tokens (not a CTest: GPU,
+# lab lock + pre-flight; see lab-notes optb/w18-nodcp/ws96/ws96-unit.sh).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_idx_ws96.cu")
+  add_executable(test_idx_ws96 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_idx_ws96.cu")
+  target_include_directories(test_idx_ws96 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(test_idx_ws96 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(test_idx_ws96 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(test_idx_ws96 PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 find_program(ONECAT_BIN
