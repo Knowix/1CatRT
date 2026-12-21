@@ -19,7 +19,7 @@ mod shared_wait;
 mod spec_cost;
 mod vision_prefix;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -275,10 +275,10 @@ pub struct ContinuousScheduler {
     pub(super) prefill_overtaken: HashMap<u64, usize>,
     /// `ONECAT_PREFILL_ONE_PROMPT=1`: a prefill step holds rows of one prompt only.
     pub(super) prefill_one_prompt: bool,
-    /// `ONECAT_PREFILL_SHARED_WAIT=1`, its waiting requests by id, and the prompt tokens read so far.
+    /// `ONECAT_PREFILL_SHARED_WAIT=1`, the requests that wait now, and all in the queue that have waited.
     pub(super) prefill_shared_wait: bool,
     shared_waits: HashMap<u64, shared_wait::SharedWait>,
-    pub(super) prefill_rows_read: u64,
+    shared_waited: HashSet<u64>,
     /// Rows one prompt can keep on the DCP prefill fast path (`ONECAT_PREFILL_LOCALKV`), 0 = none.
     pub(super) prefill_fast_rows: usize,
     /// `(request id, rows read)` of the prompt on that path.
@@ -366,7 +366,7 @@ impl ContinuousScheduler {
             prefill_one_prompt: prefill_order::one_prompt_from_env(),
             prefill_shared_wait: shared_wait::shared_wait_from_env(),
             shared_waits: HashMap::new(),
-            prefill_rows_read: 0,
+            shared_waited: HashSet::new(),
             prefill_fast_rows,
             prefill_fast_track: None,
             max_context,
@@ -1175,7 +1175,8 @@ impl ContinuousScheduler {
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
-            self.running.push(ActiveSequence {
+            let place = self.admission_place(seq_id, entry.enqueued_at);
+            let seq = ActiveSequence {
                 req,
                 gdn_slot,
                 mtp_slot,
@@ -1200,7 +1201,8 @@ impl ContinuousScheduler {
                 all_tokens,
                 penalty_counts,
                 last_logprob: None,
-            });
+            };
+            self.running.insert(place, seq);
             self.refresh_shared_waits();
         }
 

@@ -153,6 +153,16 @@ pub(super) fn overtake_limit(uncached: usize, short: usize) -> usize {
     uncached.max(short.saturating_mul(2))
 }
 
+/// Whether a later short prompt goes before `s`: `s` is long and has not used up its limit.
+pub(super) fn may_be_overtaken(
+    s: &ActiveSequence,
+    short: usize,
+    overtaken: &HashMap<u64, usize>,
+) -> bool {
+    let passed = overtaken.get(&s.req.id).copied().unwrap_or(0);
+    s.prompt_left() > short && passed < overtake_limit(s.initial_uncached_tokens, short)
+}
+
 /// Switch A order over arrival order `running`: the prompt on the DCP fast path (`fast`), then prompts with at
 /// most `short` tokens left and long prompts that used up their overtake limit, then the other long ones;
 /// arrival order inside each group.
@@ -167,10 +177,10 @@ pub(super) fn short_first_order(
         .collect();
     order.sort_by_key(|&i| {
         let s = &running[i];
-        let passed = overtaken.get(&s.req.id).copied().unwrap_or(0);
-        let long = s.prompt_left() > short;
-        let may_wait = long && passed < overtake_limit(s.initial_uncached_tokens, short);
-        (fast != Some(s.req.id), may_wait)
+        (
+            fast != Some(s.req.id),
+            may_be_overtaken(s, short, overtaken),
+        )
     });
     order
 }
@@ -269,7 +279,6 @@ impl ContinuousScheduler {
     /// Books a prefill step of `chunks` (`(running index, start, end)`) and mirrors which prompt the model
     /// keeps on the DCP fast path. Used for ordering only: a wrong guess costs time, never a result.
     pub(super) fn note_prefill_step(&mut self, chunks: &[(usize, usize, usize)]) {
-        self.prefill_rows_read += chunks.iter().map(|c| (c.2 - c.1) as u64).sum::<u64>();
         if self.prefill_fast_rows == 0 || self.kv_pool.dcp_size() < 2 {
             return;
         }
