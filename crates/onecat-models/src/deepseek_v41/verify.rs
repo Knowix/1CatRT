@@ -89,10 +89,10 @@ impl DeepseekV41Rank {
             }
             let src_ring_off = (src as usize) * ring_slot_bytes;
             let dst_ring_off = (dst as usize) * ring_slot_bytes;
-            for ring in &self.win_ring_caches {
+            for layer in 0..self.win_ring_caches.len() {
                 ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf_offset(ring, dst_ring_off),
-                    DevicePtr::from_buf_offset(ring, src_ring_off),
+                    self.win_ring_caches.dev_mut(layer, dst_ring_off),
+                    self.win_ring_caches.dev(layer, src_ring_off),
                     ring_slot_bytes,
                     stream,
                 )?;
@@ -125,6 +125,8 @@ impl DeepseekV41Rank {
         verify_k: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
+        super::engram_dump::note_graph_capture();
         let total_toks = batch_size * verify_k;
         let dims = self.step_io.prepare_verify_graph_capture(
             batch_size,

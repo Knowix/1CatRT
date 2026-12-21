@@ -740,6 +740,10 @@ mod control_tests;
 mod cancel_tests;
 
 #[cfg(test)]
+#[path = "single_node_lookahead_tests.rs"]
+mod lookahead_tests;
+
+#[cfg(test)]
 #[path = "single_node_lifecycle_tests.rs"]
 mod lifecycle_tests;
 

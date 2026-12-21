@@ -5,7 +5,9 @@
 use anyhow::Result;
 use onecat_models::{ModelRunner, SpecGpuTiming};
 use onecat_ops::{Event, OnecatStream, Session};
-use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan, format_tight_capacity_warning};
+use onecat_plan::{
+    EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, format_tight_capacity_warning,
+};
 use serde::Serialize;
 use tracing::{info, warn};
 
@@ -289,6 +291,11 @@ pub(super) fn print_ready_and_kv_banner(
         kv.prefix_gdn_slots,
         plan.kv_codec,
     ) {
+        warn!("{msg}");
+    }
+    // A PD decode node keeps reusing the KV it received together with its state.
+    let local_reuse = plan.enable_prefix_cache && plan.scheduler.pd_role != PdRole::Decode;
+    if let Some(msg) = model_cfg.prefix_reuse_off_warning(local_reuse, kv.prefix_gdn_slots) {
         warn!("{msg}");
     }
 }
