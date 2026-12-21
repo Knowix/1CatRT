@@ -12,13 +12,14 @@
 // Both copies are plain byte copies over the host path. No kernel runs and nothing is converted, so
 // a restored block or snapshot is the same bytes. With DCP a rank copies only the blocks it owns.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 
 use anyhow::{Result, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream};
 
 use super::DeepseekV41Rank;
+use super::localkv_plan::keep_after_refill;
 use super::win_rings::WIN_RING_SLOT_BYTES;
 
 /// Bytes of one compressor (C2) partial state: `[2, 512]` FP32.
@@ -27,8 +28,8 @@ const C2_SLOT_BYTES: usize = 2 * 512 * 4;
 const ROW_BYTES: [usize; 4] = [512, 8 * 4, 128, 2 * 4];
 
 thread_local! {
-    /// Set when this rank thread wrote KV blocks from host RAM; read by the next state restore.
-    static KV_RESTORED: Cell<bool> = const { Cell::new(false) };
+    /// Virtual KV blocks this rank thread refilled from host RAM and has not yet told the block tracks about.
+    static KV_REFILLED: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// One contiguous device range of a block or snapshot and its place in the packed host slot.
@@ -105,9 +106,9 @@ pub(super) fn physical_snapshot_slot(
     Ok(slot - logical_start + physical_start)
 }
 
-/// Whether host-restored KV blocks arrived since the last call (this rank thread).
-pub(super) fn take_kv_restored() -> bool {
-    KV_RESTORED.with(|c| c.replace(false))
+/// Virtual blocks refilled from host RAM since the last call (this rank thread).
+pub(super) fn take_kv_refilled() -> Vec<i32> {
+    KV_REFILLED.with(RefCell::take)
 }
 
 /// Direction and host address of a packed copy.
@@ -225,7 +226,7 @@ impl DeepseekV41Rank {
         dma: OnecatStream,
         done: &Event,
     ) -> Result<usize> {
-        KV_RESTORED.with(|c| c.set(true));
+        KV_REFILLED.with_borrow_mut(|v| v.push(vb as i32));
         self.park_copy_block(vb, Copy::FromHost(src), dma, done)
     }
 
@@ -249,12 +250,14 @@ impl DeepseekV41Rank {
         self.park_copy_state(slot, Copy::FromHost(src), dma, done)
     }
 
-    /// Before a state restore. The prefill KV shadow (`ONECAT_PREFILL_LOCALKV`, DCP only) is tracked by
-    /// block ids; blocks refilled from host RAM may reuse the ids of the tracked prompt, so its track is
-    /// dropped and the prompt tail takes the path of every other prefix hit.
-    pub(super) fn park_before_restore(&mut self) {
-        if take_kv_restored() {
-            self.localkv.begin_forward(1, 0, i32::MAX);
+    /// Tells everything that tracks pool blocks by id which of them were refilled from host RAM. Runs before
+    /// every state restore AND before every step: when a returning chat is stopped, or its first chunk has to
+    /// wait, the scheduler sends its KV blocks with another chat's step, which restores no state. The prefill
+    /// KV shadow (`ONECAT_PREFILL_LOCALKV`, DCP only) goes only if one of its own blocks was refilled.
+    pub(super) fn park_note_refilled(&mut self) {
+        let blocks = take_kv_refilled();
+        if !blocks.is_empty() {
+            self.localkv.track = keep_after_refill(self.localkv.track.take(), &blocks);
         }
     }
 }

@@ -14,6 +14,8 @@
 // unchanged (the own shard runs on the main cache with the original table). Owner bits never change,
 // so every owner test in the kernels gives the same answer as today.
 
+use std::collections::HashSet;
+
 /// `ONECAT_PREFILL_LOCALKV` switch (default off).
 pub(super) const LOCALKV_ENV: &str = "ONECAT_PREFILL_LOCALKV";
 /// `ONECAT_PREFILL_LOCALKV_MIB` shadow buffer size per rank (default 102 MiB).
@@ -111,6 +113,12 @@ pub(super) struct Track {
     pub state_slot: i32,
     pub prefix: Vec<i32>,
     pub covered: i32,
+}
+
+/// Pool blocks `refilled` were written from host RAM: a track that names one of them describes old contents.
+pub(super) fn keep_after_refill(track: Option<Track>, refilled: &[i32]) -> Option<Track> {
+    let refilled: HashSet<i32> = refilled.iter().copied().collect();
+    track.filter(|t| !t.prefix.iter().any(|b| refilled.contains(b)))
 }
 
 /// Host view of one step (`StepInput` fields).
