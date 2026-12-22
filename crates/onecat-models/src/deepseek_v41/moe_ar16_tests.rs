@@ -266,7 +266,9 @@ fn rounding_error_vs_fp32_wire_is_within_five_half_ulps() {
     assert!(worst > 0.0);
 }
 
-/// One-GPU check of the cast kernels against the CPU reference (bit-exact), both launch paths.
+/// One-GPU check of the cast kernels against the CPU reference (bit-exact), both launch paths. CP-54 K-1b: also the
+/// 4-wide path at the engine's sizes, 512 rows (2,621,440 values: each thread runs two loop rounds at the grid cap of
+/// 327,680 threads) and 17 rows (87,040), so eight `moe_ar16_gpu` lines in all.
 #[test]
 fn cast_kernels_match_cpu_reference_on_gpu() -> Result<()> {
     let Some(dev) = std::env::var("ONECAT_MOE_AR16_GPU")
@@ -279,8 +281,11 @@ fn cast_kernels_match_cpu_reference_on_gpu() -> Result<()> {
     let sess = Session::new(dev)?;
     let stream = sess.compute_stream();
     let n = 1usize << 20;
+    let (rows512, rows17) = (512 * 5_120, 17 * 5_120);
+    let nmax = rows512;
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
-    let mut src: Vec<f32> = (0..n)
+    // The first 2^20 values are those of the K-1 run (same generator, same order).
+    let mut src: Vec<f32> = (0..nmax)
         .map(|i| rng.value(-30, if i % 4 == 0 { 18 } else { 8 }))
         .collect();
     let edges = [
@@ -299,12 +304,12 @@ fn cast_kernels_match_cpu_reference_on_gpu() -> Result<()> {
         1.0 + 2f32.powi(-11),
     ];
     src[..edges.len()].copy_from_slice(&edges);
-    let d_src = sess.alloc_zeroed(n * 4 + 16, stream)?;
-    let d_h = sess.alloc_zeroed(n * 2 + 16, stream)?;
-    let d_w = sess.alloc_zeroed(n * 4 + 16, stream)?;
+    let d_src = sess.alloc_zeroed(nmax * 4 + 16, stream)?;
+    let d_h = sess.alloc_zeroed(nmax * 2 + 16, stream)?;
+    let d_w = sess.alloc_zeroed(nmax * 4 + 16, stream)?;
     let d_cnt = sess.alloc_zeroed(8, stream)?;
-    // (byte offset, count): vec4 path, then the scalar path (misaligned, odd count).
-    for (off, cnt) in [(0usize, n), (4usize, n - 1)] {
+    // (byte offset, count): vec4 path, the scalar path (misaligned, odd count), then K-1b on the vec4 path.
+    for (off, cnt) in [(0usize, n), (4usize, n - 1), (0, rows512), (0, rows17)] {
         ops_mem::memset_async(DeviceMutPtr::from_buf(&d_cnt), 0, 8, stream)?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf_offset(&d_src, off),
@@ -346,9 +351,10 @@ fn cast_kernels_match_cpu_reference_on_gpu() -> Result<()> {
             "narrow kernel differs from the CPU reference"
         );
     }
-    // Widen: every FP16 bit pattern, both paths.
-    let all: Vec<u16> = (0..=u16::MAX).collect();
-    for (off, cnt) in [(0usize, all.len()), (2usize, all.len() - 1)] {
+    // Widen: every FP16 bit pattern, both paths; K-1b: the patterns repeated to the engine's sizes on the vec4 path.
+    let all: Vec<u16> = (0..nmax).map(|i| i as u16).collect();
+    let k = 1usize << 16;
+    for (off, cnt) in [(0usize, k), (2usize, k - 1), (0, rows512), (0, rows17)] {
         ops_mem::memset_async(DeviceMutPtr::from_buf(&d_cnt), 0, 8, stream)?;
         ops_mem::memcpy_h2d_slice_async(
             DeviceMutPtr::from_buf_offset(&d_h, off),
