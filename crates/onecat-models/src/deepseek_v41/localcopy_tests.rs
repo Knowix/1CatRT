@@ -70,9 +70,11 @@ fn blocks_refilled_from_host_ram_are_fetched_again() {
 
 #[test]
 fn long_graphs_reserve_their_own_set_and_twin() {
-    assert_eq!(graph_reserve(4, false), 48 << 20);
-    assert_eq!(graph_reserve(4, true), 144 << 20);
-    assert_eq!(graph_reserve(0, true), 0);
+    assert_eq!(graph_reserve(4, 0), 48 << 20);
+    assert_eq!(graph_reserve(4, 1), 144 << 20);
+    assert_eq!(graph_reserve(0, 1), 0);
+    // W28: each mid long set adds its own set and twin.
+    assert_eq!(graph_reserve(4, 2), 240 << 20);
 }
 
 #[test]

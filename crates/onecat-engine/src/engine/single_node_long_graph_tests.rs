@@ -117,3 +117,27 @@ fn flag_off_runs_the_same_steps_eager_above_16384_tokens() {
         ]
     );
 }
+
+/// W28: with a mid tier the chat takes the mid graph up to its length, then the top long graph.
+#[test]
+fn a_chat_moves_through_the_mid_tier_to_the_long_graph() {
+    let limits = GraphKvLimits {
+        short: CAP,
+        long: 20_480,
+        mid: [16_386, 0],
+        spec_long: 0,
+    };
+    let steps = decode_steps(limits, 16_382, 6);
+    let mid = Some(onecat_models::mid_graph_key(0, 1));
+    let long = Some(LONG_DECODE_GRAPH_BASE + 1);
+    assert_eq!(
+        steps,
+        [
+            (16_383, Some(1)),
+            (16_384, Some(1)),
+            (16_385, mid),
+            (16_386, mid),
+            (16_387, long),
+        ]
+    );
+}

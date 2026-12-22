@@ -11,6 +11,11 @@
 // (`0x10000..0x40000`), so the base sits above them. `0x80000..0x100000` stays free: optb/dcp-localcopy launches
 // `key + 0x80000` for a rank-local variant of either set. With a long limit of 0 every function here gives the old
 // result.
+//
+// W28 (length list, `GraphKvLimits::mid`): up to `MAX_MID_TIERS` more long sets, captured at lengths between the short
+// and the long limit, named `LONG_DECODE_GRAPH_BASE + (tier + 1) * LONG_TIER_STRIDE + bucket`. A step replays the
+// set with the smallest limit that covers its KV length; the capture length, not the chat length, sets the cost of a
+// long decode step (G248). With no mid tier (`mid == [0; 2]`, the default) every function gives W22's result.
 
 use anyhow::Result;
 use onecat_ops::{OnecatStream, Session};
@@ -19,6 +24,30 @@ use crate::{GraphCaptureDims, ModelRunner};
 
 /// Key base of the long decode graphs (above the draft, verify and sync ranges of `spec_graph_key`).
 pub const LONG_DECODE_GRAPH_BASE: usize = 0x40000;
+
+/// Key distance between two long tiers (W28); buckets stay below it.
+pub const LONG_TIER_STRIDE: usize = 0x10000;
+
+/// Most long sets between the short and the long limit (W28): keys stay below the `0x80000` range.
+pub const MAX_MID_TIERS: usize = 2;
+
+/// Key of the decode graph of `bucket` in mid tier `tier` (0-based, W28).
+#[inline]
+pub const fn mid_graph_key(tier: usize, bucket: usize) -> usize {
+    LONG_DECODE_GRAPH_BASE + (tier + 1) * LONG_TIER_STRIDE + bucket
+}
+
+/// Mid tier of a long key (`None`: the top long set or not a long key).
+#[inline]
+pub const fn mid_tier_of(key: usize) -> Option<usize> {
+    if key > LONG_DECODE_GRAPH_BASE + LONG_TIER_STRIDE
+        && key < LONG_DECODE_GRAPH_BASE + (MAX_MID_TIERS + 1) * LONG_TIER_STRIDE
+    {
+        Some((key - LONG_DECODE_GRAPH_BASE) / LONG_TIER_STRIDE - 1)
+    } else {
+        None
+    }
+}
 
 /// Whether `key` names a long decode graph.
 #[inline]
@@ -29,7 +58,9 @@ pub const fn is_long_graph_key(key: usize) -> bool {
 /// Batch bucket of a decode-graph key (either set).
 #[inline]
 pub const fn key_bucket(key: usize) -> usize {
-    if is_long_graph_key(key) {
+    if mid_tier_of(key).is_some() {
+        key % LONG_TIER_STRIDE
+    } else if is_long_graph_key(key) {
         key - LONG_DECODE_GRAPH_BASE
     } else {
         key
@@ -41,6 +72,8 @@ pub const fn key_bucket(key: usize) -> usize {
 pub struct GraphKvLimits {
     pub short: i32,
     pub long: i32,
+    /// W28: capture lengths of the mid tiers, ascending, each between `short` and `long`; 0 = no such tier.
+    pub mid: [i32; MAX_MID_TIERS],
     /// W27 (`ONECAT_DSV41_SPEC_LONG`): longest KV length the runner's long verify graphs hold (0 = none).
     pub spec_long: i32,
 }
@@ -52,19 +85,26 @@ impl From<i32> for GraphKvLimits {
 }
 
 impl GraphKvLimits {
-    /// Decode limits only (no long verify graphs).
+    /// Decode limits only (no mid tiers, no long verify graphs).
     pub const fn new(short: i32, long: i32) -> Self {
         Self {
             short,
             long,
+            mid: [0; MAX_MID_TIERS],
             spec_long: 0,
         }
     }
 
     pub fn of(runner: &dyn ModelRunner) -> Self {
+        let long = runner.long_graph_max_kv_len();
         Self {
             short: runner.graph_max_kv_len(),
-            long: runner.long_graph_max_kv_len(),
+            long,
+            mid: if long > 0 {
+                runner.mid_graph_kv_lens()
+            } else {
+                [0; MAX_MID_TIERS]
+            },
             spec_long: runner
                 .spec_long_verify_kv_lens()
                 .last()
@@ -79,6 +119,8 @@ impl GraphKvLimits {
             .reduce(|a, b| Self {
                 short: a.short.min(b.short),
                 long: a.long.min(b.long),
+                // A tier any rank lacks is off on all (its steps take the next tier up).
+                mid: std::array::from_fn(|i| a.mid[i].min(b.mid[i])),
                 spec_long: a.spec_long.min(b.spec_long),
             })
             .unwrap_or_default()
@@ -88,6 +130,8 @@ impl GraphKvLimits {
     pub fn pick(self, buckets: &[usize], num_seqs: i32, kv_len: i32) -> Option<usize> {
         let base = if kv_len <= self.short {
             0
+        } else if let Some(t) = self.mid_tier_for(kv_len) {
+            mid_graph_key(t, 0)
         } else if kv_len <= self.long {
             LONG_DECODE_GRAPH_BASE
         } else {
@@ -103,14 +147,47 @@ impl GraphKvLimits {
         let mtp = Self {
             short: self.short,
             long: self.spec_long,
+            // W28's mid tiers are decode sets: an MTP round never replays them.
+            mid: [0; MAX_MID_TIERS],
             spec_long: 0,
         };
         mtp.pick(buckets, num_seqs, kv_len).map(key_bucket)
     }
 
+    /// Whether mid tier `t` (W28) is on: a length strictly between the short and the long limit.
+    fn mid_on(self, t: usize) -> bool {
+        self.long > 0 && self.mid[t] > self.short && self.mid[t] < self.long
+    }
+
+    /// Smallest mid tier (W28) whose limit covers `kv_len` above the short limit.
+    pub fn mid_tier_for(self, kv_len: i32) -> Option<usize> {
+        if kv_len <= self.short {
+            return None;
+        }
+        (0..MAX_MID_TIERS)
+            .filter(|&t| self.mid_on(t) && kv_len <= self.mid[t])
+            .min_by_key(|&t| self.mid[t])
+    }
+
+    /// Capture lengths of the long sets in boot order: the top set (`None`), then the mid tiers (W28) that are on.
+    pub fn long_tiers(self) -> Vec<(Option<usize>, i32)> {
+        if self.long <= 0 {
+            return Vec::new();
+        }
+        let mut v = vec![(None, self.long)];
+        v.extend(
+            (0..MAX_MID_TIERS)
+                .filter(|&t| self.mid_on(t))
+                .map(|t| (Some(t), self.mid[t])),
+        );
+        v
+    }
+
     /// Longest `max_kv_len` the graph named `key` may replay.
     pub fn limit_of(self, key: usize) -> i32 {
-        if is_long_graph_key(key) {
+        if let Some(t) = mid_tier_of(key) {
+            if self.mid_on(t) { self.mid[t] } else { 0 }
+        } else if is_long_graph_key(key) {
             self.long
         } else {
             self.short
@@ -145,6 +222,24 @@ pub const fn long_verify_graph_key(tier: usize, verify_key: u64) -> u64 {
     verify_key + LONG_VERIFY_KEY_OFFSET + ((tier as u64) << 12)
 }
 
+/// W28: keys captured at boot with the mid tiers of `limits`: W22's keys (`boot_graph_keys`), then the same buckets
+/// once per mid tier that is on. Without mid tiers this is `boot_graph_keys(eager, limits.long)`.
+pub fn boot_graph_keys_tiers(eager_buckets: Vec<usize>, limits: GraphKvLimits) -> Vec<usize> {
+    let mut keys = boot_graph_keys(eager_buckets.clone(), limits.long);
+    for (t, _) in limits.long_tiers() {
+        if let Some(t) = t {
+            keys.extend(eager_buckets.iter().map(|&b| mid_graph_key(t, b)));
+        }
+    }
+    keys
+}
+
+/// Every long-set key of `bucket` (the top set and all mid tiers), for giving the long sets up together.
+pub fn long_keys_of(bucket: usize) -> impl Iterator<Item = usize> {
+    std::iter::once(LONG_DECODE_GRAPH_BASE + bucket)
+        .chain((0..MAX_MID_TIERS).map(move |t| mid_graph_key(t, bucket)))
+}
+
 /// Prepares the capture of the decode graph named `key` (either set).
 pub fn prepare_keyed_capture(
     runner: &mut dyn ModelRunner,
@@ -152,7 +247,10 @@ pub fn prepare_keyed_capture(
     key: usize,
     stream: OnecatStream,
 ) -> Result<GraphCaptureDims> {
-    if is_long_graph_key(key) {
+    if let Some(t) = mid_tier_of(key) {
+        let kv_len = runner.mid_graph_kv_lens()[t];
+        runner.prepare_mid_graph_capture(sess, key_bucket(key), kv_len, stream)
+    } else if is_long_graph_key(key) {
         runner.prepare_long_graph_capture(sess, key_bucket(key), stream)
     } else {
         runner.prepare_graph_capture(sess, key, stream)
@@ -332,5 +430,171 @@ mod tests {
             GraphKvLimits::min_over(std::iter::empty()),
             GraphKvLimits::default()
         );
+    }
+
+    /// W28: 262,144 and 1,048,576 with a 65,536 tier below.
+    const TIERS: GraphKvLimits = GraphKvLimits {
+        short: 16_384,
+        long: 1_048_576,
+        mid: [65_536, 262_144],
+        spec_long: 0,
+    };
+
+    #[test]
+    fn mid_tiers_pick_the_smallest_cover() {
+        let (m0, m1, lg) = (
+            |b| Some(mid_graph_key(0, b)),
+            |b| Some(mid_graph_key(1, b)),
+            |b| Some(LONG_DECODE_GRAPH_BASE + b),
+        );
+        for (kv, want) in [
+            (1, Some(1)),
+            (16_384, Some(1)),
+            (16_385, m0(1)),
+            (65_536, m0(1)),
+            (65_537, m1(1)),
+            (262_144, m1(1)),
+            (262_145, lg(1)),
+            (1_048_576, lg(1)),
+            (1_048_577, None),
+        ] {
+            assert_eq!(TIERS.pick(&BUCKETS, 1, kv), want, "kv {kv}");
+            if let Some(k) = want {
+                assert!(
+                    kv <= TIERS.limit_of(k),
+                    "kv {kv} above the limit of its graph"
+                );
+            }
+        }
+        assert_eq!(TIERS.pick(&BUCKETS, 5, 100_000), m1(8));
+        assert_eq!(TIERS.pick(&BUCKETS, 65, 100_000), None);
+        // One tier only (the second slot): the same rule.
+        let one = GraphKvLimits {
+            mid: [0, 262_144],
+            ..TIERS
+        };
+        assert_eq!(one.pick(&BUCKETS, 1, 20_000), m1(1));
+        assert_eq!(one.pick(&BUCKETS, 1, 262_145), lg(1));
+    }
+
+    #[test]
+    fn no_mid_tier_is_w22s_rule_everywhere() {
+        for long in [0, 20_480, 262_144, 1_048_576] {
+            let w22 = GraphKvLimits {
+                short: 16_384,
+                long,
+                mid: [0; MAX_MID_TIERS],
+                spec_long: 0,
+            };
+            // the W22 rule written out
+            let old = |n: i32, kv: i32| {
+                let base = if kv <= 16_384 {
+                    0
+                } else if kv <= long {
+                    LONG_DECODE_GRAPH_BASE
+                } else {
+                    return None;
+                };
+                BUCKETS
+                    .iter()
+                    .copied()
+                    .find(|&c| c >= n as usize)
+                    .map(|b| base + b)
+            };
+            for n in [1, 3, 8, 64, 65] {
+                for kv in (0..1_100_000)
+                    .step_by(4_093)
+                    .chain([16_384, 16_385, long, long + 1])
+                {
+                    assert_eq!(
+                        w22.pick(&BUCKETS, n, kv),
+                        old(n, kv),
+                        "long {long} rows {n} kv {kv}"
+                    );
+                }
+            }
+            assert_eq!(
+                boot_graph_keys_tiers(vec![1, 2, 4], w22),
+                boot_graph_keys(vec![1, 2, 4], long)
+            );
+            assert!(w22.long_tiers().iter().all(|(t, _)| t.is_none()));
+        }
+    }
+
+    #[test]
+    fn mid_tiers_out_of_range_are_off() {
+        for mid in [[16_384, 0], [1_048_576, 0], [2_000_000, 0], [-5, 0]] {
+            let lim = GraphKvLimits { mid, ..TIERS };
+            assert_eq!(
+                lim.pick(&BUCKETS, 1, 16_385),
+                Some(LONG_DECODE_GRAPH_BASE + 1),
+                "{mid:?}"
+            );
+            assert_eq!(lim.long_tiers(), vec![(None, 1_048_576)]);
+        }
+        // Without the long set a mid length does nothing.
+        let off = GraphKvLimits { long: 0, ..TIERS };
+        assert_eq!(off.pick(&BUCKETS, 1, 16_385), None);
+        assert!(off.long_tiers().is_empty());
+    }
+
+    #[test]
+    fn mid_keys_are_long_keys_with_their_own_range() {
+        let mut seen = std::collections::HashSet::new();
+        for b in 1..=255usize {
+            let k = [
+                b,
+                LONG_DECODE_GRAPH_BASE + b,
+                mid_graph_key(0, b),
+                mid_graph_key(1, b),
+            ];
+            for (i, &key) in k.iter().enumerate() {
+                assert!(seen.insert(key), "key {key:#x} twice");
+                assert_eq!(key_bucket(key), b);
+                assert_eq!(is_long_graph_key(key), i > 0);
+                assert!(key < 0x80000, "reserved local-copy range");
+                assert_eq!(
+                    (0x80000 | key) % 0x10000,
+                    b,
+                    "local-copy twins read the low 16 bits"
+                );
+            }
+            assert_eq!(mid_tier_of(k[1]), None);
+            assert_eq!((mid_tier_of(k[2]), mid_tier_of(k[3])), (Some(0), Some(1)));
+            assert_eq!(long_keys_of(b).collect::<Vec<_>>(), k[1..].to_vec());
+            assert_eq!(
+                (
+                    TIERS.limit_of(k[0]),
+                    TIERS.limit_of(k[1]),
+                    TIERS.limit_of(k[2]),
+                    TIERS.limit_of(k[3])
+                ),
+                (16_384, 1_048_576, 65_536, 262_144)
+            );
+            for base in [
+                MTP_DRAFT_GRAPH_BASE,
+                MTP_VERIFY_GRAPH_BASE,
+                MTP_SYNC_GRAPH_BASE,
+            ] {
+                for kk in 1..=7 {
+                    assert!(!k.contains(&(spec_graph_key(base, b, kk, 7) as usize)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rank_without_a_tier_turns_it_off_for_all() {
+        let lacking = GraphKvLimits {
+            mid: [65_536, 0],
+            ..TIERS
+        };
+        let m = GraphKvLimits::min_over([TIERS, lacking, TIERS].into_iter());
+        assert_eq!(m.mid, [65_536, 0]);
+        assert_eq!(
+            m.pick(&BUCKETS, 1, 100_000),
+            Some(LONG_DECODE_GRAPH_BASE + 1)
+        );
+        assert_eq!(GraphKvLimits::min_over([TIERS, TIERS].into_iter()), TIERS);
     }
 }

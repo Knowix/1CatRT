@@ -98,7 +98,7 @@ impl LocalCopy {
         pp_size: usize,
         max_batch: usize,
         stride: usize,
-        long_graphs: bool,
+        long_sets: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
         let raw = std::env::var(LOCALCOPY_ENV).ok();
@@ -144,7 +144,7 @@ impl LocalCopy {
             d_table: sess.alloc_zeroed(max_batch * stride * 4, stream)?,
             d_list: sess.alloc_zeroed((1 + dcp_size) * FETCH_MAX_BLOCKS * 4, stream)?,
             slot_bytes,
-            graph_reserve: graph_reserve(buckets.count(), long_graphs),
+            graph_reserve: graph_reserve(buckets.count(), long_sets),
             capturing: false,
             pending: None,
             verify_every: env_number(LOCALCOPY_VERIFY_ENV, 0)?,

@@ -211,6 +211,8 @@ pub struct DeepseekV41Rank {
     num_prefix_slots: usize,
     graph_max_kv_len: i32,
     long_graph_max_kv_len: i32,
+    /// W28 (`ONECAT_DSV41_LONG_GRAPH_LENS`): capture lengths of the mid long sets; 0 = none.
+    mid_graph_kv_lens: [i32; crate::MAX_MID_TIERS],
     idx_score_chunk_rows: usize,
     idx_score_stride: usize,
     engram_gather_chunk_rows: usize,

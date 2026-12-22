@@ -24,7 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
-use onecat_models::{LONG_DECODE_GRAPH_BASE, ModelRunner, boot_graph_keys, is_long_graph_key};
+use onecat_models::{
+    GraphKvLimits, MAX_MID_TIERS, ModelRunner, boot_graph_keys_tiers, is_long_graph_key,
+    long_keys_of,
+};
 use onecat_ops::{GraphCache, OnecatStream};
 use onecat_plan::is_exact_rows_bucket;
 use tracing::{info, warn};
@@ -111,6 +114,23 @@ fn boot_keys(
     long_kv: i32,
     boot_rows: usize,
 ) -> Vec<usize> {
+    let limits = GraphKvLimits {
+        short: 0,
+        long: long_kv,
+        mid: [0; MAX_MID_TIERS],
+        spec_long: 0,
+    };
+    boot_keys_tiers(graph_buckets, max_batch, limits, boot_rows)
+}
+
+/// `boot_keys` with W28's mid long sets of `limits` (`ONECAT_DSV41_LONG_GRAPH_LENS`): each group of row counts
+/// gets its short set, its long set, then one set per mid tier. Without mid tiers: `boot_keys`.
+fn boot_keys_tiers(
+    graph_buckets: &[usize],
+    max_batch: usize,
+    limits: GraphKvLimits,
+    boot_rows: usize,
+) -> Vec<usize> {
     let eager =
         GraphBucketPolicy::priority_eager_with_lazy(max_batch).select_eager_buckets(graph_buckets);
     let more = graph_buckets
@@ -120,8 +140,8 @@ fn boot_keys(
             !eager.contains(&b) && b <= max_batch && (b <= boot_rows || is_exact_rows_bucket(b))
         })
         .collect();
-    let mut keys = boot_graph_keys(eager, long_kv);
-    keys.extend(boot_graph_keys(more, long_kv));
+    let mut keys = boot_graph_keys_tiers(eager, limits);
+    keys.extend(boot_graph_keys_tiers(more, limits));
     keys
 }
 
@@ -167,11 +187,7 @@ impl<'a> Lockstep<'a> {
         if !(self.soft && is_long_graph_key(key)) {
             return false;
         }
-        failed.extend(
-            self.graph_buckets
-                .iter()
-                .map(|b| LONG_DECODE_GRAPH_BASE + b),
-        );
+        failed.extend(self.graph_buckets.iter().flat_map(|&b| long_keys_of(b)));
         if self.rank == 0 {
             self.abort.store(false, Ordering::Release);
         }
@@ -253,10 +269,10 @@ pub(super) fn capture_boot_graphs(
         return Ok(BootGraphs::default());
     }
     let buckets = &ctx.plan.graph_buckets;
-    let keys = boot_keys(
+    let keys = boot_keys_tiers(
         buckets,
         max_batch,
-        runner.long_graph_max_kv_len(),
+        GraphKvLimits::of(&*runner),
         opts.boot_rows,
     );
     if opts != GraphBootOpts::default() {
