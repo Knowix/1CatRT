@@ -11,6 +11,7 @@ mod long_graph;
 pub mod mistral5;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
+mod spec_solo;
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -38,35 +39,12 @@ pub use long_graph::{
 pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
+pub use spec_solo::SpecSolo;
 
 /// CUDA Graph bucket key bases for MTP draft, target verify, and MTP post-verify sync.
 pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
-
-/// W27 solo drafting (`ONECAT_DSV41_SPEC_SOLO`, DeepSeek-V4.1 only, off by default): the runner drafts for one
-/// writing chat at a time and keeps every chat's drafter context over plain steps, so the scheduler may run a
-/// draft round for a chat whose last steps were plain ones.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpecSolo {
-    /// `true`: plain steps with 2 or more rows write no drafter context (the drafter of a chat that is alone
-    /// again starts from a partly stale context: fewer accepted drafts, never other tokens).
-    pub lean: bool,
-    /// Rounds only while `kv_len + K + 1 <= max_kv` (the verify graphs' capture length); longer chats decode plain.
-    pub max_kv: usize,
-}
-
-impl SpecSolo {
-    /// Draft rows per round: one with solo drafting (the engine captures spec graphs for bucket 1 only), else
-    /// the runner's draft batch.
-    pub fn draft_batch(solo: Option<SpecSolo>, max_batch: usize) -> usize {
-        if solo.is_some() {
-            max_batch.min(1)
-        } else {
-            max_batch
-        }
-    }
-}
 
 /// Key base of the decode graphs that read local KV copies (`LocalCopyGraphs`): `base | key` of the decode
 /// graph they replace. Above every other key of the shared `GraphCache` (the range below it, from
