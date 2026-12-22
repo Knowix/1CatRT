@@ -358,6 +358,12 @@ pub(crate) enum Commands {
         /// Optional low-overhead CUDA Event GPU breakdown timing for speculative draft vs target verify (off by default).
         #[arg(long)]
         spec_gpu_timing: bool,
+        /// Determinism diagnostics: repeat the 48-token greedy check N more times in this engine.
+        #[arg(long, default_value_t = 0)]
+        greedy_repeats: usize,
+        /// With --greedy-repeats: also print per-step top-K logprobs as exact f32 bits (max 20).
+        #[arg(long, default_value_t = 0)]
+        greedy_logprobs: usize,
         #[command(flatten)]
         scheduler: SchedulerCliArgs,
     },
