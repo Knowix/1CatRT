@@ -25,8 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Result, bail};
 use onecat_models::blocks::GraphBucketPolicy;
 use onecat_models::{
-    GraphKvLimits, MAX_MID_TIERS, ModelRunner, boot_graph_keys_tiers, is_long_graph_key,
-    long_keys_of,
+    GraphKvLimits, ModelRunner, boot_graph_keys_tiers, is_long_graph_key, long_keys_of,
 };
 use onecat_ops::{GraphCache, OnecatStream};
 use onecat_plan::is_exact_rows_bucket;
@@ -108,18 +107,14 @@ pub(super) fn check_vram_floor(rank: usize, free_bytes: u64) -> Result<()> {
 
 /// Decode-graph keys captured at load, in order: rows 1, 2, 4 (short set, then long set), then the sizes added with
 /// `ONECAT_GRAPH_EXACT_ROWS` and, with `boot_rows`, the larger default sizes (short set, then long set).
+#[cfg(test)]
 fn boot_keys(
     graph_buckets: &[usize],
     max_batch: usize,
     long_kv: i32,
     boot_rows: usize,
 ) -> Vec<usize> {
-    let limits = GraphKvLimits {
-        short: 0,
-        long: long_kv,
-        mid: [0; MAX_MID_TIERS],
-        spec_long: 0,
-    };
+    let limits = GraphKvLimits::new(0, long_kv);
     boot_keys_tiers(graph_buckets, max_batch, limits, boot_rows)
 }
 

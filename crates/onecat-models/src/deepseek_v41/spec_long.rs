@@ -372,4 +372,48 @@ mod tests {
             }
         }
     }
+
+    /// stack-fast17 (#66 + #67, FOR-W27.md s3): for the list init.rs passes (W28's mid lengths, then the long set),
+    /// the decode pick (`GraphKvLimits::pick`) and the verify pick (`verify_tier`) name the same capture length at
+    /// every boundary, and both run eager above the longest.
+    #[test]
+    fn decode_and_verify_picks_agree_on_w28s_lengths() {
+        use crate::{GraphKvLimits, LONG_DECODE_GRAPH_BASE, mid_graph_key};
+        for (long, mid) in [
+            (0, [0, 0]),
+            (262_144, [0, 0]),
+            (1_048_576, [65_536, 262_144]),
+            (1_048_576, [262_144, 0]),
+            (1_048_576, [16_385, 0]),
+        ] {
+            let lim = GraphKvLimits {
+                mid,
+                ..GraphKvLimits::new(SHORT, long)
+            };
+            let lens: Vec<i32> = mid
+                .iter()
+                .copied()
+                .chain([long])
+                .filter(|&l| l > 0)
+                .collect();
+            let lens = long_verify_lens(&lens).unwrap();
+            let mut kvs = vec![1, SHORT, SHORT + 1];
+            for &l in &lens {
+                kvs.extend([l - 1, l, l + 1]);
+            }
+            for kv in kvs {
+                let decode = lim.pick(&[1], 1, kv).map(|k| match k {
+                    1 => SHORT,
+                    k if k == LONG_DECODE_GRAPH_BASE + 1 => long,
+                    k => (0..2)
+                        .find(|&t| mid_graph_key(t, 1) == k)
+                        .map(|t| mid[t])
+                        .unwrap(),
+                });
+                let (tier, len) = verify_tier(kv, SHORT, &lens);
+                let verify = (kv <= SHORT || tier.is_some()).then_some(len);
+                assert_eq!(decode, verify, "long {long} mid {mid:?} kv {kv}");
+            }
+        }
+    }
 }

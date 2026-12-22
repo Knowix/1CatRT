@@ -7,6 +7,7 @@ pub mod gemma4;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
+mod local_copy_graphs;
 mod long_graph;
 pub mod mistral5;
 pub mod qwen35_dense;
@@ -32,6 +33,7 @@ pub use gemma4::Gemma4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
+pub use local_copy_graphs::{LOCAL_COPY_GRAPH_BASE, LocalCopyGraphs};
 pub use long_graph::{
     GraphKvLimits, LONG_DECODE_GRAPH_BASE, LONG_TIER_STRIDE, LONG_VERIFY_MAX_TIERS, MAX_MID_TIERS,
     boot_graph_keys, boot_graph_keys_tiers, is_long_graph_key, key_bucket, long_keys_of,
@@ -46,27 +48,6 @@ pub use spec_solo::SpecSolo;
 pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
 pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
 pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
-
-/// Key base of the decode graphs that read local KV copies (`LocalCopyGraphs`): `base | key` of the decode
-/// graph they replace. Above every other key of the shared `GraphCache` (the range below it, from
-/// `0x40000`, is left to other decode-graph sets).
-pub const LOCAL_COPY_GRAPH_BASE: usize = 0x80000;
-
-/// A second set of decode graphs that a runner picks per step after `prepare_graph_replay`. The choice must
-/// be the same on every rank.
-pub trait LocalCopyGraphs {
-    /// While on, `prepare_graph_capture` + `forward_prepared` record the local-copy graph.
-    fn set_capturing(&mut self, on: bool);
-    fn capturing(&self) -> bool;
-    /// Key to launch for the step just prepared: `key`, or `LOCAL_COPY_GRAPH_BASE | key` with the copies
-    /// brought up to date on `stream`.
-    fn launch_key(
-        &mut self,
-        comm: Option<&Comm>,
-        key: usize,
-        stream: OnecatStream,
-    ) -> Result<usize>;
-}
 
 /// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
 /// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
