@@ -104,6 +104,8 @@ pub(super) struct ActiveSequence {
     /// Parent checkpoint block hash restored at admission (persists past first prefill chunk so
     /// committing the new terminal Endpoint can demote obsolete linear-parent turns).
     pub(super) restored_prefix_hash: Option<u64>,
+    /// The restored snapshot is a turn end (`prefix::is_turn_end`; W26 `PROMPT_SKIP_MARKS=turns`).
+    pub(super) restored_turn_end: bool,
     /// Sorted token offsets (shared-prefix RadixTree splits + replay + periodic) for sparse GDN save.
     pub(super) checkpoint_targets: Vec<usize>,
     /// Subset of `checkpoint_targets` that are interior periodic checkpoints (`CheckpointTier::Periodic`).
@@ -1192,6 +1194,7 @@ impl ContinuousScheduler {
                     && plan.cached_tokens > 0,
                 pending_gdn_restore: plan.pending_gdn_restore,
                 restored_prefix_hash,
+                restored_turn_end: plan.restored_turn_end,
                 checkpoint_targets: plan.checkpoint_targets,
                 periodic_checkpoints: plan.periodic_checkpoints,
                 split_checkpoints: plan.split_checkpoints,

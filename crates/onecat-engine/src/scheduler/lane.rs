@@ -244,6 +244,7 @@ impl ContinuousScheduler {
                 && job.computed_tokens > 0,
             pending_gdn_restore: job.pending_gdn_restore,
             restored_prefix_hash: job.restored_prefix_hash,
+            restored_turn_end: false,
             checkpoint_targets: job.checkpoint_targets,
             periodic_checkpoints: job.periodic_checkpoints,
             split_checkpoints: job.split_checkpoints,

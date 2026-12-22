@@ -5,8 +5,8 @@
 use anyhow::Result;
 use onecat_kv::{
     CheckpointTier, HiCachePrefetchOp, HybridCacheTierMetrics, HybridCheckpointLevel,
-    HybridPrefixCache, HybridStateKind, PrefixKey, PrefixL2Match, PrefixMatch, RadixEvictionPolicy,
-    SparseCheckpointPolicy,
+    HybridPrefixCache, HybridPrefixEntry, HybridStateKind, PrefixKey, PrefixL2Match, PrefixMatch,
+    RadixEvictionPolicy, SparseCheckpointPolicy,
 };
 
 use crate::request::{GenerateRequest, VisionImageInput};
@@ -39,6 +39,14 @@ pub(super) struct AdmittedPrefixPlan {
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
     pub(super) split_checkpoints: Vec<usize>,
+    /// The restored snapshot is a turn end (W26 `PROMPT_SKIP_MARKS=turns`, see [`is_turn_end`]).
+    pub(super) restored_turn_end: bool,
+}
+
+/// A snapshot saved at the end of an earlier prompt (tier Endpoint, or Superseded after a later turn extended it), not a
+/// periodic mark and not a shared beginning (CP-54 F-61-1). Parked (L2) restores are never counted: their tier is not kept.
+pub(super) fn is_turn_end(e: &HybridPrefixEntry) -> bool {
+    e.tier != CheckpointTier::Periodic && !e.is_fork
 }
 
 /// Plans sorted, deduplicated recurrent-state checkpoint offsets strictly inside
@@ -788,6 +796,7 @@ impl ContinuousScheduler {
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
                 split_checkpoints: Vec::new(),
+                restored_turn_end: false,
             });
         }
 
@@ -868,6 +877,7 @@ impl ContinuousScheduler {
                             checkpoint_targets: targets,
                             periodic_checkpoints: periodic,
                             split_checkpoints: splits,
+                            restored_turn_end: false,
                         });
                     }
                     for op in &mut prefetch_ops {
@@ -891,13 +901,16 @@ impl ContinuousScheduler {
             let hit = self.hybrid_cache.as_mut().and_then(|hc| {
                 hc.lookup_longest_prefix_mut(&self.kv_pool, resident)
                     .and_then(|(matched_blocks, entry)| match entry.state {
-                        HybridStateKind::GdnSlot(src_slot) if matched_blocks > 0 => {
-                            Some((matched_blocks, src_slot, resident[matched_blocks - 1]))
-                        }
+                        HybridStateKind::GdnSlot(src_slot) if matched_blocks > 0 => Some((
+                            matched_blocks,
+                            src_slot,
+                            resident[matched_blocks - 1],
+                            is_turn_end(entry),
+                        )),
                         _ => None,
                     })
             });
-            if let Some((matched_blocks, src_slot, boundary_hash)) = hit {
+            if let Some((matched_blocks, src_slot, boundary_hash, turn_end)) = hit {
                 let m =
                     self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, matched_blocks)?;
                 if m.cached_blocks == matched_blocks && m.cached_tokens > 0 {
@@ -920,17 +933,18 @@ impl ContinuousScheduler {
                         checkpoint_targets: targets,
                         periodic_checkpoints: periodic,
                         split_checkpoints: splits,
+                        restored_turn_end: turn_end,
                     });
                 }
                 self.kv_pool.free_sequence(seq_id);
                 let partial_slice = &resident[..m.cached_blocks];
                 if m.cached_blocks > 0
-                    && let Some((shorter_blocks, shorter_slot, shorter_hash)) =
+                    && let Some((shorter_blocks, shorter_slot, shorter_hash, shorter_turn_end)) =
                         self.hybrid_cache.as_mut().and_then(|hc| {
                             hc.lookup_longest_prefix_mut(&self.kv_pool, partial_slice)
                                 .and_then(|(mb, entry)| match entry.state {
                                     HybridStateKind::GdnSlot(s) if mb > 0 => {
-                                        Some((mb, s, resident[mb - 1]))
+                                        Some((mb, s, resident[mb - 1], is_turn_end(entry)))
                                     }
                                     _ => None,
                                 })
@@ -963,6 +977,7 @@ impl ContinuousScheduler {
                             checkpoint_targets: targets,
                             periodic_checkpoints: periodic,
                             split_checkpoints: splits,
+                            restored_turn_end: shorter_turn_end,
                         });
                     }
                     self.kv_pool.free_sequence(seq_id);
@@ -978,6 +993,7 @@ impl ContinuousScheduler {
                 checkpoint_targets: targets,
                 periodic_checkpoints: periodic,
                 split_checkpoints: splits,
+                restored_turn_end: false,
             });
         }
 
@@ -1004,6 +1020,7 @@ impl ContinuousScheduler {
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
                 split_checkpoints: Vec::new(),
+                restored_turn_end: false,
             });
         }
 
@@ -1019,6 +1036,7 @@ impl ContinuousScheduler {
             checkpoint_targets: Vec::new(),
             periodic_checkpoints: Vec::new(),
             split_checkpoints: Vec::new(),
+            restored_turn_end: false,
         })
     }
 

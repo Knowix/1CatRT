@@ -91,6 +91,32 @@ pub fn prompt_row_tail() -> bool {
     })
 }
 
+/// Which periodic snapshot marks may lie inside a cut chunk's guard (`ONECAT_DSV41_PROMPT_SKIP_MARKS`, W26). The scheduler
+/// applies it; the model load refuses a value the parser does not know (`flag_combos::check`, CP-54 F-61-3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptSkipMarks {
+    /// Every checkpoint target guards the skip (switch unset: the behaviour before W26).
+    #[default]
+    Keep,
+    /// Periodic marks of a request that restored a turn end (a snapshot saved at the end of an earlier prompt, not a
+    /// periodic mark and not a shared beginning) do not stop the skip (CP-54 F-61-1).
+    Turns,
+    /// Periodic marks of every request do not stop the skip.
+    All,
+}
+
+/// Unset, empty, `0` or `keep` = [`PromptSkipMarks::Keep`]; `turns`, `all`; anything else is an error.
+pub fn parse_prompt_skip_marks(v: Option<&str>) -> Result<PromptSkipMarks, String> {
+    match v.map(str::trim) {
+        None | Some("" | "0" | "keep") => Ok(PromptSkipMarks::Keep),
+        Some("turns") => Ok(PromptSkipMarks::Turns),
+        Some("all") => Ok(PromptSkipMarks::All),
+        Some(other) => Err(format!(
+            "ONECAT_DSV41_PROMPT_SKIP_MARKS={other:?} is not one of keep, turns, all"
+        )),
+    }
+}
+
 /// Where the first state after chunk `[start, end)` is read: the next checkpoint target or the prompt end. `None` when a
 /// target lies inside the chunk.
 pub fn prompt_state_end(

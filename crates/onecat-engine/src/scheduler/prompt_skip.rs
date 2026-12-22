@@ -23,8 +23,10 @@
 // snapshot mark (`periodic_checkpoints`, every 8,192 rows or more) still ends a chunk where it does today, so the chunk plan
 // and every row count stay those of the switch-off run. It no longer stops the chunks before it from being cut. The cut then
 // raises `exact_from` past the mark, and the D1 save check refuses its snapshot, which would hold stale rings; nothing else
-// reads it. `turns` applies this only to requests that restored a prefix (a new turn of a chat, whose earlier turn already
-// left a restore point at its end); `all` to every request. Split targets (shared beginnings) and the replay end always guard.
+// reads it. `turns` applies this only to requests that restored a turn end: a snapshot saved at the end of an earlier
+// prompt (tier Endpoint or Superseded, not a fork), so a later turn of a chat whose earlier turn left its restore point. A new
+// chat that restores a shared beginning or a periodic mark keeps its marks (CP-54 F-61-1). `all` applies it to every request.
+// Split targets (shared beginnings) and the replay end always guard.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -39,32 +41,11 @@ use onecat_models::PromptSkipHint;
 
 use super::{ActiveSequence, ContinuousScheduler};
 
-/// Which periodic snapshot marks may lie inside a cut chunk's guard (`ONECAT_DSV41_PROMPT_SKIP_MARKS`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PromptSkipMarks {
-    /// Every checkpoint target guards the skip (switch unset: the behaviour before W26).
-    #[default]
-    Keep,
-    /// Periodic marks of a request that restored a prefix (a new turn) do not stop the skip.
-    Turns,
-    /// Periodic marks of every request do not stop the skip.
-    All,
-}
+// The switch and its parser live in onecat-models, whose load refuses an unknown value (CP-54 F-61-3).
+pub use onecat_models::deepseek_v41::{PromptSkipMarks, parse_prompt_skip_marks};
 
-/// Pure parser behind [`prompt_skip_marks_from_env`]: unset, empty, `0` or `keep` = [`PromptSkipMarks::Keep`]; any other
-/// value than `turns` or `all` is an error (the caller logs it and keeps the default).
-pub fn parse_prompt_skip_marks(v: Option<&str>) -> Result<PromptSkipMarks, String> {
-    match v.map(str::trim) {
-        None | Some("" | "0" | "keep") => Ok(PromptSkipMarks::Keep),
-        Some("turns") => Ok(PromptSkipMarks::Turns),
-        Some("all") => Ok(PromptSkipMarks::All),
-        Some(other) => Err(format!(
-            "ONECAT_DSV41_PROMPT_SKIP_MARKS={other:?} is not one of keep, turns, all"
-        )),
-    }
-}
-
-/// `ONECAT_DSV41_PROMPT_SKIP_MARKS`, read once. A malformed value logs an error and keeps the default.
+/// `ONECAT_DSV41_PROMPT_SKIP_MARKS`, read once. An unknown value stops the DeepSeek-V4.1 load (`flag_combos::check`);
+/// here it logs and keeps the default, so another model never sees a changed plan.
 pub(super) fn prompt_skip_marks_from_env() -> PromptSkipMarks {
     static MARKS: OnceLock<PromptSkipMarks> = OnceLock::new();
     *MARKS.get_or_init(|| {
@@ -79,7 +60,7 @@ pub(super) fn prompt_skip_marks_from_env() -> PromptSkipMarks {
                 m
             }
             Err(e) => {
-                tracing::error!("{e}; periodic marks keep guarding the prompt skip");
+                tracing::error!("{e}; periodic marks keep guarding the prompt skip (the model load refuses it)");
                 PromptSkipMarks::Keep
             }
         }
@@ -106,12 +87,13 @@ impl ContinuousScheduler {
         self
     }
 
-    /// Whether the periodic marks of `seq` stop the skip no longer (W26): `turns` = the request restored a prefix.
+    /// Whether the periodic marks of `seq` stop the skip no longer (W26): `turns` = the request restored a turn end
+    /// (CP-54 F-61-1: not a periodic mark, not a shared beginning, not a parked state; `prefix.rs`).
     pub(super) fn prompt_marks_free(&self, seq: &ActiveSequence) -> bool {
         match self.prompt_skip_marks {
             PromptSkipMarks::Keep => false,
             PromptSkipMarks::All => true,
-            PromptSkipMarks::Turns => seq.initial_uncached_tokens < seq.req.prompt_tokens.len(),
+            PromptSkipMarks::Turns => seq.restored_turn_end,
         }
     }
 
