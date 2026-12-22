@@ -99,6 +99,36 @@ fn switch_needs_and_refusals() {
     assert!(spec_multi_for(&d, lean, &WIN, true, 3, env(&[(ENV_SPEC_MULTI, "9")])).is_err());
 }
 
+/// CP-81 F-1: the window minimum must leave a width that fits 8 verify rows for every shared round size.
+#[test]
+fn window_minimum_must_fit_eight_rows() {
+    let lean = Some(SoloMode::Lean);
+    let d = cfg("dspark");
+    let two = env(&[(ENV_SPEC_MULTI, "2")]);
+    let three = env(&[(ENV_SPEC_MULTI, "3")]);
+    for (min_w, ok2, ok3) in [
+        (1, true, true),
+        (2, true, false),
+        (3, true, false),
+        (4, false, false),
+    ] {
+        let w = WindowConfig { min_w, ..WIN };
+        assert_eq!(
+            spec_multi_for(&d, lean, &w, true, 3, &two).is_ok(),
+            ok2,
+            "2 writers, min {min_w}"
+        );
+        let r = spec_multi_for(&d, lean, &w, true, 3, &three);
+        assert_eq!(r.is_ok(), ok3, "3 writers, min {min_w}");
+        if let Err(e) = r {
+            assert!(
+                e.to_string().contains("ONECAT_DSV41_SPEC_WINDOW_MIN"),
+                "{e}"
+            );
+        }
+    }
+}
+
 #[test]
 fn drafting_off_refuses_a_set_switch() {
     let off = cfg("off");

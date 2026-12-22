@@ -116,6 +116,17 @@ pub fn spec_multi_for(
         writers <= max_batch,
         "{ENV_SPEC_MULTI}={writers}: more writers than chat slots (MAX_CONC {max_batch})"
     );
+    // CP-81 F-1: the smallest width the window may pick must fit the 8 verify rows for every shared round size;
+    // without this a round of `writers` chats finds no width and runs the full K graph (10 or 15 rows).
+    ensure!(
+        writers * (window.min_w + 1) <= MULTI_MAX_ROWS,
+        "{ENV_SPEC_MULTI}={writers} with {}={}: a round of {writers} chats would verify {} rows, the limit is \
+         {MULTI_MAX_ROWS} (leave the minimum unset, or at most {})",
+        super::spec_window::ENV_SPEC_WINDOW_MIN,
+        window.min_w,
+        writers * (window.min_w + 1),
+        MULTI_MAX_ROWS / writers - 1
+    );
     let lend = super::spec_lend::parse_spec_lend(get(super::spec_lend::ENV_SPEC_LEND).as_deref())?;
     ensure!(
         lend.is_none(),
