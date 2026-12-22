@@ -68,6 +68,10 @@ void unwrap_mla_topk_mcta_scratch(OnecatStream s, uint32_t** out_hist,
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).
 bool is_nvlink_disabled_by_env() noexcept;
 
+// ONECAT_DSV41_COMP_ROWS8=1 (default off, read once): FP32 compressor products of 5..8 rows use the
+// GEMV kernel of 2..4 rows instead of cuBLAS (kernels/gemm/fp16_rows_route.h).
+bool is_dsv41_comp_rows8_by_env() noexcept;
+
 // RAII device switcher so multi-GPU calls on one host thread never leak device
 // state.
 struct ScopedDevice {
