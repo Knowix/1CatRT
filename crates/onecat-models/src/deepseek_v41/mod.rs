@@ -21,6 +21,7 @@ mod diag_capture;
 mod dspark;
 mod dspark_conf;
 mod dspark_exl3;
+mod dspark_exl3_dev;
 mod dspark_load;
 mod dspark_reserve;
 mod embed_vp;

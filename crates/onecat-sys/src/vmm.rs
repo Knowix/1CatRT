@@ -324,6 +324,25 @@ pub fn with_alloc_redirect<R>(sub: &Arc<SubAlloc>, f: impl FnOnce() -> R) -> Res
     Ok(f())
 }
 
+/// Runs `f` with this thread's redirect (if any) paused: its allocations take ordinary VRAM. For load
+/// temporaries that are freed again: in the region their holes would split the room the kept buffers need.
+pub fn without_alloc_redirect<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<SubAlloc>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let sub = self.0.take();
+            REDIRECT.with(|r| *r.borrow_mut() = sub);
+        }
+    }
+    let _restore = Restore(REDIRECT.with(|r| r.borrow_mut().take()));
+    f()
+}
+
+/// Whether this thread's allocations go to a region now.
+pub fn alloc_redirect_active() -> bool {
+    REDIRECT.with(|r| r.borrow().is_some())
+}
+
 /// The redirected buffer for `nbytes`, or `None` (no redirect on this thread, or it did not fit).
 pub(crate) fn redirect_alloc(sess: &Session, nbytes: usize) -> Result<Option<DeviceBuffer>> {
     let Some(sub) = REDIRECT.with(|r| r.borrow().clone()) else {

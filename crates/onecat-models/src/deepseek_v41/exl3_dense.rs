@@ -118,15 +118,18 @@ pub(super) fn for_each_exl3_dense_job_fp16(
     if plans.is_empty() {
         return Ok(stats);
     }
-    let d_tr = sess.alloc_buffer(max_tr)?;
-    let d_suh = sess.alloc_buffer(max_k * 2)?;
-    let d_svh = sess.alloc_buffer(max_n * 2)?;
-    let d_out = sess.alloc_buffer(max_kn * 2)?;
-    let d_scr = sess.alloc_buffer(max_kn * 4)?;
+    // Temporaries (also each tensor's FP16 copy below) stay out of a W29 drafter region: see
+    // `onecat_ops::without_alloc_redirect`.
+    let temp = |n: usize| onecat_ops::without_alloc_redirect(|| sess.alloc_buffer(n));
+    let d_tr = temp(max_tr)?;
+    let d_suh = temp(max_k * 2)?;
+    let d_svh = temp(max_n * 2)?;
+    let d_out = temp(max_kn * 2)?;
+    let d_scr = temp(max_kn * 4)?;
     let (mut host_tr, mut host_kn, mut host_nk, mut host_keep) =
         (Vec::new(), Vec::<u16>::new(), Vec::new(), Vec::new());
     for (canon, rows, cols, parts) in plans {
-        let buf = sess.alloc_buffer(rows * cols * 2)?;
+        let buf = temp(rows * cols * 2)?;
         for (job, lin, chunks) in parts {
             // Every chunk of a job spans the same covering k blocks.
             let (k0, kc) = (chunks[0].k0(), chunks[0].k());

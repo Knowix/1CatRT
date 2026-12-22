@@ -289,6 +289,20 @@ impl DenseStore {
         let w = match effective_format_head(self.format, prefix, self.quant_indexer, self.head_int8)
         {
             Dsv41DenseFormat::Fp16 | Dsv41DenseFormat::Fp8Official => {
+                // A W29 drafter region keeps the weight: the FP16 copy came from outside it (a temporary).
+                let buf = if onecat_ops::alloc_redirect_active() {
+                    let kept = sess.alloc_buffer(buf.len())?;
+                    ops_mem::memcpy_d2d_async(
+                        DeviceMutPtr::from_buf(&kept),
+                        DevicePtr::from_buf(&buf),
+                        buf.len(),
+                        stream,
+                    )?;
+                    ops_mem::stream_sync(stream)?;
+                    kept
+                } else {
+                    buf
+                };
                 let w = LinearWeight::Fp16 {
                     weight: DevicePtr::from_buf(&buf),
                     n,
@@ -405,7 +419,10 @@ impl DenseStore {
         let need = rows * cols;
         if self.scratch.as_ref().is_none_or(|s| s.len() < need) {
             self.scratch = None;
-            self.scratch = Some(sess.alloc_buffer(need)?);
+            // A temporary: outside a W29 drafter region (`onecat_ops::without_alloc_redirect`).
+            self.scratch = Some(onecat_ops::without_alloc_redirect(|| {
+                sess.alloc_buffer(need)
+            })?);
         }
         let Some(scratch) = self.scratch.as_ref() else {
             bail!("FP8-QPN8 prepack scratch missing [{rows}, {cols}]");
@@ -473,6 +490,12 @@ impl DenseStore {
     }
 
     /// Frees the FP8 prepack scratch and logs a summary (call after the last `insert_fp16`).
+    /// The device buffers the store holds (tests).
+    #[cfg(test)]
+    pub(crate) fn owned_buffers(&self) -> impl Iterator<Item = &DeviceBuffer> {
+        self.owned.iter()
+    }
+
     pub fn finish(&mut self, rank: usize) {
         self.scratch = None;
         if !self.weights.is_empty() {

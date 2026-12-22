@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::deepseek_v41::types::DSPARK_RING_LEN;
+use onecat_exl3::mtp::plan_mtp_rank;
+use onecat_exl3::mtp_raw::read_raw_job;
 
 fn commit(phys: &[i32], acc: &[i32], base: &[i32], k1: usize) -> SpecCommit {
     SpecCommit {

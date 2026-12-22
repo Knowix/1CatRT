@@ -256,9 +256,11 @@ fn start(keep_s: Option<u64>, sync_in_round: bool) -> Engine {
                 vec![1, 2, 4],
                 vec![1],
                 K,
-                GraphKvLimits {
-                    short: 16_384,
-                    long: 262_144,
+                {
+                    // Builds on stack-fast17 too (more fields there; `From` fills them as `new` does).
+                    let mut l = GraphKvLimits::from(16_384);
+                    l.long = 262_144;
+                    l
                 },
                 None,
             );

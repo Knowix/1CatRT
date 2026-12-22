@@ -20,16 +20,11 @@
 //   sync          ctx commit of rows 0..=accepted per sequence; every other row gets slot -1 (skipped)
 //                 so the ring never holds a rejected position.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, ensure};
-use onecat_exl3::expert_pack::RankSlice;
-use onecat_exl3::mtp::{
-    MTP_EXPERTS, MTP_LAYERS, MainProjSplit, collect_mtp_linears, plan_mtp_rank,
-};
-use onecat_exl3::mtp_raw::read_raw_job;
-use onecat_exl3::plan::ExpertSplit;
+use anyhow::{Result, anyhow, ensure};
+use onecat_exl3::mtp::{MTP_EXPERTS, MTP_LAYERS, MainProjSplit};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
@@ -42,16 +37,15 @@ use crate::blocks::require_comm;
 use crate::{ForwardOutcome, MtpRoundInput, StepInput};
 
 use super::DeepseekV41Rank;
-use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
+use super::dense_fmt::{DenseStore, Dsv41DenseFormat};
+use super::dspark_exl3_dev::dspark_exl3_device_load;
 use super::dspark_load::DsparkWeights;
-use super::exl3_dense::for_each_exl3_dense_job_fp16;
-use super::moe_exl3::load_exl3_experts_prefixed;
 use super::spec::{SpecCommit, SpecMode};
 use super::types::{
     DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_NUM_EXPERTS,
     DSPARK_NUM_LAYERS, DsparkLayer, MhcWeights, MoeWeights, linear_forward_fast,
 };
-use super::vram_fit::{MARKOV_EMBED, MarkovHost, markov_host_on};
+use super::vram_fit::{MARKOV_EMBED, markov_host_on};
 
 /// Raw (converted) tensors of drafter layer `l`, canonical names.
 pub(super) fn dspark_layer_raw_names(l: usize) -> Vec<String> {
@@ -176,66 +170,28 @@ impl DeepseekV41Rank {
         );
         let stream = sess.compute_stream();
         let (tp, rank) = (self.tp_size.max(1), self.rank % self.tp_size.max(1));
-        let st = onecat_exl3::dsv41::open_dsv41_text(Path::new(&dir))?;
-        let split = if tp > 1 {
-            MainProjSplit::Col
-        } else {
-            MainProjSplit::Replicated
-        };
-        let plan = plan_mtp_rank(&st, tp, rank, split).context("DSpark EXL3 load plan")?;
-        let lins = collect_mtp_linears(&st)?;
-        let (want_raw, want_dense) = dspark_expected_names();
-        let got_raw: BTreeSet<String> = plan.raw_jobs.iter().map(|j| j.canonical.clone()).collect();
-        let got_dense: BTreeSet<String> = plan
-            .dense_jobs
-            .iter()
-            .map(|j| j.canonical.clone())
-            .collect();
-        ensure!(
-            got_raw == want_raw && got_dense == want_dense,
-            "DSpark EXL3: plan names differ from the loader's ({} raw / {} dense planned)",
-            got_raw.len(),
-            got_dense.len()
-        );
-
-        // Dense: one FP16 tensor at a time into the drafter's own store (target's format).
-        let mut dense = DenseStore::new(Dsv41DenseFormat::from_env()?, DSV41_WO_A_GROUP_ROWS);
-        for_each_exl3_dense_job_fp16(
+        let ld = dspark_exl3_device_load(
             sess,
-            &st,
-            &lins,
-            &plan.dense_jobs,
-            rank,
+            Path::new(&dir),
+            (tp, rank),
+            Dsv41DenseFormat::from_env()?,
+            markov_host_on()?,
             stream,
-            |_| false,
-            |prefix, rows, cols, buf| dense.insert_fp16(sess, prefix, rows, cols, buf, stream),
         )?;
-        dense.finish(rank);
+        let (plan, split, dense, raw, raw_bufs, markov_host) = (
+            ld.plan,
+            ld.split,
+            ld.dense,
+            ld.raw,
+            ld.raw_bufs,
+            ld.markov_host,
+        );
         let lin = |name: &str| {
             dense
                 .get(name)
                 .copied()
                 .ok_or_else(|| anyhow!("DSpark EXL3: dense '{name}' not loaded"))
         };
-
-        // Raw: host conversion, one upload per tensor.
-        let markov_on_host = markov_host_on()?;
-        let mut markov_host = None;
-        let mut raw_bufs = Vec::with_capacity(plan.raw_jobs.len());
-        let mut raw: BTreeMap<String, DevicePtr> = BTreeMap::new();
-        for job in &plan.raw_jobs {
-            let bytes = read_raw_job(&st, job)?;
-            if markov_on_host && job.canonical == MARKOV_EMBED {
-                markov_host = Some(MarkovHost::new(sess, &bytes, stream)?);
-                raw.insert(job.canonical.clone(), DevicePtr::null());
-                continue;
-            }
-            let buf = sess.alloc_buffer(bytes.len())?;
-            buf.copy_from_host_slice(&bytes, stream)?;
-            ops_mem::stream_sync(stream)?; // `bytes` is pageable
-            raw.insert(job.canonical.clone(), DevicePtr::from_buf(&buf));
-            raw_bufs.push(buf);
-        }
         let get = |name: &str| {
             raw.get(name)
                 .copied()
@@ -269,26 +225,8 @@ impl DeepseekV41Rank {
         );
 
         let mut layers = Vec::with_capacity(MTP_LAYERS);
-        for l in 0..MTP_LAYERS {
+        for (l, exl3) in ld.experts.into_iter().enumerate() {
             let lp = format!("layers.{l}");
-            let exl3 = load_exl3_experts_prefixed(
-                sess,
-                &st,
-                &lins,
-                &format!("mtp.{l}"),
-                l,
-                MTP_EXPERTS,
-                RankSlice {
-                    tp,
-                    rank,
-                    split: ExpertSplit::ExpertParallel,
-                },
-                stream,
-            )?;
-            ensure!(
-                exl3.tables.local_experts == plan.local_experts[l],
-                "DSpark EXL3 layer {l}: expert placement differs from the plan"
-            );
             layers.push(DsparkLayer {
                 attn_norm: get(&format!("{lp}.attn_norm.weight"))?,
                 ffn_norm: get(&format!("{lp}.ffn_norm.weight"))?,

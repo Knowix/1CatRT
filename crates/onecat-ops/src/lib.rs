@@ -35,7 +35,10 @@ pub use runtime::{
     peak_device_buffer_bytes, probe_all_devices, query_backend_info,
     reset_peak_device_buffer_bytes, stream_sync, stream_wait_event, verify_abi_version,
 };
-pub use runtime::{SubAlloc, VmmChunk, VmmRange, vmm_granularity, with_alloc_redirect};
+pub use runtime::{
+    SubAlloc, VmmChunk, VmmRange, alloc_redirect_active, vmm_granularity, with_alloc_redirect,
+    without_alloc_redirect,
+};
 
 /// Configures `CUDA_MODULE_LOADING=EAGER` once before the first CUDA driver/runtime call when
 /// the caller did not already specify `CUDA_MODULE_LOADING`.
