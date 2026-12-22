@@ -328,6 +328,8 @@ pub(super) struct StepBudgetController {
     seconds_per_token: Option<f64>,
     cost_from_full_step: bool,
     decode_due: bool,
+    /// Switch B (`prefill_order.rs`): decode time owed to the writing chats, 0 percent = off.
+    pub(super) share: super::prefill_order::DecodeShare,
     ordinary_due: bool,
     pp_stages: usize,
     burst_phase: BurstPhase,
@@ -349,6 +351,7 @@ impl Default for StepBudgetController {
             seconds_per_token: None,
             cost_from_full_step: false,
             decode_due: false,
+            share: super::prefill_order::DecodeShare::default(),
             ordinary_due: false,
             pp_stages: 0,
             burst_phase: BurstPhase::DecodeCoalescing,
@@ -397,6 +400,7 @@ impl StepBudgetController {
 
     pub(super) fn reset_turns(&mut self) {
         self.decode_due = false;
+        self.share.clear();
         self.ordinary_due = false;
         self.burst_phase = BurstPhase::DecodeCoalescing;
         self.pp_tail_hold_steps = 0;
@@ -412,6 +416,7 @@ impl StepBudgetController {
 
     pub(super) fn clear_prefill_turn(&mut self) {
         self.decode_due = false;
+        self.share.clear();
         self.burst_phase = BurstPhase::DecodeCoalescing;
     }
 
@@ -432,6 +437,7 @@ impl StepBudgetController {
 
     #[inline]
     pub(super) fn observe_step_timing(&mut self, is_decode: bool, step_us: u64) {
+        self.share.observe(is_decode, step_us);
         if is_decode {
             self.decode_time_us = self.decode_time_us.saturating_add(step_us);
         } else {
@@ -510,7 +516,7 @@ impl StepBudgetController {
             self.decode_due = coalesce;
             return coalesce;
         }
-        std::mem::take(&mut self.decode_due)
+        std::mem::take(&mut self.decode_due) || self.share.owed()
     }
 
     fn should_coalesce_in_decode_pp(
