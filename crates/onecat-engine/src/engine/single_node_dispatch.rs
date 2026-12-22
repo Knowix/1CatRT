@@ -7,7 +7,9 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use onecat_models::{CANCEL_PACER_MIN_TOKENS, MtpSyncInput, SpecGpuTiming, StepCancelGate};
+use onecat_models::{
+    CANCEL_PACER_MIN_TOKENS, GraphKvLimits, MtpSyncInput, SpecGpuTiming, StepCancelGate,
+};
 #[cfg(test)]
 use tokenizers::Tokenizer;
 use tracing::error;
@@ -43,7 +45,7 @@ pub(super) struct LookaheadCtx<'a> {
     pub(super) shared: &'a SharedState,
     pub(super) seq_generated: &'a HashMap<u64, usize>,
     /// `(graph_max_kv_len, mtp_steps, control_pending)`
-    pub(super) limits: (i32, usize, bool),
+    pub(super) limits: (GraphKvLimits, usize, bool),
 }
 
 pub(super) fn broadcast_cmd(
@@ -79,7 +81,7 @@ pub(super) fn plan_lookahead(
         || !scheduled.save_gdn_copies.is_empty()
         || !scheduled.hicache_evict_ops.is_empty()
         || !scheduled.hicache_prefetch_ops.is_empty()
-        || scheduled.input.max_kv_len + 1 > graph_max_kv_len
+        || scheduled.input.max_kv_len + 1 > graph_max_kv_len.limit_of(bucket)
         || ctx.scheduler.running_count() != scheduled.seqs.len()
         || ctx.scheduler.waiting_count() > 0
         || ctx.scheduler.has_active_lane_jobs()
@@ -250,15 +252,6 @@ pub(super) fn recv_rank0_tokens_with_adoption(
     }
 }
 
-fn pick_bucket(buckets: &[usize], num_seqs: i32, kv_len: i32, max_kv: i32) -> Option<usize> {
-    (kv_len <= max_kv).then(|| {
-        buckets
-            .iter()
-            .copied()
-            .find(|&cap| cap >= num_seqs as usize)
-    })?
-}
-
 pub(super) struct DispatchOpts {
     pub(super) use_restricted_stream: bool,
     pub(super) prev_sync: Option<Arc<MtpSyncInput>>,
@@ -304,7 +297,7 @@ pub(super) fn dispatch_work(
             debug_assert!(opts.prev_sync.is_none());
             let inp = &scheduled.input;
             let graph_bucket = if inp.is_pure_decode && inp.lora_adapter_ids.is_empty() {
-                pick_bucket(graph_buckets, inp.num_seqs, inp.max_kv_len, max_kv)
+                max_kv.pick(graph_buckets, inp.num_seqs, inp.max_kv_len)
             } else {
                 None
             };
@@ -357,6 +350,7 @@ pub(super) fn dispatch_work(
                 hicache_evict_ops: scheduled.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled.hicache_prefetch_ops.clone(),
                 ngram_prefix_seeds: scheduled.ngram_prefix_seeds.clone(),
+                prompt_lookahead: scheduled.prompt_lookahead.clone(),
                 token_masks,
                 use_restricted_stream,
                 cancel_gate,
@@ -382,11 +376,11 @@ pub(super) fn dispatch_work(
             })
         }
         ScheduledWork::MtpRound(mut scheduled_mtp) => {
-            let mtp_bucket = pick_bucket(
+            // MTP rounds above the first limit run eager unless the runner has long verify graphs (W27 SPEC_LONG).
+            let mtp_bucket = max_kv.pick_mtp(
                 mtp_graph_buckets,
                 scheduled_mtp.round.num_seqs,
                 scheduled_mtp.round.max_kv_len,
-                max_kv,
             );
             // Move worker-only Vecs (especially 32 KiB-512 KiB `block_table` at 128K-256K ctx)
             // directly into `MtpRoundDispatch` with zero heap clone while keeping coordinator-side
