@@ -441,9 +441,7 @@ pub trait ModelRunner: Send {
         None
     }
 
-    /// Moves the drafter's memory to `to` (all ranks at the same safe point, nothing in flight); at a lend-back
-    /// first copies the KV blocks `moves` (`(from, to)` ids: cached history the scheduler moved out of the lent
-    /// range). Answers the loan as it stands after the move. Only runners whose [`Self::drafter_loan`] is `Some`.
+    /// Moves the drafter's memory to `to` at one safe point; a lend-back first copies the KV blocks `moves` (src, dst).
     fn set_drafter_loan(
         &mut self,
         _sess: &Session,
