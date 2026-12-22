@@ -773,6 +773,10 @@ mod lookahead_tests;
 mod lifecycle_tests;
 
 #[cfg(test)]
+#[path = "drafter_loan_loop_tests.rs"]
+mod drafter_loan_loop_tests;
+
+#[cfg(test)]
 #[path = "single_node_lane_stats_tests.rs"]
 mod lane_stats_tests;
 

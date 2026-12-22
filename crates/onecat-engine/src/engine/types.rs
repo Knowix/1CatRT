@@ -287,8 +287,9 @@ pub(super) enum WorkerCmd {
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
-    /// W29: move the drafter's memory to `to` as hand-over `epoch` (engine/drafter_loan.rs).
-    DrafterLoan(u64, onecat_models::LoanTo),
+    /// W29: move the drafter's memory to `to` as hand-over `epoch`, after copying the KV block moves `(from, to)`
+    /// (lend-back only; engine/drafter_loan.rs).
+    DrafterLoan(u64, onecat_models::LoanTo, Arc<Vec<(i32, i32)>>),
     Sleep,
     Wake,
     Shutdown,

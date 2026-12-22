@@ -150,7 +150,7 @@ fn ranks(
             let mut seen = 0;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    WorkerCmd::DrafterLoan(epoch, to) => {
+                    WorkerCmd::DrafterLoan(epoch, to, _moves) => {
                         seen += 1;
                         if done_tx.send(answer(rank, epoch, to)).is_err() {
                             break;

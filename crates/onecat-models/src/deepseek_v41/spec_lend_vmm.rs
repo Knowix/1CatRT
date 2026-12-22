@@ -8,16 +8,20 @@
 // every drafter weight while it loaded (`LoanTo::Drafter`). No address ever changes, so the CUDA graphs captured
 // over the KV tensors or the drafter stay valid; nothing is freed until the runner drops.
 //
-// Hand-over (all ranks at the same safe point, nothing in flight; the engine checks the answers):
+// Hand-over (all ranks at the same safe point, nothing in flight; the engine checks the answers), `hand_over_steps`:
 //   to Pool:    device sync, unmap from the region, map behind the KV tensors, zero them, sync.
-//   to Drafter: device sync, unmap from the KV tensors, map into the region, copy the host image back, sync.
+//   to Drafter: device sync, copy the scheduler's moves (cached history in the lent range -> free ids below it)
+//               and sync, unmap from the KV tensors, map into the region, copy the host image back, sync.
 // While the pool holds the chunks the runner refuses draft rounds and writes no drafter context.
 
 use std::sync::Arc;
 
 use anyhow::{Result, bail, ensure};
+use onecat_ops::mem as ops_mem;
+use onecat_ops::mla as ops_mla;
 use onecat_ops::{
-    DeviceBuffer, OnecatStream, PinnedBuf, Session, SubAlloc, VmmChunk, VmmRange, vmm_granularity,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, PinnedBuf, Session, SubAlloc, VmmChunk,
+    VmmRange, vmm_granularity,
 };
 use tracing::{info, warn};
 
@@ -83,6 +87,88 @@ struct Movable {
     chunk: VmmChunk,
 }
 
+/// Block moves copied per kernel batch at a lend-back (two pinned + two device lists of i32, 64 KiB per rank).
+pub const LEND_MOVE_BATCH: usize = 8192;
+
+/// Where one movable chunk is mapped. The teardown unmaps exactly this (CP-73 F-h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Home {
+    /// Behind the drafter region.
+    Region,
+    /// Behind its KV tensor.
+    Kv,
+    /// Nowhere (between an unmap and a map, or after a failed call).
+    Unmapped,
+}
+
+/// The device side of one hand-over. `LendState::set` drives the CUDA one; the tests drive a stand-in that faults
+/// the way the card would (`spec_lend_steps_tests.rs`).
+pub(super) trait HandOverDev {
+    /// Waits for every stream of the device.
+    fn sync(&mut self) -> Result<()>;
+    /// Unmaps movable chunk `m` from `from` (`Region` or `Kv`).
+    fn unmap(&mut self, m: usize, from: Home) -> Result<()>;
+    /// Maps movable chunk `m` behind `to` (`Region` or `Kv`).
+    fn map(&mut self, m: usize, to: Home) -> Result<()>;
+    /// Zeroes the movable part of every KV tensor (all chunks behind the KV).
+    fn zero_kv_tail(&mut self) -> Result<()>;
+    /// Copies the drafter's host image back into the region (all chunks behind the region).
+    fn restore_drafter(&mut self) -> Result<()>;
+    /// Copies KV block `src` to block `dst` in every KV tensor, for each move (queued on the device).
+    fn copy_blocks(&mut self, moves: &[(i32, i32)]) -> Result<()>;
+}
+
+/// The steps of one hand-over to `to` over the movable chunks whose places are `home` (kept exact after every
+/// call, also when one fails). `moves` only at a lend-back (to the drafter).
+pub(super) fn hand_over_steps(
+    dev: &mut impl HandOverDev,
+    home: &mut [Home],
+    to: LoanTo,
+    moves: &[(i32, i32)],
+) -> Result<()> {
+    let (from_h, to_h) = match to {
+        LoanTo::Pool => (Home::Region, Home::Kv),
+        LoanTo::Drafter => (Home::Kv, Home::Region),
+    };
+    ensure!(
+        home.iter().all(|&h| h == from_h),
+        "drafter loan: hand-over to {to:?} with chunks not all behind {from_h:?}"
+    );
+    ensure!(
+        to == LoanTo::Drafter || moves.is_empty(),
+        "drafter loan: block moves at a take-back"
+    );
+    // The last step's kernels may still run: nothing may read or write a chunk while it moves.
+    dev.sync()?;
+    if !moves.is_empty() {
+        // History in the lent range goes down while the tail is still the KV's, and is done before the unmap.
+        dev.copy_blocks(moves)?;
+        dev.sync()?;
+    }
+    for (m, h) in home.iter_mut().enumerate() {
+        dev.unmap(m, from_h)?;
+        *h = Home::Unmapped;
+    }
+    for (m, h) in home.iter_mut().enumerate() {
+        dev.map(m, to_h)?;
+        *h = to_h;
+    }
+    match to {
+        // Drafter bytes read as INT8 KV and FP32 scales could be NaN/Inf; a fresh pool is zeroed too.
+        LoanTo::Pool => dev.zero_kv_tail()?,
+        LoanTo::Drafter => dev.restore_drafter()?,
+    }
+    dev.sync()
+}
+
+/// Pinned + device lists of one move batch.
+struct MoveLists {
+    h_src: PinnedBuf<i32>,
+    h_dst: PinnedBuf<i32>,
+    d_src: DeviceBuffer,
+    d_dst: DeviceBuffer,
+}
+
 /// One rank's loan: the KV ranges, their chunks, the drafter region and its host image.
 pub(super) struct LendState {
     mode: LendMode,
@@ -91,11 +177,143 @@ pub(super) struct LendState {
     /// (tensor, offset, chunk): always mapped behind the KV tensor.
     fixed: Vec<(usize, usize, VmmChunk)>,
     movable: Vec<Movable>,
+    /// Where each movable chunk is mapped now.
+    home: Vec<Home>,
     region: Arc<VmmRange>,
     sub: Arc<SubAlloc>,
     image: Option<PinnedBuf<u8>>,
+    lists: MoveLists,
     to: LoanTo,
     epoch: u64,
+}
+
+/// The CUDA side of `HandOverDev` for one rank.
+struct VmmDev<'a> {
+    sess: &'a Session,
+    stream: OnecatStream,
+    plan: &'a LendPlan,
+    kv: &'a [Arc<VmmRange>],
+    movable: &'a [Movable],
+    region: &'a Arc<VmmRange>,
+    image: Option<&'a PinnedBuf<u8>>,
+    lists: &'a mut MoveLists,
+}
+
+impl HandOverDev for VmmDev<'_> {
+    fn sync(&mut self) -> Result<()> {
+        self.sess.sync()?;
+        Ok(())
+    }
+
+    fn unmap(&mut self, m: usize, from: Home) -> Result<()> {
+        let c = &self.movable[m];
+        let gran = self.plan.gran;
+        match from {
+            Home::Region => self.region.unmap(c.region_off, gran)?,
+            Home::Kv => self.kv[c.tensor].unmap(c.kv_off, gran)?,
+            Home::Unmapped => bail!("drafter loan: unmap of chunk {m} from nowhere"),
+        }
+        Ok(())
+    }
+
+    fn map(&mut self, m: usize, to: Home) -> Result<()> {
+        let c = &self.movable[m];
+        match to {
+            Home::Region => self.region.map(c.region_off, &c.chunk)?,
+            Home::Kv => self.kv[c.tensor].map(c.kv_off, &c.chunk)?,
+            Home::Unmapped => bail!("drafter loan: map of chunk {m} to nowhere"),
+        }
+        Ok(())
+    }
+
+    fn zero_kv_tail(&mut self) -> Result<()> {
+        for (t, range) in self.plan.tensors.iter().zip(self.kv) {
+            if t.movable > 0 {
+                DeviceBuffer::vmm_view(self.sess, range, t.head_end, t.movable * self.plan.gran)?
+                    .memset(0, self.stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_drafter(&mut self) -> Result<()> {
+        let Some(image) = self.image else {
+            bail!("drafter loan: no host image of the drafter");
+        };
+        DeviceBuffer::vmm_view(self.sess, self.region, 0, image.len())?
+            .copy_from_host_slice(image.as_slice(), self.stream)?;
+        Ok(())
+    }
+
+    fn copy_blocks(&mut self, moves: &[(i32, i32)]) -> Result<()> {
+        check_moves(self.plan, moves)?;
+        let total = self.plan.pool_blocks + 1;
+        let views = self
+            .plan
+            .tensors
+            .iter()
+            .zip(self.kv)
+            .map(|(t, r)| {
+                Ok((
+                    DeviceBuffer::vmm_view(self.sess, r, 0, total * t.block_bytes)?,
+                    t.block_bytes,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let dummy = self.plan.pool_blocks as i32;
+        for batch in moves.chunks(LEND_MOVE_BATCH) {
+            let n = batch.len();
+            let l = &mut *self.lists;
+            for (i, &(s, d)) in batch.iter().enumerate() {
+                l.h_src[i] = s;
+                l.h_dst[i] = d;
+            }
+            l.d_src.copy_from_host_slice(&l.h_src[..n], self.stream)?;
+            l.d_dst.copy_from_host_slice(&l.h_dst[..n], self.stream)?;
+            for (view, bytes) in &views {
+                ops_mla::kv_block_copy_bytes(
+                    &ops_mla::KvBlockCopyBytesArgs {
+                        cache_bytes: DeviceMutPtr::from_buf(view),
+                        src_vblocks: DevicePtr::from_buf(&l.d_src),
+                        dst_vblocks: DevicePtr::from_buf(&l.d_dst),
+                        num_pairs: n as i32,
+                        bytes_per_block: i32::try_from(*bytes)?,
+                        dcp_size: 1,
+                        dcp_rank: 0,
+                        virtual_dummy_block: dummy,
+                        phys_dummy_block: dummy,
+                    },
+                    self.stream,
+                )?;
+            }
+            // The pinned lists are refilled for the next batch only after this one ran.
+            ops_mem::stream_sync(self.stream)?;
+        }
+        Ok(())
+    }
+}
+
+/// A move reads a block of the pool (below the dummy) and writes a block below the lent range; no block is written
+/// twice or both read and written.
+pub(super) fn check_moves(plan: &LendPlan, moves: &[(i32, i32)]) -> Result<()> {
+    let (lo, pool) = (plan.lent_lo(), plan.pool_blocks);
+    let mut dst = std::collections::HashSet::with_capacity(moves.len());
+    let mut src = std::collections::HashSet::with_capacity(moves.len());
+    for &(s, d) in moves {
+        ensure!(
+            s >= 0 && (s as usize) < pool && d >= 0 && (d as usize) < lo,
+            "drafter loan: move {s} -> {d} outside the pool or into the lent range (lent from {lo}, pool {pool})"
+        );
+        ensure!(
+            dst.insert(d) && src.insert(s),
+            "drafter loan: block {s} or {d} moved twice"
+        );
+    }
+    ensure!(
+        moves.iter().all(|(_, d)| !src.contains(d)),
+        "drafter loan: a move writes a block another move reads"
+    );
+    Ok(())
 }
 
 /// The KV tensors of `pool_blocks` usable blocks (+1 dummy): plain zeroed buffers when `lend` is `None`
@@ -186,6 +404,13 @@ pub(super) fn alloc_kv(
         gran,
         "DSV41 drafter loan: KV on VMM ranges, tail chunks behind the drafter (ONECAT_DSV41_SPEC_LEND)"
     );
+    let lists = MoveLists {
+        h_src: PinnedBuf::zeroed(LEND_MOVE_BATCH)?,
+        h_dst: PinnedBuf::zeroed(LEND_MOVE_BATCH)?,
+        d_src: sess.alloc_zeroed(LEND_MOVE_BATCH * 4, stream)?,
+        d_dst: sess.alloc_zeroed(LEND_MOVE_BATCH * 4, stream)?,
+    };
+    let home = vec![Home::Region; movable.len()];
     Ok((
         kv,
         Some(LendState {
@@ -194,9 +419,11 @@ pub(super) fn alloc_kv(
             kv: ranges,
             fixed,
             movable,
+            home,
             region,
             sub,
             image: None,
+            lists,
             to: LoanTo::Drafter,
             epoch: 0,
         }),
@@ -255,8 +482,15 @@ impl LendState {
         }
     }
 
-    /// Moves the movable chunks to `to` as hand-over `epoch` (must be the next one).
-    pub(super) fn set(&mut self, sess: &Session, epoch: u64, to: LoanTo) -> Result<DrafterLoan> {
+    /// Moves the movable chunks to `to` as hand-over `epoch` (must be the next one); at a lend-back first copies
+    /// `moves` (cached history in the lent range -> free ids below it, decided by the scheduler).
+    pub(super) fn set(
+        &mut self,
+        sess: &Session,
+        epoch: u64,
+        to: LoanTo,
+        moves: &[(i32, i32)],
+    ) -> Result<DrafterLoan> {
         ensure!(
             epoch == self.epoch + 1,
             "drafter loan: hand-over {epoch} after {}",
@@ -265,39 +499,17 @@ impl LendState {
         if to == self.to {
             bail!("drafter loan: hand-over {epoch} to {to:?}, already there");
         }
-        let gran = self.plan.gran;
-        let stream = sess.compute_stream();
-        sess.sync()?;
-        match to {
-            LoanTo::Pool => {
-                for m in &self.movable {
-                    self.region.unmap(m.region_off, gran)?;
-                }
-                for m in &self.movable {
-                    self.kv[m.tensor].map(m.kv_off, &m.chunk)?;
-                }
-                for (t, range) in self.plan.tensors.iter().zip(&self.kv) {
-                    if t.movable > 0 {
-                        DeviceBuffer::vmm_view(sess, range, t.head_end, t.movable * gran)?
-                            .memset(0, stream)?;
-                    }
-                }
-            }
-            LoanTo::Drafter => {
-                let Some(image) = self.image.as_ref() else {
-                    bail!("drafter loan: no host image of the drafter");
-                };
-                for m in &self.movable {
-                    self.kv[m.tensor].unmap(m.kv_off, gran)?;
-                }
-                for m in &self.movable {
-                    self.region.map(m.region_off, &m.chunk)?;
-                }
-                DeviceBuffer::vmm_view(sess, &self.region, 0, image.len())?
-                    .copy_from_host_slice(image.as_slice(), stream)?;
-            }
-        }
-        sess.sync()?;
+        let mut dev = VmmDev {
+            sess,
+            stream: sess.compute_stream(),
+            plan: &self.plan,
+            kv: &self.kv,
+            movable: &self.movable,
+            region: &self.region,
+            image: self.image.as_ref(),
+            lists: &mut self.lists,
+        };
+        hand_over_steps(&mut dev, &mut self.home, to, moves)?;
         self.to = to;
         self.epoch = epoch;
         Ok(self.loan())
@@ -306,16 +518,28 @@ impl LendState {
 
 impl Drop for LendState {
     fn drop(&mut self) {
-        // The runner drops after its streams are idle. Unmap before the ranges are given back.
+        // The runner drops after its streams are idle. Unmap what is mapped (also after a failed hand-over,
+        // CP-73 F-h); a range that cannot be cleared is never given back (its address space leaks with the process).
         let gran = self.plan.gran;
-        for m in &self.movable {
-            let _ = match self.to {
-                LoanTo::Drafter => self.region.unmap(m.region_off, gran),
-                LoanTo::Pool => self.kv[m.tensor].unmap(m.kv_off, gran),
+        let mut stuck = false;
+        for (m, h) in self.movable.iter().zip(&self.home) {
+            let r = match h {
+                Home::Region => self.region.unmap(m.region_off, gran),
+                Home::Kv => self.kv[m.tensor].unmap(m.kv_off, gran),
+                Home::Unmapped => Ok(()),
             };
+            stuck |= r.is_err();
         }
         for (t, off, c) in &self.fixed {
-            let _ = self.kv[*t].unmap(*off, c.bytes());
+            stuck |= self.kv[*t].unmap(*off, c.bytes()).is_err();
+        }
+        if stuck {
+            warn!(
+                "DSV41 drafter loan: a chunk could not be unmapped at teardown; its ranges stay reserved"
+            );
+            for r in self.kv.iter().chain(std::iter::once(&self.region)) {
+                std::mem::forget(Arc::clone(r));
+            }
         }
     }
 }
@@ -329,3 +553,7 @@ impl super::DeepseekV41Rank {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "spec_lend_steps_tests.rs"]
+mod steps_tests;

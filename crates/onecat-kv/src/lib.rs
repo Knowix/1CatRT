@@ -16,7 +16,7 @@ pub mod unified_radix;
 pub use unified_radix as radix_cache;
 
 pub use block_pool::{PagedKvPool, PrefixMatch};
-pub use block_pool_loan::{LoanAgeClock, PoolLoanState};
+pub use block_pool_loan::{LendCheck, LoanAgeClock, PoolLoanState};
 pub use hicache::{
     DEFAULT_HICACHE_MAX_BYTES, HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCacheMetrics,
     HiCachePrefetchOp, L2HostHiCache, PrefixL2Match,

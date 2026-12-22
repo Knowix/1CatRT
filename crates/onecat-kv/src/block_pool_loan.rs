@@ -119,6 +119,17 @@ impl PagedKvPool {
         Some(id)
     }
 
+    /// Whether `pop_free_unhashed(shard)` has an id: the shard list, then (loan in `Pool`) the free lent ids. With
+    /// the loan off this is the old "shard list not empty" test (CP-73 F-g: an evicted lent id goes to the lent
+    /// list, so the old test kept evicting past it).
+    pub(crate) fn shard_or_lent_free(&self, shard: usize) -> bool {
+        !self.free_unhashed_shards[shard].is_empty()
+            || self
+                .loan
+                .as_ref()
+                .is_some_and(|l| l.state == PoolLoanState::Pool && !l.tail_free.is_empty())
+    }
+
     /// Lends the top `lent_blocks` ids to the drafter. Only on a fresh pool without DCP shards.
     pub fn loan_enable(&mut self, lent_blocks: usize) -> Result<()> {
         ensure!(self.loan.is_none(), "W29 loan: already enabled");
@@ -126,6 +137,11 @@ impl PagedKvPool {
             self.dcp_size == 1,
             "W29 loan: needs one DCP shard (got {})",
             self.dcp_size
+        );
+        ensure!(
+            self.hicache.is_none(),
+            "W29 loan: refused with the host cache or chat parking on (a queued card-to-host copy could read a \
+             lent block; CP-73 F-a)"
         );
         ensure!(
             lent_blocks > 0 && lent_blocks < self.num_blocks,
@@ -239,18 +255,95 @@ impl PagedKvPool {
         }
     }
 
-    /// Whether the least recently used evictable leaf exists and is older than `keep`.
-    fn lru_leaf_is_old(&self, now: Instant, keep: Option<Duration>) -> bool {
-        let Some(l) = self.loan.as_ref() else {
-            return false;
-        };
-        self.radix
-            .evictable_leaves
-            .first()
-            .is_some_and(|&(_, tick, _)| l.clock.older_than(tick, now, keep))
+    /// Whether the radix access `tick` lies `keep` or more in the past (`keep` `None`: never).
+    fn loan_is_old(&self, tick: u64, now: Instant, keep: Option<Duration>) -> bool {
+        self.loan
+            .as_ref()
+            .is_some_and(|l| l.clock.older_than(tick, now, keep))
     }
 
-    /// Evicts least recently used cached blocks while they are older than `keep`, at most `max_blocks`.
+    /// Cached history older than `keep` that eviction can free, as `(blocks below the lent range, blocks in it)`.
+    ///
+    /// A node counts when it is unpinned, its last access is older than `keep`, and every node below it counts
+    /// too: then repeated leaf eviction frees all of it. Every turn of a multi-turn chat is one node of a chain;
+    /// all of them count once the chat is old (CP-73 F-i: the first head counted the last node of each chain only).
+    pub fn loan_old_history(&self, now: Instant, keep: Option<Duration>) -> (usize, usize) {
+        if self.loan.is_none() || keep.is_none() {
+            return (0, 0);
+        }
+        let lo = self.loan_first_block();
+        let nodes = &self.radix.nodes;
+        // Pre-order from the root; children are decided before their parent by walking it backwards.
+        let mut order = Vec::with_capacity(self.radix.live_node_count() + 1);
+        let mut stack = vec![crate::unified_radix::ROOT_ID];
+        while let Some(id) = stack.pop() {
+            order.push(id);
+            if let Some(n) = nodes.get(id).and_then(Option::as_ref) {
+                stack.extend(n.children.values().copied());
+            }
+        }
+        let mut ok = vec![false; nodes.len()];
+        let (mut low, mut tail) = (0usize, 0usize);
+        for &id in order.iter().rev() {
+            if id == crate::unified_radix::ROOT_ID {
+                continue;
+            }
+            let Some(n) = nodes.get(id).and_then(Option::as_ref) else {
+                continue;
+            };
+            let free_below = n.children.values().all(|&c| ok[c]);
+            if free_below && n.lock_ref == 0 && self.loan_is_old(n.last_access_tick, now, keep) {
+                ok[id] = true;
+                for &b in &n.blocks {
+                    if (b as usize) >= lo {
+                        tail += 1;
+                    } else {
+                        low += 1;
+                    }
+                }
+            }
+        }
+        (low, tail)
+    }
+
+    /// The least recently used evictable leaf older than `keep`, in the pool's eviction order (orphans first).
+    fn loan_old_leaf(
+        &self,
+        now: Instant,
+        keep: Option<Duration>,
+    ) -> Option<crate::unified_radix::NodeId> {
+        keep?;
+        (0u8..=1).find_map(|rank| {
+            self.radix
+                .evictable_leaves
+                .range((rank, 0, 0)..(rank + 1, 0, 0))
+                .next()
+                .filter(|&&(_, tick, _)| self.loan_is_old(tick, now, keep))
+                .map(|&(_, _, id)| id)
+        })
+    }
+
+    /// Evicts up to `max` blocks from the end of leaf `id` (unpinned, childless) to free ids; returns
+    /// `(blocks freed, of them lent ids)`.
+    fn loan_evict_leaf(&mut self, id: crate::unified_radix::NodeId, max: usize) -> (usize, usize) {
+        let lo = self.loan_first_block();
+        let evicted = self.radix.evict_from_leaf(id, max);
+        let mut tail = 0;
+        for (&h, &b) in evicted.hashes.iter().zip(&evicted.block_ids) {
+            self.offload_block(h, b as usize);
+            let blk = &mut self.blocks[b as usize];
+            debug_assert!(blk.ref_count == 0 && blk.in_radix);
+            blk.in_radix = false;
+            self.push_free_unhashed(b);
+            tail += usize::from(b as usize >= lo);
+        }
+        let n = evicted.block_ids.len();
+        self.evicted_hashes.extend(evicted.hashes);
+        (n, tail)
+    }
+
+    /// Evicts history older than `keep`, least recently used leaf first (from its newest end), at most
+    /// `max_blocks`. Returns the blocks evicted.
     pub fn loan_evict_old(
         &mut self,
         now: Instant,
@@ -258,49 +351,230 @@ impl PagedKvPool {
         max_blocks: usize,
     ) -> usize {
         let mut n = 0;
-        while n < max_blocks
-            && self.lru_leaf_is_old(now, keep)
-            && self.evict_one_radix_to_unhashed()
-        {
-            n += 1;
+        while n < max_blocks {
+            let Some(id) = self.loan_old_leaf(now, keep) else {
+                break;
+            };
+            let got = self.loan_evict_leaf(id, max_blocks - n).0;
+            if got == 0 {
+                break;
+            }
+            n += got;
         }
         n
     }
 
-    /// Cached blocks older than `keep` that could be evicted now (for the reclaim decision), at most `limit`.
-    pub fn loan_old_evictable(&self, now: Instant, keep: Option<Duration>, limit: usize) -> usize {
-        let Some(l) = self.loan.as_ref() else {
-            return 0;
+    /// What a lend-back would need now (pure; `None` when off or the drafter already holds the memory).
+    pub fn loan_lend_check(
+        &self,
+        now: Instant,
+        keep: Option<Duration>,
+        want: usize,
+    ) -> Option<LendCheck> {
+        if self.loan_state() != Some(PoolLoanState::Pool) {
+            return None;
+        }
+        let (used, cached) = self.loan_tail_usage();
+        let (old_low, old_tail) = self.loan_old_history(now, keep);
+        Some(LendCheck {
+            tail_used: used,
+            tail_cached: cached,
+            tail_young: cached - old_tail.min(cached),
+            free_low: self.loan_free_nonlent(),
+            old_low,
+            want,
+        })
+    }
+
+    /// `Pool -> Drafter` with the cached history in the lent range moved down instead of evicted (CP-73 F-i):
+    /// evicts history older than `keep` (least recently used first) only while the moves lack room, moves every
+    /// remaining cached lent block to a free id below the lent range (radix ids follow), then withholds the lent
+    /// ids. Returns the moves `(lent id, new id)` the ranks copy before they unmap, or `None` (nothing changed)
+    /// when the check fails. Young history is never evicted here; a lent id held by a running chat blocks it.
+    pub fn loan_lend_moving(
+        &mut self,
+        now: Instant,
+        keep: Option<Duration>,
+        want: usize,
+    ) -> Result<Option<Vec<(i32, i32)>>> {
+        let Some(c) = self.loan_lend_check(now, keep, want) else {
+            return Ok(None);
         };
-        let mut n = 0usize;
-        for &(_, tick, id) in &self.radix.evictable_leaves {
-            if n >= limit || !l.clock.older_than(tick, now, keep) {
+        if !c.ok() {
+            return Ok(None);
+        }
+        // Every evicted block helps by one: a low id is one more free target, a lent id one move fewer.
+        let mut cached = c.tail_cached;
+        while self.loan_free_nonlent() < cached + want {
+            let short = cached + want - self.loan_free_nonlent();
+            let Some(id) = self.loan_old_leaf(now, keep) else {
+                break;
+            };
+            let (got, tail) = self.loan_evict_leaf(id, short);
+            if got == 0 {
                 break;
             }
-            n += self.radix.node(id).map_or(0, |node| node.blocks.len());
+            cached -= tail;
         }
-        n.min(limit)
+        let free_low = self.loan_free_nonlent();
+        ensure!(
+            free_low >= cached + want,
+            "W29 loan: lend-back check passed but only {free_low} free ids below the lent range for {cached} moves \
+             + {want}"
+        );
+        let lo = self.loan_first_block();
+        let mut moves = Vec::with_capacity(cached);
+        let mut where_in: Vec<(crate::unified_radix::NodeId, usize)> = Vec::new();
+        for (nid, slot) in self.radix.nodes.iter().enumerate() {
+            if let Some(n) = slot {
+                for (i, &b) in n.blocks.iter().enumerate() {
+                    if (b as usize) >= lo {
+                        where_in.push((nid, i));
+                    }
+                }
+            }
+        }
+        ensure!(
+            where_in.len() == cached,
+            "W29 loan: {} cached lent blocks in the radix, {cached} counted",
+            where_in.len()
+        );
+        for (nid, i) in where_in {
+            let Some(dst) = self.free_unhashed_shards[0].pop_front() else {
+                bail!("W29 loan: no free id below the lent range for a move");
+            };
+            self.free_unhashed_count -= 1;
+            let Some(node) = self.radix.node_mut(nid) else {
+                bail!("W29 loan: radix node {nid} vanished during the moves");
+            };
+            let src = std::mem::replace(&mut node.blocks[i], dst);
+            debug_assert!((dst as usize) < lo && (src as usize) >= lo);
+            let (s, d) = (src as usize, dst as usize);
+            ensure!(
+                self.blocks[s].ref_count == 0
+                    && self.blocks[s].in_radix
+                    && self.blocks[d].ref_count == 0
+                    && !self.blocks[d].in_radix,
+                "W29 loan: move {src} -> {dst} of a block in use"
+            );
+            self.blocks[s].in_radix = false;
+            self.blocks[d].in_radix = true;
+            self.push_free_unhashed(src);
+            moves.push((src, dst));
+        }
+        self.loan_lend()?;
+        Ok(Some(moves))
     }
+}
 
-    /// `Pool`, no lent id held by a sequence, some only cached: evicts old LRU history until the tail is clear
-    /// or the LRU leaf is younger than `keep`. Returns the blocks evicted.
-    pub fn loan_evict_old_for_tail(&mut self, now: Instant, keep: Option<Duration>) -> usize {
-        let (used, mut cached) = self.loan_tail_usage();
-        if used > 0 || self.loan_state() != Some(PoolLoanState::Pool) {
-            return 0;
+/// The numbers behind a lend-back decision (blocks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LendCheck {
+    /// Lent ids held by a running chat (`ref > 0`): the lend-back waits until 0.
+    pub tail_used: usize,
+    /// Lent ids that hold cached history (moved down at the lend-back).
+    pub tail_cached: usize,
+    /// Of them, history younger than the keep time.
+    pub tail_young: usize,
+    /// Free ids below the lent range.
+    pub free_low: usize,
+    /// History older than the keep time below the lent range (evictable for room).
+    pub old_low: usize,
+    /// Free ids the pool must keep after the lend-back (need + margin + band).
+    pub want: usize,
+}
+
+impl LendCheck {
+    /// No running chat holds a lent id, and the young cached lent blocks fit below the lent range with `want`
+    /// to spare (old history goes first).
+    pub fn ok(&self) -> bool {
+        self.tail_used == 0 && self.free_low + self.old_low >= self.tail_young + self.want
+    }
+}
+
+impl crate::unified_radix::UnifiedRadixCache {
+    /// Evicts up to `max` blocks from the end of the unpinned childless leaf `id` (any rank): the whole leaf when
+    /// `max` covers it (its parent may become a leaf), else its newest `max` blocks. The same steps as the two
+    /// branches of `evict_blocks`, for one chosen leaf (W29 loan: oldest first, past young orphans that
+    /// `evict_blocks` would take first).
+    pub(crate) fn evict_from_leaf(
+        &mut self,
+        id: crate::unified_radix::NodeId,
+        max: usize,
+    ) -> crate::unified_radix::EvictedBlocks {
+        use crate::unified_radix::{EvictedBlocks, ROOT_ID};
+        let mut out = EvictedBlocks::default();
+        let requires = self.requires_state_component;
+        let Some((rank, tick, len, ok)) = self.node(id).map(|n| {
+            (
+                self.leaf_evict_rank(n),
+                n.last_access_tick,
+                n.blocks.len(),
+                n.lock_ref == 0 && n.children.is_empty() && id != ROOT_ID,
+            )
+        }) else {
+            return out;
+        };
+        if max == 0 || !ok || !self.evictable_leaves.remove(&(rank, tick, id)) {
+            return out;
         }
-        let mut n = 0;
-        while cached > 0 && self.lru_leaf_is_old(now, keep) {
-            let before = self.loan.as_ref().map_or(0, |l| l.tail_free.len());
-            if !self.evict_one_radix_to_unhashed() {
-                break;
+        let n = max.min(len);
+        if n < len {
+            let mut new_rank = rank;
+            if let Some(node) = self.nodes.get_mut(id).and_then(Option::as_mut) {
+                for _ in 0..n {
+                    if let (Some(k), Some(b)) = (node.keys.pop(), node.blocks.pop()) {
+                        self.hash_to_node.remove(&k);
+                        if self.state_anchors.remove(&k) {
+                            node.state_count = node.state_count.saturating_sub(1);
+                        }
+                        out.hashes.push(k);
+                        out.block_ids.push(b);
+                    }
+                }
+                new_rank = u8::from(!(requires && node.state_count == 0));
             }
-            n += 1;
-            if self.loan.as_ref().map_or(0, |l| l.tail_free.len()) > before {
-                cached -= 1;
+            self.total_blocks -= n;
+            self.evictable_blocks -= n;
+            if rank == 0 {
+                self.orphan_kv_blocks_reclaimed =
+                    self.orphan_kv_blocks_reclaimed.saturating_add(n as u64);
+            }
+            self.evictable_leaves.insert((new_rank, tick, id));
+            return out;
+        }
+        let Some(node) = self.nodes.get_mut(id).and_then(Option::take) else {
+            return out;
+        };
+        self.free_ids.push(id);
+        self.live_nodes -= 1;
+        for (&k, &b) in node.keys.iter().rev().zip(node.blocks.iter().rev()) {
+            self.hash_to_node.remove(&k);
+            self.state_anchors.remove(&k);
+            out.hashes.push(k);
+            out.block_ids.push(b);
+        }
+        self.total_blocks -= len;
+        self.evictable_blocks -= len;
+        if rank == 0 {
+            self.orphan_kv_blocks_reclaimed =
+                self.orphan_kv_blocks_reclaimed.saturating_add(len as u64);
+        }
+        if let (Some(pid), Some(&first)) = (node.parent, node.keys.first()) {
+            let promote = self.node_mut(pid).and_then(|p| {
+                p.children.remove(&first);
+                (pid != ROOT_ID && p.lock_ref == 0 && p.children.is_empty()).then(|| {
+                    (
+                        u8::from(!(requires && p.state_count == 0)),
+                        p.last_access_tick,
+                    )
+                })
+            });
+            if let Some((r, t)) = promote {
+                self.evictable_leaves.insert((r, t, pid));
             }
         }
-        n
+        out
     }
 }
 

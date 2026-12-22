@@ -624,11 +624,12 @@ impl ModelRunner for DeepseekV41Rank {
         s: &Session,
         e: u64,
         to: crate::LoanTo,
+        moves: &[(i32, i32)],
     ) -> Result<crate::DrafterLoan> {
         let Some(lend) = self.lend.as_mut() else {
             anyhow::bail!("drafter loan: ONECAT_DSV41_SPEC_LEND is off");
         };
-        lend.set(s, e, to)
+        lend.set(s, e, to, moves)
     }
 
     fn spec_capture_widths(&self) -> Vec<usize> {

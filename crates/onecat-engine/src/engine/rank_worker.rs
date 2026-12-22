@@ -167,10 +167,11 @@ pub(super) fn rank_worker_main(
                     break;
                 }
             }
-            WorkerCmd::DrafterLoan(epoch, to) => {
+            WorkerCmd::DrafterLoan(epoch, to, moves) => {
                 let runner = active.as_mut().map(|st| &mut st.runner);
-                let res =
-                    super::drafter_loan::rank_hand_over(runner, &ctx.sess, ctx.rank, epoch, to);
+                let res = super::drafter_loan::rank_hand_over(
+                    runner, &ctx.sess, ctx.rank, epoch, to, &moves,
+                );
                 if done_tx.send(res).is_err() {
                     break;
                 }

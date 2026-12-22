@@ -3,13 +3,17 @@
 //
 // On only when every rank reports `ModelRunner::drafter_loan` (DeepSeek-V4.1, DSpark, `SPEC_SOLO=lean`). The pool's
 // top ids `[lo, total)` are lent to the drafter at load (withheld: never handed out). At each safe point of the
-// engine loop (nothing in flight, deferred syncs flushed) `drafter_loan_due` decides one hand-over:
-//   reclaim (to Pool)    free ids outside the lent range + history older than the keep time < need + margin,
-//                        i.e. the next passes would otherwise evict young history, preempt, or leave a waiting
-//                        prompt out. Drafting stops; the lent ids become free ids, handed out after all others.
-//   lend back (to Drafter)  at most one chat runs, none waits, 30 s or more since the reclaim, enough room with
-//                        a band over the reclaim line, and the lent ids free and uncached (old history in them
-//                        is evicted first; history younger than the keep time keeps them in the pool).
+// engine loop (nothing in flight, deferred syncs flushed, acks drained) `drafter_loan_due` decides one hand-over:
+//   reclaim (to Pool)    free ids outside the lent range + history older than the keep time (whole chains, every
+//                        turn of a multi-turn chat) < need + margin, i.e. the next passes would otherwise evict
+//                        young history, preempt, or leave a waiting prompt out. `need` counts what the next passes
+//                        allocate: running prefills to their end, decode rows, the uncached part of the first
+//                        waiting prompt. Drafting stops; the lent ids become free ids, handed out after all others.
+//   lend back (to Drafter)  at most one chat runs, none waits, 30 s or more since the reclaim, no lent id held by a
+//                        running chat, and room below the lent range for every young cached lent block plus need +
+//                        margin + band (old history counts as room). Then the pool evicts old history only as far
+//                        as the room needs, moves the cached lent blocks down (the ranks copy them before the
+//                        unmap), and lends. Young history is never evicted for the drafter (DESIGN.md section 10).
 // A hand-over pauses every rank for 0.1-0.5 s (MEASURED by the one-card VMM probe: lend ~0.4 s, reclaim ~0.1 s),
 // so the band and the 30 s dwell keep it rare. No drafting while the pool holds the memory or a hand-over is due.
 // `max_kv` comes from the runner (`SpecSolo`), never from a fixed 16,384.
@@ -29,12 +33,23 @@ pub const LOAN_MARGIN_BLOCKS: usize = 2048;
 pub const LOAN_BAND_BLOCKS: usize = 4096;
 /// No lend-back sooner than this after a reclaim.
 pub const LOAN_DWELL: Duration = Duration::from_secs(30);
+/// While the pool holds the memory, the lend-back room is checked at most this often (it scans the lent ids and
+/// the radix).
+pub const LOAN_CHECK_EVERY: Duration = Duration::from_millis(250);
+
+/// One hand-over to run: (epoch, side, block moves `(src, dst)` done before the remap).
+pub type LoanHandOver = (u64, LoanTo, Vec<(i32, i32)>);
 
 #[derive(Debug, Clone)]
 pub struct LoanPolicy {
     pub(super) agreed: AgreedLoan,
     reclaimed_at: Option<Instant>,
-    due: Option<LoanTo>,
+    /// The hand-over decided at the last safe point: side, when, and the free ids to keep (`want`).
+    due: Option<(LoanTo, Instant, usize)>,
+    take_backs: u64,
+    lend_backs: u64,
+    /// Last lend-back room check (`LOAN_CHECK_EVERY`).
+    checked_at: Option<Instant>,
 }
 
 impl ContinuousScheduler {
@@ -68,6 +83,9 @@ impl ContinuousScheduler {
             agreed: a,
             reclaimed_at: None,
             due: None,
+            take_backs: 0,
+            lend_backs: 0,
+            checked_at: None,
         });
         Ok(self)
     }
@@ -88,8 +106,10 @@ impl ContinuousScheduler {
             .map(Duration::from_secs)
     }
 
-    /// Blocks the next passes may take: every running row's next round or prefill chunk, and the whole prompt
-    /// of the first waiting request.
+    /// Blocks the next passes may take: every running prefill to the end of its prompt (as admission counts
+    /// it, CP-73 F-c), every decoding row's next round, and the uncached part of the first waiting prompt (a
+    /// chat's next turn finds its history cached; counting its whole prompt would take the memory back for
+    /// nothing).
     pub(super) fn loan_need_blocks(&self) -> usize {
         let bs = self.kv_pool.block_size().max(1);
         let decode = (self.mtp_steps + 1).div_ceil(bs) + 1;
@@ -98,29 +118,27 @@ impl ContinuousScheduler {
             .iter()
             .map(|s| {
                 if s.is_prefilling() {
-                    let left = s.req.prompt_tokens.len() - s.prompt_processed;
-                    left.min(self.prefill_chunk).div_ceil(bs) + 1
+                    let total = s.req.prompt_tokens.len().div_ceil(bs);
+                    let have = self.kv_pool.block_table(s.req.id).map_or(0, <[i32]>::len);
+                    total.saturating_sub(have) + 1
                 } else {
                     decode
                 }
             })
             .sum();
-        let waiting = self
-            .waiting
-            .front()
-            .map_or(0, |w| w.req.prompt_tokens.len().div_ceil(bs) + 1);
+        let waiting = self.waiting.front().map_or(0, |w| {
+            let r = &w.req;
+            // With prefix reuse off a cached history is not matched: the whole prompt is read.
+            let cached = if self.allow_prefix_reuse {
+                let resident =
+                    self.peek_resident_hashes(&r.prompt_tokens, &r.vision_images, r.lora_hash());
+                self.peek_matched_prefix_blocks(&resident)
+            } else {
+                0
+            };
+            r.prompt_tokens.len().div_ceil(bs).saturating_sub(cached) + 1
+        });
         running + waiting
-    }
-
-    /// Free ids outside the lent range plus history older than the keep time, at most `limit`.
-    fn loan_avail(&self, now: Instant, limit: usize) -> usize {
-        let free = self.kv_pool.loan_free_nonlent();
-        if free >= limit {
-            return free;
-        }
-        free + self
-            .kv_pool
-            .loan_old_evictable(now, self.loan_keep(), limit - free)
     }
 
     /// At a safe point: whether a hand-over should run now (then `drafter_loan_begin`). Off: always `false`.
@@ -130,29 +148,38 @@ impl ContinuousScheduler {
         };
         let keep = self.loan_keep();
         let reclaimed_at = p.reclaimed_at;
+        let check_due = p
+            .checked_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= LOAN_CHECK_EVERY);
         self.kv_pool.loan_note_time(now, keep);
         let need = self.loan_need_blocks();
-        let to = match self.kv_pool.loan_state() {
+        let (to, want) = match self.kv_pool.loan_state() {
             Some(PoolLoanState::Drafter) => {
                 let want = need + LOAN_MARGIN_BLOCKS;
-                (self.loan_avail(now, want) < want).then_some(LoanTo::Pool)
+                let free = self.kv_pool.loan_free_nonlent();
+                let short = free < want && free + self.kv_pool.loan_old_history(now, keep).0 < want;
+                (short.then_some(LoanTo::Pool), want)
             }
             Some(PoolLoanState::Pool) => {
                 let want = need + LOAN_MARGIN_BLOCKS + LOAN_BAND_BLOCKS;
-                let calm = self.waiting.is_empty()
+                let calm = check_due
+                    && self.waiting.is_empty()
                     && self.running.len() <= 1
                     && reclaimed_at.is_none_or(|t| now.duration_since(t) >= LOAN_DWELL);
-                if calm && self.loan_avail(now, want) >= want {
-                    self.kv_pool.loan_evict_old_for_tail(now, keep);
-                    self.kv_pool.loan_tail_clear().then_some(LoanTo::Drafter)
-                } else {
-                    None
+                if calm && let Some(p) = self.drafter_loan.as_mut() {
+                    p.checked_at = Some(now);
                 }
+                let room = calm
+                    && self
+                        .kv_pool
+                        .loan_lend_check(now, keep, want)
+                        .is_some_and(|c| c.ok());
+                (room.then_some(LoanTo::Drafter), want)
             }
-            None => None,
+            None => (None, 0),
         };
         if let Some(p) = self.drafter_loan.as_mut() {
-            p.due = to;
+            p.due = to.map(|t| (t, now, want));
         }
         to.is_some()
     }
@@ -164,9 +191,10 @@ impl ContinuousScheduler {
         })
     }
 
-    /// Starts the hand-over `drafter_loan_due` chose: `(epoch, to)` for the ranks. To the drafter, the lent ids
-    /// are withheld here, before any rank unmaps them.
-    pub fn drafter_loan_begin(&mut self) -> Result<Option<(u64, LoanTo)>> {
+    /// Starts the hand-over `drafter_loan_due` chose: `(epoch, to, moves)` for the ranks. To the drafter, the pool
+    /// moves its cached lent blocks down and withholds the lent ids here, before any rank copies or unmaps;
+    /// `None` (and nothing due any more) when the room is gone.
+    pub fn drafter_loan_begin(&mut self) -> Result<Option<LoanHandOver>> {
         let Some((epoch, due)) = self
             .drafter_loan
             .as_ref()
@@ -174,13 +202,23 @@ impl ContinuousScheduler {
         else {
             return Ok(None);
         };
-        let Some(to) = due else {
+        let Some((to, at, want)) = due else {
             return Ok(None);
         };
+        let mut moves = Vec::new();
         if to == LoanTo::Drafter {
-            self.kv_pool.loan_lend()?;
+            let keep = self.loan_keep();
+            match self.kv_pool.loan_lend_moving(at, keep, want)? {
+                Some(m) => moves = m,
+                None => {
+                    if let Some(p) = self.drafter_loan.as_mut() {
+                        p.due = None;
+                    }
+                    return Ok(None);
+                }
+            }
         }
-        Ok(Some((epoch, to)))
+        Ok(Some((epoch, to, moves)))
     }
 
     /// After every rank answered hand-over `epoch`: to the pool, the lent ids become free ids now.
@@ -189,9 +227,9 @@ impl ContinuousScheduler {
             bail!("drafter loan: hand-over {epoch} with the loan off");
         };
         ensure!(
-            p.due == Some(to) && epoch == p.agreed.epoch + 1,
+            p.due.map(|d| d.0) == Some(to) && epoch == p.agreed.epoch + 1,
             "drafter loan: hand-over {epoch} to {to:?}, expected {:?} after {}",
-            p.due,
+            p.due.map(|d| d.0),
             p.agreed.epoch
         );
         if to == LoanTo::Pool {
@@ -204,6 +242,9 @@ impl ContinuousScheduler {
             p.due = None;
             if to == LoanTo::Pool {
                 p.reclaimed_at = Some(now);
+                p.take_backs += 1;
+            } else {
+                p.lend_backs += 1;
             }
         }
         info!(
@@ -216,5 +257,12 @@ impl ContinuousScheduler {
             "W29 drafter loan: hand-over done"
         );
         Ok(())
+    }
+
+    /// Take-backs and lend-backs so far (`(0, 0)` when off).
+    pub fn drafter_loan_counts(&self) -> (u64, u64) {
+        self.drafter_loan
+            .as_ref()
+            .map_or((0, 0), |p| (p.take_backs, p.lend_backs))
     }
 }

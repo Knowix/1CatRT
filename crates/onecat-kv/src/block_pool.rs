@@ -814,7 +814,7 @@ impl PagedKvPool {
         if !has_evictable_on_shard {
             return None;
         }
-        while self.free_unhashed_shards[shard].is_empty() {
+        while !self.shard_or_lent_free(shard) {
             if !self.evict_one_radix_to_unhashed() {
                 break;
             }
