@@ -672,11 +672,8 @@ impl ContinuousScheduler {
             {
                 let seq = &mut self.running[idx];
                 seq.kv_len = pos + 1;
-                // Standard 1-token decode advances target KV without updating MTP KV, except with W27
-                // solo drafting, whose runner keeps the drafter context over plain steps.
-                if !keep_mtp_ready {
-                    seq.mtp_ready = false;
-                }
+                // Standard 1-token decode advances target KV without updating MTP KV (W27 solo keeps it).
+                seq.mtp_ready &= keep_mtp_ready;
 
                 let last_tok = *seq
                     .generated_tokens

@@ -192,7 +192,7 @@ fn run(
                     && q.mtp_ready
                     && q.mtp_slot >= 0
                     && !q.req.cancel.is_cancelled()
-                    && q.kv_len + K + 1 <= max_kv
+                    && q.kv_len + K < max_kv
                     && q.req.sampling.max_tokens - q.generated_tokens.len() >= 2
             });
         let before: Vec<u64> = s.running.iter().map(|q| q.req.id).collect();
@@ -332,7 +332,17 @@ fn make_case(case: u64, rng: &mut Rng) -> (Vec<Chat>, Opts) {
                 p.extend(own.iter().take(40));
                 (p, b.at + rng.below(400) as usize)
             }
-            None => (own, if i == 0 { 0 } else { rng.below(160) as usize }),
+            None => {
+                let spread = if o.small_pool { 20 } else { 160 };
+                (
+                    own,
+                    if i == 0 {
+                        0
+                    } else {
+                        rng.below(spread) as usize
+                    },
+                )
+            }
         };
         chats.push(Chat {
             id,
@@ -372,6 +382,10 @@ fn join_and_leave_cases_give_the_plain_tokens() {
         let plain = run(&chats, false, None, o, &mut rng, &tok, &mut plain_n, &name);
         let got = run(&chats, true, solo, o, &mut rng, &tok, &mut n, &name);
         for c in &chats {
+            let cancelled = o.cancel.is_some_and(|(_, i)| chats[i].id == c.id);
+            // A chat that does not fit the pool alone (prompt + answer + one round) may be cut by KV exhaustion.
+            let pool = if o.small_pool { 24 * 16 } else { 8_192 * 16 };
+            let fits = c.prompt.len() + c.out + K < pool;
             for (arm, r) in [("plain", &plain[&c.id]), ("solo", &got[&c.id])] {
                 let want: Vec<i32> = (0..r.tokens.len()).map(|g| f(c.id, g)).collect();
                 assert_eq!(
@@ -379,18 +393,9 @@ fn join_and_leave_cases_give_the_plain_tokens() {
                     "{name}: {arm} run, chat {} wrong tokens",
                     c.id
                 );
-                if r.finish == Some(FinishReason::Length) {
+                if !cancelled && fits {
                     assert_eq!(r.tokens.len(), c.out, "{name}: {arm} chat {} length", c.id);
                 }
-            }
-            let cancelled = o.cancel.is_some_and(|(_, i)| chats[i].id == c.id);
-            let full = |r: &Outcome| r.finish == Some(FinishReason::Length);
-            if !cancelled && full(&plain[&c.id]) {
-                assert!(
-                    full(&got[&c.id]),
-                    "{name}: chat {} ended early with solo",
-                    c.id
-                );
             }
         }
     }

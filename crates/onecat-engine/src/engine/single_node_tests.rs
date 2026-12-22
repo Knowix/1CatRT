@@ -68,7 +68,6 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         has_vision_tower: false,
     }
 }
-
 fn push_test_req(
     shared: &SharedState,
     id: u64,

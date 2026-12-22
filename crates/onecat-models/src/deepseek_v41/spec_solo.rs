@@ -23,7 +23,7 @@
 
 use anyhow::{Result, bail};
 
-use super::spec::{SpecConfig, SpecMode};
+use super::spec::{Dsv41Spec, SpecConfig, SpecMode};
 
 pub const ENV_SPEC_SOLO: &str = "ONECAT_DSV41_SPEC_SOLO";
 
@@ -81,6 +81,29 @@ pub fn draft_batch(mode: Option<SoloMode>, max_batch: usize) -> usize {
     } else {
         max_batch
     }
+}
+
+/// `ModelRunner::mtp_max_batch` of the DeepSeek runner (`max_batch` stays the physical slot count).
+pub fn runner_draft_batch(spec: Option<&Dsv41Spec>) -> usize {
+    spec.map_or(0, |s| draft_batch(s.solo, s.max_batch))
+}
+
+/// `ModelRunner::spec_solo` of the DeepSeek runner. Graph rounds stop at the verify graphs' capture length;
+/// eager rounds (spec graphs off) have no cap.
+pub fn runner_spec_solo(
+    spec: Option<&Dsv41Spec>,
+    graph_max_kv_len: i32,
+) -> Option<crate::SpecSolo> {
+    let s = spec?;
+    let max_kv = if s.graphs.is_some() {
+        super::spec_graph::spec_graph_kv_cap(graph_max_kv_len).max(0) as usize
+    } else {
+        usize::MAX
+    };
+    Some(crate::SpecSolo {
+        lean: s.solo?.lean(),
+        max_kv,
+    })
 }
 
 #[cfg(test)]
