@@ -652,7 +652,6 @@ impl ContinuousScheduler {
         query_start_loc.push(0);
         let mut max_kv_len = 0i32;
         let mut max_blocks = 1usize;
-        let keep_mtp_ready = self.plain_step_keeps_mtp_ready();
 
         for &idx in rows {
             let seq_id = self.running[idx].req.id;
@@ -673,7 +672,7 @@ impl ContinuousScheduler {
                 let seq = &mut self.running[idx];
                 seq.kv_len = pos + 1;
                 // Standard 1-token decode advances target KV without updating MTP KV (W27 solo keeps it).
-                seq.mtp_ready &= keep_mtp_ready;
+                seq.mtp_ready &= self.spec_solo.is_some();
 
                 let last_tok = *seq
                     .generated_tokens

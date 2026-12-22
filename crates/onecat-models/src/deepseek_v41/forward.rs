@@ -659,7 +659,7 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn mtp_max_batch(&self) -> usize {
-        super::spec_solo::runner_draft_batch(self.spec.as_ref())
+        self.spec.as_ref().map_or(0, |s| s.max_batch)
     }
     fn spec_solo(&self) -> Option<crate::SpecSolo> {
         super::spec_solo::runner_spec_solo(self.spec.as_ref(), self.graph_max_kv_len)

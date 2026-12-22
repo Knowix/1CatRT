@@ -13,7 +13,7 @@
 //                        its own rounds have rewritten it, never other tokens: every draft is verified).
 //
 // What the runner changes with the switch on:
-//   - `mtp_max_batch()` = 1: spec graphs for bucket 1 only (no 2/4/5-chat verify graphs, less VRAM);
+//   - the engine draws one row per round (`SpecSolo::draft_batch`): spec graphs for bucket 1 only, less VRAM;
 //   - the long decode graphs (`ONECAT_DSV41_LONG_GRAPHS=1`) stay allowed with drafting on (long_graph.rs): solo
 //     rounds never run above the verify graphs' capture length, so those steps are plain ones;
 //   - `spec_solo()` tells the engine, which tells the scheduler (`ContinuousScheduler::with_spec_solo`).
@@ -72,20 +72,6 @@ pub fn spec_solo_from_env() -> Result<Option<SoloMode>> {
 /// Whether a normal step writes drafter context: always, except a pure decode step of 2+ rows under `lean`.
 pub fn step_commits_ctx(mode: Option<SoloMode>, pure_decode: bool, rows: usize) -> bool {
     !(mode.is_some_and(SoloMode::lean) && pure_decode && rows > 1)
-}
-
-/// Draft rows the engine captures spec graphs for and the scheduler may put in one round.
-pub fn draft_batch(mode: Option<SoloMode>, max_batch: usize) -> usize {
-    if mode.is_some() {
-        max_batch.min(1)
-    } else {
-        max_batch
-    }
-}
-
-/// `ModelRunner::mtp_max_batch` of the DeepSeek runner (`max_batch` stays the physical slot count).
-pub fn runner_draft_batch(spec: Option<&Dsv41Spec>) -> usize {
-    spec.map_or(0, |s| draft_batch(s.solo, s.max_batch))
 }
 
 /// `ModelRunner::spec_solo` of the DeepSeek runner. Graph rounds stop at the verify graphs' capture length;
@@ -191,9 +177,13 @@ mod tests {
 
     #[test]
     fn draft_batch_is_one_when_on() {
-        assert_eq!(draft_batch(None, 5), 5);
-        assert_eq!(draft_batch(Some(SoloMode::Ring), 5), 1);
-        assert_eq!(draft_batch(Some(SoloMode::Lean), 1), 1);
-        assert_eq!(draft_batch(Some(SoloMode::Lean), 0), 0);
+        let on = Some(crate::SpecSolo {
+            lean: true,
+            max_kv: 16_384,
+        });
+        assert_eq!(crate::SpecSolo::draft_batch(None, 5), 5);
+        assert_eq!(crate::SpecSolo::draft_batch(on, 5), 1);
+        assert_eq!(crate::SpecSolo::draft_batch(on, 1), 1);
+        assert_eq!(crate::SpecSolo::draft_batch(on, 0), 0);
     }
 }

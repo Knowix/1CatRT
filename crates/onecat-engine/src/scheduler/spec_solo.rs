@@ -68,9 +68,4 @@ impl ContinuousScheduler {
         rows.sort_unstable();
         Some(rows)
     }
-
-    /// A plain decode step keeps the chat's draft readiness (solo) or clears it (as before).
-    pub(super) fn plain_step_keeps_mtp_ready(&self) -> bool {
-        self.spec_solo.is_some()
-    }
 }

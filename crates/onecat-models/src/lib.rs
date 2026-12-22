@@ -56,6 +56,18 @@ pub struct SpecSolo {
     pub max_kv: usize,
 }
 
+impl SpecSolo {
+    /// Draft rows per round: one with solo drafting (the engine captures spec graphs for bucket 1 only), else
+    /// the runner's draft batch.
+    pub fn draft_batch(solo: Option<SpecSolo>, max_batch: usize) -> usize {
+        if solo.is_some() {
+            max_batch.min(1)
+        } else {
+            max_batch
+        }
+    }
+}
+
 /// Key base of the decode graphs that read local KV copies (`LocalCopyGraphs`): `base | key` of the decode
 /// graph they replace. Above every other key of the shared `GraphCache` (the range below it, from
 /// `0x40000`, is left to other decode-graph sets).
