@@ -403,6 +403,15 @@ impl PagedKvPool {
         self.radix.match_prefix_len(keys)
     }
 
+    /// Marks the cached prefix `keys` as just used (LRU ticks, no pin, no split): a waiting request's history
+    /// is then evicted after idle history (`ONECAT_PREFIX_PROTECT_WAITING`). Returns the blocks matched.
+    pub fn touch_cached_prefix(&mut self, keys: &[u64]) -> usize {
+        if !self.enable_prefix_cache {
+            return 0;
+        }
+        self.radix.touch_prefix(keys)
+    }
+
     /// Zero-allocation streaming LPM query for text prompts, capped to leave >= 1 uncached token.
     #[inline]
     pub fn match_prompt_prefix_blocks(&self, prompt_tokens: &[i32]) -> usize {
