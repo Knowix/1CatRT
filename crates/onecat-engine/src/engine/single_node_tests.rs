@@ -56,18 +56,18 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         mtp_captured_buckets: vec![1, 2, 4],
         mtp_lazy_buckets: vec![1, 2, 4, 8],
         captured_spec_ks: vec![(1, vec![2]), (2, vec![2]), (4, vec![2]), (8, vec![2])],
+        spec_solo: None,
         usable_kv_blocks: 64,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,
         gdn_prefix_slot_start: 33,
-        graph_max_kv_len: 128,
+        graph_max_kv_len: 128i32.into(),
         kv_host_bytes_per_block: 0,
         gdn_host_bytes_per_slot: 0,
         supports_embeddings: true,
         has_vision_tower: false,
     }
 }
-
 fn push_test_req(
     shared: &SharedState,
     id: u64,

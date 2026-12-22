@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::hicache_park::{ParkIndex, ParkLayout};
+
 /// Default L2 CPU host HiCache memory budget (4 GiB).
 pub const DEFAULT_HICACHE_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
 
@@ -124,6 +126,8 @@ pub struct L2HostHiCache {
     l2_prefetch_hits: u64,
     l2_prefetch_misses: u64,
     l2_evictions: u64,
+    /// Exact KV / snapshot pools (`hicache_park.rs`); `None` = the generic layout.
+    park: Option<ParkIndex>,
 }
 
 impl L2HostHiCache {
@@ -149,7 +153,30 @@ impl L2HostHiCache {
             l2_prefetch_hits: 0,
             l2_prefetch_misses: 0,
             l2_evictions: 0,
+            park: None,
         }
+    }
+
+    /// Switches an empty cache to the exact park layout.
+    pub(crate) fn with_park_layout(mut self, layout: ParkLayout) -> Self {
+        self.park = Some(ParkIndex::new(layout));
+        self
+    }
+
+    #[inline]
+    pub fn is_park(&self) -> bool {
+        self.park.is_some()
+    }
+
+    /// Snapshots held in RAM (park layout; else 0).
+    pub fn parked_states(&self) -> usize {
+        self.park.as_ref().map_or(0, |p| p.states.len())
+    }
+
+    pub(crate) fn take_released_states(&mut self) -> Vec<usize> {
+        self.park
+            .as_mut()
+            .map_or_else(Vec::new, |p| std::mem::take(&mut p.released))
     }
 
     /// Creates an L2 host HiCache using the default 4 GiB CPU RAM budget.
@@ -296,6 +323,12 @@ impl L2HostHiCache {
         gdn_snapshot_slot: Option<usize>,
         gdn_payload: Option<Vec<u8>>,
     ) -> Option<HiCacheEvictOp> {
+        // Park layout: snapshots only enter through `attach_gdn_snapshot`, which counts their buffers.
+        let (gdn_snapshot_slot, gdn_payload) = if self.park.is_some() {
+            (None, None)
+        } else {
+            (gdn_snapshot_slot, gdn_payload)
+        };
         let gdn_bytes = gdn_payload.as_ref().map_or(0, Vec::len);
         let needed_bytes = self.bytes_per_block.saturating_add(gdn_bytes);
         if self.max_slots == 0 || needed_bytes > self.max_bytes {
@@ -364,7 +397,7 @@ impl L2HostHiCache {
         if !self.ensure_byte_budget(needed_bytes, None) {
             return None;
         }
-        let slot_id = self.alloc_slot()?;
+        let slot_id = self.alloc_slot(usize::from(dcp_shard))?;
         let gen_id = self.bump_gen();
         let tick = self.bump_tick();
         self.entries.insert(
@@ -407,6 +440,9 @@ impl L2HostHiCache {
         else {
             return false;
         };
+        if self.park.is_some() && !self.reserve_state_buffer(block_hash) {
+            return false;
+        }
         let new_gdn_bytes = gdn_payload.as_ref().map_or(0, Vec::len);
         let extra = new_gdn_bytes.saturating_sub(old_gdn_bytes);
         if !self.ensure_byte_budget(extra, Some(block_hash)) {
@@ -450,7 +486,11 @@ impl L2HostHiCache {
         dst_l1_block_id: usize,
         dst_gdn_snapshot_slot: Option<usize>,
     ) -> Option<HiCachePrefetchOp> {
-        if !self.entries.contains_key(&block_hash) {
+        let has_wanted = self.entries.get(&block_hash).is_some_and(|e| {
+            // Park layout: the snapshot can leave RAM while its KV block stays.
+            self.park.is_none() || dst_gdn_snapshot_slot.is_none() || e.has_gdn()
+        });
+        if !has_wanted {
             self.l2_prefetch_misses += 1;
             return None;
         }
@@ -489,8 +529,7 @@ impl L2HostHiCache {
     pub fn remove(&mut self, block_hash: u64) -> Option<usize> {
         let removed = self.entries.remove(&block_hash)?;
         self.l2_bytes_used = self.l2_bytes_used.saturating_sub(removed.total_bytes());
-        self.kv_payloads.remove(&removed.slot_id);
-        self.free_slots.push_back(removed.slot_id);
+        self.release_slot(block_hash, removed.slot_id);
         Some(removed.slot_id)
     }
 
@@ -521,7 +560,58 @@ impl L2HostHiCache {
             .collect()
     }
 
-    fn alloc_slot(&mut self) -> Option<usize> {
+    /// Returns the slot of a removed entry (park layout: and its snapshot buffer).
+    fn release_slot(&mut self, block_hash: u64, slot_id: usize) {
+        self.kv_payloads.remove(&slot_id);
+        if let Some(p) = self.park.as_mut() {
+            p.drop_state(block_hash, slot_id);
+            p.free_slot(slot_id);
+        } else {
+            self.free_slots.push_back(slot_id);
+        }
+    }
+
+    /// Park layout: makes sure `block_hash` may own a snapshot buffer, taking the buffer of the least
+    /// recently used unpinned snapshot when all are in use.
+    fn reserve_state_buffer(&mut self, block_hash: u64) -> bool {
+        let Some(p) = self.park.as_mut() else {
+            return true;
+        };
+        if p.states.contains(&block_hash) {
+            return true;
+        }
+        if p.states.len() >= p.layout.state_slots {
+            let entries = &self.entries;
+            let oldest = p
+                .states
+                .iter()
+                .filter_map(|h| entries.get(h).map(|e| (e, *h)))
+                .filter(|(e, _)| e.in_flight_pins == 0)
+                .min_by_key(|(e, _)| e.last_tick)
+                .map(|(_, h)| h);
+            let Some(h) = oldest else {
+                return false;
+            };
+            if let Some(e) = self.entries.get_mut(&h) {
+                e.gdn_snapshot_slot = None;
+                p.drop_state(h, e.slot_id);
+            }
+        }
+        p.states.insert(block_hash);
+        true
+    }
+
+    fn alloc_slot(&mut self, shard: usize) -> Option<usize> {
+        if self.park.is_some() {
+            loop {
+                if let Some(slot) = self.park.as_mut().and_then(|p| p.take_slot(shard)) {
+                    return Some(slot);
+                }
+                if !self.evict_one_lru(None) {
+                    return None;
+                }
+            }
+        }
         if let Some(slot) = self.free_slots.pop_front() {
             return Some(slot);
         }
@@ -569,8 +659,7 @@ impl L2HostHiCache {
             }
             if let Some(removed) = self.entries.remove(&hash) {
                 self.l2_bytes_used = self.l2_bytes_used.saturating_sub(removed.total_bytes());
-                self.kv_payloads.remove(&removed.slot_id);
-                self.free_slots.push_back(removed.slot_id);
+                self.release_slot(hash, removed.slot_id);
                 self.l2_evictions += 1;
                 return true;
             }
