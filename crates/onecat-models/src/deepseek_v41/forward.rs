@@ -21,64 +21,11 @@ use crate::{
 };
 
 use super::DeepseekV41Rank;
+use super::engram_host::order::l1_first;
 use super::row_owned::RowSplit;
+use super::types::DSV41_IMAGE_TOKEN_ID;
 
 impl DeepseekV41Rank {
-    /// Final PP stage: delayed mHC collapse + RMSNorm -> optional row gather -> `lm_head` -> local argmax.
-    fn run_final_stage_lm_head(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        num_tokens: i32,
-        held: Option<RowSplit>,
-        logit_token_indices: Option<&[i32]>,
-        stream: OnecatStream,
-    ) -> Result<*const c_void> {
-        if let Some(indices) = logit_token_indices
-            && indices.is_empty()
-        {
-            return Ok(ptr::null());
-        }
-        let out = &self.d_block_out_fp16;
-        let last = self.layers.len() - 1;
-        self.collapse_into(comm, held, last, self.final_norm, out, num_tokens, stream)?;
-
-        if self.lm_head.is_sharded() || self.rank == 0 {
-            let (lm_input, logit_rows) = self.lm_head.select_lm_input(
-                &self.d_block_out_fp16,
-                num_tokens,
-                num_tokens,
-                logit_token_indices,
-                false,
-                stream,
-            )?;
-            let used_qpn4 = self.verify_save_c2
-                && self
-                    .lm_head
-                    .project_qpn4_certify_local_argmax(lm_input, logit_rows, stream)?;
-            if !used_qpn4 {
-                self.lm_head.project_and_local_argmax(
-                    sess,
-                    lm_input,
-                    logit_rows,
-                    DeviceMutPtr::from_buf(&self.d_workspace),
-                    self.d_workspace.len(),
-                    0,
-                    4096,
-                    stream,
-                )?;
-            }
-            if self.verify_save_c2 {
-                let _ = self
-                    .lm_head
-                    .try_fuse_p2p_ll_verify_top1x(logit_rows, stream)?;
-            }
-            Ok(self.lm_head.logits_ptr())
-        } else {
-            Ok(ptr::null())
-        }
-    }
-
     /// Executes a contiguous local layer slice `[start_li..end_li)` with optional stage ingress
     /// and egress, enabling split CUDA Graph capture around Layer-1 Engram without duplicating
     /// forward logic.
@@ -384,6 +331,55 @@ impl DeepseekV41Rank {
             logit_token_indices,
             stream,
         )?))
+    }
+}
+
+impl DeepseekV41Rank {
+    /// `prepare_step` on physical state slots (spec mode maps the scheduler's slots first).
+    pub(super) fn prepare_step_phys(
+        &mut self,
+        input: &StepInput,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        self.vram_rt.before_step(input.num_tokens);
+        // Diagnostic captures record the step's first token ids / positions (no-op unless armed).
+        super::diag_capture::note_step(self.rank, &input.token_ids, &input.positions);
+        self.step_io.validate_step(input)?;
+        // V9c-s dump (diagnostic): no-op unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set.
+        super::engram_dump::note_step(self.rank, input);
+        self.step_image_runs.clear();
+        super::route_log::note_step(self.rank, &input.token_ids, &input.positions)?;
+        if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
+            let mut run_start = 0i32;
+            let mut run_img = input.token_ids[0] == DSV41_IMAGE_TOKEN_ID;
+            for (i, &tid) in input.token_ids.iter().enumerate().skip(1) {
+                let is_img = tid == DSV41_IMAGE_TOKEN_ID;
+                if is_img != run_img {
+                    self.step_image_runs
+                        .push((run_start, (i as i32) - run_start, run_img));
+                    run_start = i as i32;
+                    run_img = is_img;
+                }
+            }
+            self.step_image_runs.push((
+                run_start,
+                (input.token_ids.len() as i32) - run_start,
+                run_img,
+            ));
+        }
+        if self.is_first_stage() {
+            self.step_io
+                .stage_vision_inputs(input.is_pure_decode, &input.vision_inputs);
+        }
+        self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
+        // ONECAT_DSV41_HOSTGAP=1: every step (decode too) waits for its rows at the Engram layer instead.
+        let async_engram = input.num_tokens > 32 || self.hostgap;
+        let (rows, in_order) = (input.num_tokens as usize, l1_first(input));
+        self.prepare_engram_rows_ordered(input, rows, async_engram, in_order, stream)?;
+        self.localkv_prepare(input, stream)?;
+        self.localcopy.note_step(input);
+        self.upload_step_noting_skip(input, stream)
     }
 }
 
