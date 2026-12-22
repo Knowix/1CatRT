@@ -204,40 +204,59 @@ pub fn dequant_q4_k_to_f16(src: &[u8], dst_f16: &mut [u16]) -> Result<()> {
     Ok(())
 }
 
+/// One GGML `block_q5_K` (176 B: fp16 d, fp16 dmin, 12 B 6-bit scale/min pairs, 32 B high
+/// bits, 128 B low nibbles) as `dequantize_row_q5_K` computes it: `d1 * q - m1` with
+/// `d1 = d * sc`, `m1 = dmin * m` in FP32. `d * sc` and `d1 * q` are exact in FP32
+/// (at most 11 + 6 + 5 significant bits), so only the final subtraction rounds and a
+/// fused multiply-add gives the same bits.
+#[inline]
+fn q5_k_block_f32(blk: &[u8], mut emit: impl FnMut(usize, f32)) {
+    let d = read_f16_le(&blk[0..2]);
+    let dmin = read_f16_le(&blk[2..4]);
+    let scales = &blk[4..16];
+    let qh = &blk[16..48];
+    let qs = &blk[48..176];
+    for group in 0..4 {
+        let is = group * 2;
+        let (sc1, m1_u8) = get_scale_min_k4(is, scales);
+        let (sc2, m2_u8) = get_scale_min_k4(is + 1, scales);
+        let d1 = d * (sc1 as f32);
+        let m1 = dmin * (m1_u8 as f32);
+        let d2 = d * (sc2 as f32);
+        let m2 = dmin * (m2_u8 as f32);
+
+        let u1 = 1u8 << (2 * group);
+        let u2 = 1u8 << (2 * group + 1);
+        let ql = &qs[group * 32..(group + 1) * 32];
+        let j = group * 64;
+        for l in 0..32 {
+            let q1 = (ql[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+            emit(j + l, d1 * (q1 as f32) - m1);
+        }
+        for l in 0..32 {
+            let q2 = (ql[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+            emit(j + 32 + l, d2 * (q2 as f32) - m2);
+        }
+    }
+}
+
 /// Bit-exact GGML `Q5_K` (176B / 256 elems) -> IEEE 754 binary16.
 pub fn dequant_q5_k_to_f16(src: &[u8], dst_f16: &mut [u16]) -> Result<()> {
     let n_blocks = validate_block_buffers("Q5_K", 256, 176, src.len(), dst_f16.len())?;
     for b in 0..n_blocks {
-        let blk = &src[b * 176..(b + 1) * 176];
-        let d = read_f16_le(&blk[0..2]);
-        let dmin = read_f16_le(&blk[2..4]);
-        let scales = &blk[4..16];
-        let qh = &blk[16..48];
-        let qs = &blk[48..176];
         let out = &mut dst_f16[b * 256..(b + 1) * 256];
+        q5_k_block_f32(&src[b * 176..(b + 1) * 176], |i, v| out[i] = f32_to_f16(v));
+    }
+    Ok(())
+}
 
-        for group in 0..4 {
-            let is = group * 2;
-            let (sc1, m1_u8) = get_scale_min_k4(is, scales);
-            let (sc2, m2_u8) = get_scale_min_k4(is + 1, scales);
-            let d1 = d * (sc1 as f32);
-            let m1 = dmin * (m1_u8 as f32);
-            let d2 = d * (sc2 as f32);
-            let m2 = dmin * (m2_u8 as f32);
-
-            let u1 = 1u8 << (2 * group);
-            let u2 = 1u8 << (2 * group + 1);
-            let ql = &qs[group * 32..(group + 1) * 32];
-            let j = group * 64;
-            for l in 0..32 {
-                let q1 = (ql[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
-                out[j + l] = f32_to_f16(d1 * (q1 as f32) - m1);
-            }
-            for l in 0..32 {
-                let q2 = (ql[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
-                out[j + 32 + l] = f32_to_f16(d2 * (q2 as f32) - m2);
-            }
-        }
+/// Bit-exact GGML `Q5_K` (176B / 256 elems) -> FP32, the same bits as ggml's
+/// `dequantize_row_q5_K`.
+pub fn dequant_q5_k_to_f32(src: &[u8], dst_f32: &mut [f32]) -> Result<()> {
+    let n_blocks = validate_block_buffers("Q5_K", 256, 176, src.len(), dst_f32.len())?;
+    for b in 0..n_blocks {
+        let out = &mut dst_f32[b * 256..(b + 1) * 256];
+        q5_k_block_f32(&src[b * 176..(b + 1) * 176], |i, v| out[i] = v);
     }
     Ok(())
 }

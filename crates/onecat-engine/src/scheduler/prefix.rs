@@ -5,12 +5,13 @@
 use anyhow::Result;
 use onecat_kv::{
     CheckpointTier, HiCachePrefetchOp, HybridCacheTierMetrics, HybridCheckpointLevel,
-    HybridPrefixCache, HybridStateKind, PrefixKey, PrefixL2Match, PrefixMatch, RadixEvictionPolicy,
-    SparseCheckpointPolicy,
+    HybridPrefixCache, HybridPrefixEntry, HybridStateKind, PrefixKey, PrefixL2Match, PrefixMatch,
+    RadixEvictionPolicy, SparseCheckpointPolicy,
 };
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
+use super::prompt_skip::prompt_skip_target_allowed;
 use super::vision_prefix::{common_multimodal_prefix_len, image_spans, last_block_hash_for_prefix};
 use super::{ContinuousScheduler, SchedulePolicy};
 
@@ -38,6 +39,14 @@ pub(super) struct AdmittedPrefixPlan {
     pub(super) checkpoint_targets: Vec<usize>,
     pub(super) periodic_checkpoints: Vec<usize>,
     pub(super) split_checkpoints: Vec<usize>,
+    /// The restored snapshot is a turn end (W26 `PROMPT_SKIP_MARKS=turns`, see [`is_turn_end`]).
+    pub(super) restored_turn_end: bool,
+}
+
+/// A snapshot saved at the end of an earlier prompt (tier Endpoint, or Superseded after a later turn extended it), not a
+/// periodic mark and not a shared beginning (CP-54 F-61-1). Parked (L2) restores are never counted: their tier is not kept.
+pub(super) fn is_turn_end(e: &HybridPrefixEntry) -> bool {
+    e.tier != CheckpointTier::Periodic && !e.is_fork
 }
 
 /// Plans sorted, deduplicated recurrent-state checkpoint offsets strictly inside
@@ -225,6 +234,13 @@ impl ContinuousScheduler {
     pub fn enable_hicache(&mut self, max_bytes: usize, bytes_per_block: usize) {
         if self.allow_prefix_reuse && max_bytes > 0 && bytes_per_block > 0 {
             self.kv_pool.enable_hicache(max_bytes, bytes_per_block);
+        }
+    }
+
+    /// Enables the L2 host tier with the exact park layout (`onecat_kv::ParkLayout`).
+    pub fn enable_park(&mut self, layout: onecat_kv::ParkLayout, bytes_per_block: usize) {
+        if self.allow_prefix_reuse && bytes_per_block > 0 {
+            self.kv_pool.enable_park(layout, bytes_per_block);
         }
     }
 
@@ -470,6 +486,12 @@ impl ContinuousScheduler {
             );
             (kv_blocks, 0, kv_blocks)
         }
+    }
+
+    /// Prompt tokens an admission of `req` could restore now (GPU or host tier).
+    pub(super) fn reusable_prefix_tokens(&self, req: &GenerateRequest) -> usize {
+        let (l1, l2, _) = self.waiting_lpm_score(req);
+        (l1 + l2) * self.kv_pool.block_size()
     }
 
     /// Selects the next waiting queue index to admit using configured [`SchedulePolicy`]
@@ -732,18 +754,17 @@ impl ContinuousScheduler {
             let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
-                if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
-                    if let Ok(p_idx) = peer.periodic_checkpoints.binary_search(&aligned) {
-                        peer.periodic_checkpoints.remove(p_idx);
-                    }
-                    if peer.checkpoint_targets.binary_search(&aligned).is_err() {
-                        peer.checkpoint_targets.push(aligned);
-                        peer.checkpoint_targets.sort_unstable();
-                    }
-                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
-                        peer.split_checkpoints.push(aligned);
-                        peer.split_checkpoints.sort_unstable();
-                    }
+                if has_hybrid
+                    && peer.prompt_processed < aligned
+                    && aligned < peer_prompt.len()
+                    && prompt_skip_target_allowed(
+                        &self.prompt_skip_exact_from,
+                        peer.req.id,
+                        aligned,
+                        "split target",
+                    )
+                {
+                    peer.add_split_target(aligned);
                 }
             }
         }
@@ -762,6 +783,7 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Result<AdmittedPrefixPlan> {
+        self.prompt_skip_forget(seq_id);
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
 
@@ -774,6 +796,7 @@ impl ContinuousScheduler {
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
                 split_checkpoints: Vec::new(),
+                restored_turn_end: false,
             });
         }
 
@@ -854,6 +877,7 @@ impl ContinuousScheduler {
                             checkpoint_targets: targets,
                             periodic_checkpoints: periodic,
                             split_checkpoints: splits,
+                            restored_turn_end: false,
                         });
                     }
                     for op in &mut prefetch_ops {
@@ -877,13 +901,16 @@ impl ContinuousScheduler {
             let hit = self.hybrid_cache.as_mut().and_then(|hc| {
                 hc.lookup_longest_prefix_mut(&self.kv_pool, resident)
                     .and_then(|(matched_blocks, entry)| match entry.state {
-                        HybridStateKind::GdnSlot(src_slot) if matched_blocks > 0 => {
-                            Some((matched_blocks, src_slot, resident[matched_blocks - 1]))
-                        }
+                        HybridStateKind::GdnSlot(src_slot) if matched_blocks > 0 => Some((
+                            matched_blocks,
+                            src_slot,
+                            resident[matched_blocks - 1],
+                            is_turn_end(entry),
+                        )),
                         _ => None,
                     })
             });
-            if let Some((matched_blocks, src_slot, boundary_hash)) = hit {
+            if let Some((matched_blocks, src_slot, boundary_hash, turn_end)) = hit {
                 let m =
                     self.register_kv_prefix(seq_id, prompt_tokens, images, tenant, matched_blocks)?;
                 if m.cached_blocks == matched_blocks && m.cached_tokens > 0 {
@@ -906,17 +933,18 @@ impl ContinuousScheduler {
                         checkpoint_targets: targets,
                         periodic_checkpoints: periodic,
                         split_checkpoints: splits,
+                        restored_turn_end: turn_end,
                     });
                 }
                 self.kv_pool.free_sequence(seq_id);
                 let partial_slice = &resident[..m.cached_blocks];
                 if m.cached_blocks > 0
-                    && let Some((shorter_blocks, shorter_slot, shorter_hash)) =
+                    && let Some((shorter_blocks, shorter_slot, shorter_hash, shorter_turn_end)) =
                         self.hybrid_cache.as_mut().and_then(|hc| {
                             hc.lookup_longest_prefix_mut(&self.kv_pool, partial_slice)
                                 .and_then(|(mb, entry)| match entry.state {
                                     HybridStateKind::GdnSlot(s) if mb > 0 => {
-                                        Some((mb, s, resident[mb - 1]))
+                                        Some((mb, s, resident[mb - 1], is_turn_end(entry)))
                                     }
                                     _ => None,
                                 })
@@ -949,6 +977,7 @@ impl ContinuousScheduler {
                             checkpoint_targets: targets,
                             periodic_checkpoints: periodic,
                             split_checkpoints: splits,
+                            restored_turn_end: shorter_turn_end,
                         });
                     }
                     self.kv_pool.free_sequence(seq_id);
@@ -964,6 +993,7 @@ impl ContinuousScheduler {
                 checkpoint_targets: targets,
                 periodic_checkpoints: periodic,
                 split_checkpoints: splits,
+                restored_turn_end: false,
             });
         }
 
@@ -990,6 +1020,7 @@ impl ContinuousScheduler {
                 checkpoint_targets: Vec::new(),
                 periodic_checkpoints: Vec::new(),
                 split_checkpoints: Vec::new(),
+                restored_turn_end: false,
             });
         }
 
@@ -1005,6 +1036,7 @@ impl ContinuousScheduler {
             checkpoint_targets: Vec::new(),
             periodic_checkpoints: Vec::new(),
             split_checkpoints: Vec::new(),
+            restored_turn_end: false,
         })
     }
 
@@ -1105,6 +1137,9 @@ impl ContinuousScheduler {
         {
             return;
         }
+        if !self.prompt_skip_save_allowed(seq_idx, end_len) {
+            return;
+        }
         let tier = if self.running[seq_idx]
             .periodic_checkpoints
             .binary_search(&end_len)
@@ -1143,6 +1178,7 @@ impl ContinuousScheduler {
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
+            super::prompt_skip::log_snapshot_save(seq_id, end_len, dst_prefix_slot);
         }
     }
 
