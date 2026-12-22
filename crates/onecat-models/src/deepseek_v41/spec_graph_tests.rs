@@ -157,6 +157,7 @@ fn sync_rows_match_the_eager_commit_rows_then_padding() {
         accept_idx: vec![2, 0],
         base_pos: vec![100, 50],
         k1: 4,
+        row_stride: 4,
     };
     let (slots, pos) = dspark_commit_rows(&commit);
     let (s, p) = pad_ctx_rows(&slots, &pos, 4 * commit.k1).expect("pad");

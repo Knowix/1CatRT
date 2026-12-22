@@ -36,6 +36,7 @@ use crate::{ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 use super::DeepseekV41Rank;
 use super::spec_graph::{ENV_SPEC_GRAPHS, SpecGraphState, parse_spec_graphs};
 use super::spec_lookup::LookupConfig;
+use super::spec_multi::{SpecMulti, multi_set_without_spec, spec_multi_for};
 use super::spec_phase::{ENV_SPEC_PHASES, Phase, PhaseTimer};
 use super::spec_prefetch::{ENV_SPEC_ENGRAM_PREFETCH, parse_engram_prefetch};
 use super::spec_solo::{ENV_SPEC_SOLO, SoloMode, spec_solo_for};
@@ -156,6 +157,8 @@ pub struct SpecCommit {
     pub accept_idx: Vec<i32>,
     pub base_pos: Vec<i32>,
     pub k1: usize,
+    /// Verify rows per sequence: `k1`, or `w + 1` after a cut round of 2+ chats (W30 spec_multi.rs).
+    pub row_stride: usize,
 }
 
 impl SpecSlots {
@@ -329,6 +332,7 @@ impl SpecSlots {
             accept_idx,
             base_pos: p.base_pos,
             k1: p.k1,
+            row_stride: p.k1,
         }))
     }
 
@@ -434,6 +438,10 @@ pub struct Dsv41Spec {
     pub window: SpecWindow, // ONECAT_DSV41_SPEC_CONF / _WINDOW (spec_window.rs); off by default
     /// W27 `ONECAT_DSV41_SPEC_SOLO` (spec_solo.rs); `None` = off (default).
     pub solo: Option<SoloMode>,
+    /// W30 `ONECAT_DSV41_SPEC_MULTI` (spec_multi.rs); `writers` 1 = off (default).
+    pub multi: SpecMulti,
+    /// Verify rows per sequence of the last graph round when it cut 2+ chats (taken by its sync).
+    pub(super) cut_w1: Option<usize>,
 }
 
 impl Dsv41Spec {
@@ -469,6 +477,7 @@ impl Dsv41Spec {
     ) -> Result<Option<Self>> {
         // W27 (CP-50 ON-5): read before the drafting-off return, so a set switch without drafting stops the load.
         let solo = spec_solo_for(&cfg, get(ENV_SPEC_SOLO).as_deref())?;
+        multi_set_without_spec(&cfg, &get)?; // W30: likewise
         match cfg.mode {
             SpecMode::Off => return Ok(None),
             SpecMode::Dspark => {
@@ -503,7 +512,9 @@ impl Dsv41Spec {
         let graphs = (graphs_on && cudagraph).then(SpecGraphState::default);
         let phases = PhaseTimer::parse(get(ENV_SPEC_PHASES).as_deref())?;
         let engram_prefetch = parse_engram_prefetch(get(ENV_SPEC_ENGRAM_PREFETCH).as_deref())?;
-        let window = SpecWindow::build(&get, &cfg, graphs.is_some(), rank)?;
+        let mut window = SpecWindow::build(&get, &cfg, graphs.is_some(), rank)?;
+        let multi = spec_multi_for(&cfg, solo, &window.cfg, graphs.is_some(), max_batch, &get)?;
+        window.multi = multi.writers;
         let slots = SpecSlots::new(max_batch, cfg.k, num_prefix_slots);
         let ngram = NgramLookupDrafter::new(cfg.k, max_batch, max_batch + 2);
         if rank == 0 {
@@ -519,6 +530,7 @@ impl Dsv41Spec {
                 phases = phases.on(),
                 engram_prefetch,
                 solo = ?solo,
+                multi = multi.writers,
                 "DSV41 speculative decoding ON (greedy verify)"
             );
         }
@@ -535,6 +547,8 @@ impl Dsv41Spec {
             engram_prefetch,
             window,
             solo,
+            multi,
+            cut_w1: None,
         }))
     }
 
@@ -734,9 +748,12 @@ impl DeepseekV41Rank {
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
-        let Some(commit) = self.spec_mut()?.sync(sync)? else {
+        let s = self.spec_mut()?;
+        let cut_w1 = s.cut_w1.take();
+        let Some(mut commit) = s.sync(sync)? else {
             return Ok(());
         };
+        commit.row_stride = cut_w1.unwrap_or(commit.k1);
         self.commit_verify_accept(&commit.phys, &commit.accept_idx, commit.k1 as i32, stream)?;
         if self.spec_graph_sync(graph_cache, &commit, stream)? {
             return Ok(());

@@ -18,6 +18,7 @@ mod prompt_lookahead;
 mod prompt_skip;
 mod shared_wait;
 mod spec_cost;
+mod spec_multi;
 mod spec_solo;
 mod vision_prefix;
 
@@ -296,6 +297,8 @@ pub struct ContinuousScheduler {
     pub(super) mtp_max_batch: usize,
     /// W27 solo drafting (spec_solo.rs); `None` = off.
     pub(super) spec_solo: Option<onecat_models::SpecSolo>,
+    /// W30 shared draft rounds (spec_multi.rs): the gate; unused when off.
+    pub(super) multi_gate: spec_multi::MultiGate,
     /// W29 drafter loan (drafter_loan.rs); `None` = off.
     pub(super) drafter_loan: Option<drafter_loan::LoanPolicy>,
     pub(super) adaptive_spec: AdaptiveSpecController,
@@ -386,6 +389,7 @@ impl ContinuousScheduler {
             mtp_steps,
             mtp_max_batch,
             spec_solo: None,
+            multi_gate: spec_multi::MultiGate::default(),
             drafter_loan: None,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
             pending_cost: None,
@@ -1408,6 +1412,10 @@ mod prefill_order_tests;
 #[cfg(test)]
 #[path = "spec_solo_tests.rs"]
 mod spec_solo_tests;
+
+#[cfg(test)]
+#[path = "spec_multi_tests.rs"]
+mod spec_multi_tests;
 
 #[cfg(test)]
 #[path = "spec_solo_sim_tests.rs"]

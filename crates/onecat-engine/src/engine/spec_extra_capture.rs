@@ -68,7 +68,11 @@ pub(super) fn capture_extra_verify_widths(
     max_k: usize,
     stream: OnecatStream,
 ) -> Result<()> {
-    let widths = extra_verify_widths(&runner.spec_capture_widths(), max_k, ctx.plan.spec_dynamic);
+    let mut widths =
+        extra_verify_widths(&runner.spec_capture_widths(), max_k, ctx.plan.spec_dynamic);
+    // W30 `ONECAT_DSV41_SPEC_MULTI`: for 2+ chats only the widths of at most 8 rows (no-op when off).
+    let solo = runner.spec_solo();
+    widths.retain(|&w| onecat_models::SpecSolo::keeps_verify_width(solo, bucket, w, max_k));
     for &w in &widths {
         let key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k);
         capture_verify(

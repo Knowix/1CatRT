@@ -12,6 +12,7 @@ use super::agree_spec_solo;
 const LEAN: Option<SpecSolo> = Some(SpecSolo {
     lean: true,
     max_kv: 16_384,
+    multi: 1,
 });
 
 fn report(rank: usize, spec_solo: Option<SpecSolo>, mtp_max_batch: usize) -> RankInitReport {
@@ -60,11 +61,13 @@ fn ranks_must_agree_or_the_start_stops() {
     other_kv[3].spec_solo = Some(SpecSolo {
         lean: true,
         max_kv: 8_192,
+        multi: 1,
     });
     let mut other_mode = ranks(LEAN, 1);
     other_mode[0].spec_solo = Some(SpecSolo {
         lean: false,
         max_kv: 16_384,
+        multi: 1,
     });
     for (name, r) in [
         ("one off", one_off),
@@ -134,4 +137,20 @@ fn wake_rebuild_keeps_the_switch_or_refuses_the_wake() {
     )
     .unwrap();
     assert_eq!(s.spec_solo(), None);
+}
+
+#[test]
+fn w30_multi_lets_the_draft_batch_reach_the_switch() {
+    let m3 = Some(SpecSolo {
+        lean: true,
+        max_kv: 16_384,
+        multi: 3,
+    });
+    assert_eq!(agree_spec_solo(&ranks(m3, 3), 4).unwrap(), m3);
+    assert_eq!(agree_spec_solo(&ranks(m3, 2), 4).unwrap(), m3);
+    let err = agree_spec_solo(&ranks(m3, 4), 4).unwrap_err().to_string();
+    assert!(err.contains("not <= 3"), "{err}");
+    // W27 alone (multi 1): still exactly the old rule and message.
+    let err = agree_spec_solo(&ranks(LEAN, 2), 4).unwrap_err().to_string();
+    assert!(err.contains("[2, 2, 2, 2], not 1:"), "{err}");
 }

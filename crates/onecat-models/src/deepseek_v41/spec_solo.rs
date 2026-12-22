@@ -74,7 +74,20 @@ pub fn spec_solo_from_env() -> Result<Option<SoloMode>> {
 
 /// Whether a normal step writes drafter context: always, except a pure decode step of 2+ rows under `lean`.
 pub fn step_commits_ctx(mode: Option<SoloMode>, pure_decode: bool, rows: usize) -> bool {
-    !(mode.is_some_and(SoloMode::lean) && pure_decode && rows > 1)
+    step_commits_ctx_multi(mode, pure_decode, rows, 1)
+}
+
+/// As `step_commits_ctx`, with W30's `ONECAT_DSV41_SPEC_MULTI` (`multi` 1 = off): under `lean` a pure decode step
+/// of up to `multi` rows keeps its drafter context too (its chats may draft together in the next step), rounded up
+/// to a power of two: 3 writers replay the 4-row decode graph unless `ONECAT_GRAPH_EXACT_ROWS` lists 3, and the
+/// graph's answer is keyed by its bucket.
+pub fn step_commits_ctx_multi(
+    mode: Option<SoloMode>,
+    pure_decode: bool,
+    rows: usize,
+    multi: usize,
+) -> bool {
+    !(mode.is_some_and(SoloMode::lean) && pure_decode && rows > multi.max(1).next_power_of_two())
 }
 
 /// `long_graph.rs`: drafting keeps the long decode graphs off, unless solo drafting is on (no round above the
@@ -85,7 +98,8 @@ pub fn drafting_blocks_long_graphs(spec: SpecMode, solo: Option<SoloMode>) -> bo
 
 /// Whether the decode graph of `bucket` captures and commits drafter context: not for 2+ rows under `lean`.
 pub fn decode_graph_commits(spec: Option<&Dsv41Spec>, bucket: usize) -> bool {
-    step_commits_ctx(spec.and_then(|s| s.solo), true, bucket)
+    let multi = spec.map_or(1, |s| s.multi.writers);
+    step_commits_ctx_multi(spec.and_then(|s| s.solo), true, bucket, multi)
 }
 
 /// `ModelRunner::spec_solo` of the DeepSeek runner. Graph rounds stop at the verify graphs' capture length (the
@@ -104,6 +118,7 @@ pub fn runner_spec_solo(
     Some(crate::SpecSolo {
         lean: s.solo?.lean(),
         max_kv,
+        multi: s.multi.writers,
     })
 }
 
@@ -237,7 +252,13 @@ mod tests {
     #[test]
     fn runner_reports_the_verify_graph_cap() {
         let lean = spec("dspark", "lean", true).unwrap().unwrap();
-        let want = |max_kv| Some(crate::SpecSolo { lean: true, max_kv });
+        let want = |max_kv| {
+            Some(crate::SpecSolo {
+                lean: true,
+                max_kv,
+                multi: 1,
+            })
+        };
         assert_eq!(runner_spec_solo(Some(&lean), 262_144), want(16_384));
         assert_eq!(runner_spec_solo(Some(&lean), 8_192), want(8_192));
         let eager = spec("dspark", "ring", false).unwrap().unwrap();
@@ -253,6 +274,7 @@ mod tests {
         let on = Some(crate::SpecSolo {
             lean: true,
             max_kv: 16_384,
+            multi: 1,
         });
         assert_eq!(crate::SpecSolo::draft_batch(None, 5), 5);
         assert_eq!(crate::SpecSolo::draft_batch(on, 5), 1);

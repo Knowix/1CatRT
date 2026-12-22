@@ -79,7 +79,11 @@ pub(super) fn sched(
 }
 
 pub(super) fn lean(max_kv: usize) -> Option<SpecSolo> {
-    Some(SpecSolo { lean: true, max_kv })
+    Some(SpecSolo {
+        lean: true,
+        max_kv,
+        multi: 1,
+    })
 }
 
 /// One work item, committed with fixed tokens. Returns a short label: `P`, `D a,b`, `R a`.

@@ -38,9 +38,16 @@ pub(super) fn agree_spec_solo(
         "ranks disagree on ONECAT_DSV41_SPEC_SOLO ({all:?}): fault, start stopped"
     );
     let batch: Vec<usize> = reports.iter().map(|r| r.mtp_max_batch).collect();
+    // W30 `ONECAT_DSV41_SPEC_MULTI`: up to `multi` rows (1 when off, W27's rule).
+    let cap = onecat_models::SpecSolo::multi_of(first);
     anyhow::ensure!(
-        first.is_none() || active_mtp_steps == 0 || batch.iter().all(|&b| b <= 1),
-        "ONECAT_DSV41_SPEC_SOLO is on but the draft batch is {batch:?}, not 1: fault, start stopped"
+        first.is_none() || active_mtp_steps == 0 || batch.iter().all(|&b| b <= cap),
+        "ONECAT_DSV41_SPEC_SOLO is on but the draft batch is {batch:?}, not {}: fault, start stopped",
+        if cap == 1 {
+            "1".to_string()
+        } else {
+            format!("<= {cap}")
+        }
     );
     Ok(first.filter(|_| active_mtp_steps > 0))
 }

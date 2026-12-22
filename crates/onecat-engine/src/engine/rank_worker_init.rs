@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use onecat_kv::{HICACHE_SKIP_KV_EVICT_L1_BLOCK, HiCacheEvictOp, HiCachePrefetchOp};
-use onecat_models::blocks::{GraphBucketPolicy, PagedKvArena};
+use onecat_models::blocks::PagedKvArena;
 use onecat_models::{
     GraphKvLimits, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner,
     build_model_runner, prepare_keyed_capture, spec_graph_key, start_rank_sidecar_prefetch,
@@ -635,14 +635,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
     } else {
         Vec::new()
     };
-    let all_mtp: Vec<usize> = MTP_GRAPH_BUCKETS
-        .into_iter()
-        .filter(|&b| b <= mtp_max_b)
-        .collect();
+    let multi = onecat_models::SpecSolo::multi_of(runner.spec_solo()); // W30, 1 = off
+    let all_mtp = super::spec_multi_buckets::mtp_buckets(mtp_max_b, multi);
     let mut mtp_aborted = false;
     if ctx.plan.enable_cudagraph && runner.has_mtp() && !spec_capture_widths.is_empty() {
-        let eager_mtp =
-            GraphBucketPolicy::priority_eager_with_lazy(mtp_max_b).select_eager_buckets(&all_mtp);
+        let eager_mtp = super::spec_multi_buckets::eager_mtp_policy(mtp_max_b, multi)
+            .select_eager_buckets(&all_mtp);
         let mut eager_common_ks: Option<Vec<usize>> = None;
         for &bucket in &eager_mtp {
             let mut ok_ks = Vec::with_capacity(spec_capture_widths.len());

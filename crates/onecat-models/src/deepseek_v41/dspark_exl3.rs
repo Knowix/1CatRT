@@ -110,19 +110,11 @@ pub(super) fn dspark_expected_names() -> (BTreeSet<String>, BTreeSet<String>) {
     (raw, dense)
 }
 
-/// Ctx-commit rows of a verify round: row `i * k1 + j` keeps `phys[i]` when the sequence survives and
-/// `j <= accept_idx[i]` (the anchor plus the accepted drafts), else -1; positions `base_pos[i] + j`.
+/// Ctx-commit rows of a verify round: row `i * row_stride + j` keeps `phys[i]` when the sequence survives and
+/// `j <= accept_idx[i]` (the anchor plus the accepted drafts), else -1; positions `base_pos[i] + j`. The stride is
+/// `k1`, or the verify's `w + 1` after a cut round of 2+ chats (W30): the aux rows sit at the verify's rows.
 pub(super) fn dspark_commit_rows(c: &SpecCommit) -> (Vec<i32>, Vec<i32>) {
-    let n = c.phys.len() * c.k1;
-    let (mut slots, mut pos) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for (i, &ph) in c.phys.iter().enumerate() {
-        let acc = c.accept_idx.get(i).copied().unwrap_or(0);
-        for j in 0..c.k1 as i32 {
-            slots.push(if ph >= 0 && j <= acc { ph } else { -1 });
-            pos.push(c.base_pos.get(i).copied().unwrap_or(0) + j);
-        }
-    }
-    (slots, pos)
+    super::spec_multi::commit_rows(&c.phys, &c.accept_idx, &c.base_pos, c.row_stride)
 }
 
 /// Byte offset in `d_block_in` of rank `r`'s `cols` outputs of row `row` after the per-row
@@ -445,9 +437,12 @@ impl DeepseekV41Rank {
             return Ok(());
         }
         // W27 `SPEC_SOLO=lean`: a plain step of 2+ rows writes no drafter context (spec_solo.rs).
-        let solo = self.spec.as_ref().and_then(|s| s.solo);
+        let (solo, multi) = self
+            .spec
+            .as_ref()
+            .map_or((None, 1), |s| (s.solo, s.multi.writers));
         let rows = mapped.num_seqs.max(0) as usize;
-        if !super::spec_solo::step_commits_ctx(solo, mapped.is_pure_decode, rows) {
+        if !super::spec_solo::step_commits_ctx_multi(solo, mapped.is_pure_decode, rows, multi) {
             self.spec_drop_prefill_capture();
             return Ok(());
         }
