@@ -733,6 +733,11 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
         self.lend_check_drafter("round")?;
+        // CP-81 F-2: a cut round of 2+ chats that got no sync (all its chats finished) must not leave its row
+        // stride behind for a later eager round.
+        if let Ok(s) = self.spec_mut() {
+            s.cut_w1 = None;
+        }
         match self.spec_graph_round(sess, comm, graph_cache, round, bucket_size, stream)? {
             Some(out) => Ok(out),
             None => self.spec_execute_round(sess, comm, round, stream),

@@ -436,6 +436,8 @@ impl DeepseekV41Rank {
             let s = self.spec_mut()?;
             let round_no = s.stats.rounds + 1;
             s.window.note_round(round_no, &conf, w, k);
+            // W30: the sync commits a cut round of 2+ chats at the verify's own row stride.
+            s.cut_w1 = (b >= 2 && w < k).then_some(w + 1);
         }
         let cut = if w < k {
             Some((cut_round(round, w)?, cut_drafts(&drafts, b, k, w)))

@@ -67,6 +67,7 @@ mod spec_lend;
 mod spec_lend_vmm;
 mod spec_long;
 mod spec_lookup;
+pub mod spec_multi;
 mod spec_phase;
 mod spec_prefetch;
 pub mod spec_solo;

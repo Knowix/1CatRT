@@ -14,6 +14,7 @@ fn commit(phys: &[i32], acc: &[i32], base: &[i32], k1: usize) -> SpecCommit {
         accept_idx: acc.to_vec(),
         base_pos: base.to_vec(),
         k1,
+        row_stride: k1,
     }
 }
 

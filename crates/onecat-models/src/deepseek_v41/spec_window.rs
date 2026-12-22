@@ -251,6 +251,9 @@ struct PendingConf {
 pub struct SpecWindow {
     pub cfg: WindowConfig,
     pub stats: WindowStats,
+    /// W30 `ONECAT_DSV41_SPEC_MULTI`: rounds of 2..=`multi` greedy chats verify one common width
+    /// (`spec_multi::common_width`); 1 = off.
+    pub multi: usize,
     rank: usize,
     pending: Option<PendingConf>,
 }
@@ -260,6 +263,7 @@ impl SpecWindow {
         Self {
             cfg,
             stats: WindowStats::default(),
+            multi: 1,
             rank,
             pending: None,
         }
@@ -304,8 +308,13 @@ impl SpecWindow {
             return k;
         }
         self.stats.rounds += 1;
-        let want = cut_width(conf, self.cfg.policy, self.cfg.min_w, k);
-        let w = if want < k && (!greedy || b != 1 || !has_width(want)) {
+        let shared = greedy && (2..=self.multi).contains(&b);
+        let want = if shared {
+            super::spec_multi::common_width(conf, b, k, self.cfg.min_w, &has_width).unwrap_or(k)
+        } else {
+            cut_width(conf, self.cfg.policy, self.cfg.min_w, k)
+        };
+        let w = if want < k && (!greedy || (b != 1 && !shared) || !has_width(want)) {
             self.stats.skipped += 1;
             k
         } else {

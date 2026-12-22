@@ -15,6 +15,7 @@ mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
 mod spec_extra_capture;
+mod spec_multi_buckets;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;

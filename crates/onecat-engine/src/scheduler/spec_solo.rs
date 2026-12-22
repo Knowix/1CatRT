@@ -27,6 +27,7 @@ impl ContinuousScheduler {
             tracing::info!(
                 lean = s.lean,
                 max_kv = s.max_kv,
+                multi = s.multi,
                 draft_slots = self.mtp_slot_cap(),
                 draft_batch = self.mtp_max_batch,
                 limits = "greedy requests only; tokens can differ from plain decoding at near-ties \
@@ -57,13 +58,17 @@ impl ContinuousScheduler {
             .is_none_or(|s| kv_len.saturating_add(width + 1) <= s.max_kv)
     }
 
-    /// Solo with two or more writers: all of them, in row order, for one plain step. `None` otherwise.
+    /// Solo with two or more writers: all of them, in row order, for one plain step. `None` otherwise, and when
+    /// W30's shared round runs instead (`multi_round_ok`, spec_multi.rs; never when that switch is off).
     pub(super) fn solo_plain_rows(
-        &self,
+        &mut self,
         draft: &[usize],
         ordinary: &[usize],
     ) -> Option<Vec<usize>> {
-        if self.spec_solo.is_none() || draft.len() + ordinary.len() < 2 {
+        if self.spec_solo.is_none()
+            || draft.len() + ordinary.len() < 2
+            || self.multi_round_ok(draft, ordinary)
+        {
             return None;
         }
         let mut rows: Vec<usize> = draft.iter().chain(ordinary).copied().collect();
