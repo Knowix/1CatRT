@@ -1367,6 +1367,9 @@ mod hybrid_checkpoint_tests;
 mod prefix_share_tests;
 
 #[cfg(test)]
+#[path = "moe_ar16_hint_tests.rs"]
+mod moe_ar16_hint_tests;
+#[cfg(test)]
 mod prompt_lookahead_tests;
 #[cfg(test)]
 #[path = "prompt_skip_layered_tests.rs"]

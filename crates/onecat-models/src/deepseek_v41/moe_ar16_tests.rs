@@ -104,10 +104,11 @@ fn switch_parses_like_the_other_dsv41_flags() {
 }
 
 #[test]
-fn only_prefill_steps_use_the_fp16_wire() {
+fn only_prompt_reading_steps_of_17_rows_use_the_fp16_wire() {
     assert_eq!(MOE_AR16_MIN_Q_LEN, 16);
-    let on = MoeAr16::for_test(true, 4);
-    // decode (1), MTP / DSpark verify (2..=5), short steps up to 16: FP32 sum unchanged.
+    let mut on = MoeAr16::for_test(true, 4);
+    on.note(true, false); // a step built by build_prefill_step
+    // prompt chunks of 16 rows or fewer (tails), and graph captures with decode / verify dims: FP32 sum unchanged.
     for q in [0, 1, 2, 3, 4, 5, 8, 16] {
         assert!(!step_is_prefill(q) && !on.on_for_step(q), "max_q_len {q}");
     }
@@ -115,11 +116,64 @@ fn only_prefill_steps_use_the_fp16_wire() {
     for q in [17, 64, 420, 512, 2048] {
         assert!(on.on_for_step(q), "max_q_len {q}");
     }
+    // rule (a): a step that is not prompt rows only (decode, verify, jump-forward, Prefill Lane, PP) never, at any length.
+    for (prompt_rows, pure_decode) in [(false, false), (false, true), (true, true)] {
+        on.note(prompt_rows, pure_decode);
+        for q in [1, 5, 17, 512] {
+            assert!(
+                !on.on_for_step(q),
+                "rows {prompt_rows} decode {pure_decode} q {q}"
+            );
+        }
+    }
     // flag off, or one rank (no all-reduce): never.
     for q in [1, 17, 512] {
-        assert!(!MoeAr16::for_test(false, 4).on_for_step(q));
-        assert!(!MoeAr16::for_test(true, 1).on_for_step(q));
+        let (mut off, mut one) = (MoeAr16::for_test(false, 4), MoeAr16::for_test(true, 1));
+        off.note(true, false);
+        one.note(true, false);
+        assert!(!off.on_for_step(q) && !one.on_for_step(q));
     }
+}
+
+#[test]
+fn w17_all_is_not_part_of_the_port() {
+    for v in ["all", "prefill", "ALL"] {
+        assert!(parse_switch(ENV_MOE_AR16, Some(v)).is_err(), "{v}");
+    }
+}
+
+/// The all-reduce path of an FP16 MoE sum (moe_ar16.rs header), checked against the C constants of this tree.
+#[test]
+fn fp16_moe_sums_never_take_the_hierarchical_paths() {
+    let c = |src: &str, name: &str| -> usize {
+        let at = src
+            .find(&format!("{name} ="))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        let rest = &src[at + name.len() + 2..];
+        rest.trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap()
+    };
+    let hier = include_str!("../../../../csrc/sm70/comm/nvlink_hier_tp4.cuh");
+    let chunk = include_str!("../../../../csrc/sm70/comm/nvlink_hier_chunk.cuh");
+    let common = include_str!("../../../../csrc/sm70/comm/nvlink_comm_common.cuh");
+    let (single, multi, oneshot) = (
+        c(hier, "kHierMaxBytes"),
+        c(chunk, "kHierArMultiRowMaxBytes"),
+        c(common, "kOneShotMaxElems"),
+    );
+    assert_eq!((single, multi, oneshot), (40_960, 163_840, 131_072));
+    const H: usize = 5_120;
+    let rows = (MOE_AR16_MIN_Q_LEN + 1) as usize; // the smallest step with an FP16 MoE sum
+    assert!(
+        rows * H * 2 > multi && rows * H * 2 > single,
+        "an FP16 MoE sum fits a hierarchical call"
+    );
+    // flat: one-shot up to 25 rows, RS+AG (write-once with ONECAT_FLAT_ONCE) from 26 rows.
+    assert!((25 * H..26 * H).contains(&oneshot));
 }
 
 #[test]

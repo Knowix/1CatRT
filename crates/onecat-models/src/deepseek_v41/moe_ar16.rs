@@ -1,18 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1CatRT optb/w17-fp16sum — opt-in FP16 wire for the MoE output all-reduce of PREFILL steps, with the
-// numerics of maya-volta-deepseek's DS4_AR_F16. Off by default: with the flag unset every existing
-// configuration runs the unchanged FP32 all-reduce. ROUNDING-CHANGING when on (never "lossless").
+// 1CatRT optb/w17-fp16sum (W17, PR #14), ported by W26 onto stack-fast13 — opt-in FP16 wire for the MoE output
+// all-reduce of PROMPT-READING steps, with the numerics of maya-volta-deepseek's DS4_AR_F16. Off by default: with the flag
+// unset every configuration runs the unchanged FP32 all-reduce. ROUNDING-CHANGING when on (never "lossless").
 //
-// `ONECAT_DSV41_MOE_AR16=1`. A step uses it when max_q_len > 16 (a prefill chunk; the same rule lever 3
-// uses in localkv.rs). Decode, MTP and DSpark verify steps (max_q_len <= 5) keep the FP32 sum. The rule
-// depends only on the step dims, which all TP ranks share, so all ranks call the same all-reduce.
+// `ONECAT_DSV41_MOE_AR16=1` (only `1`/`on`; W17's diagnostic `all` is not part of this port and is refused). A step uses the
+// FP16 wire when BOTH hold (W26 port rule):
+//   (a) every row of the step is a prompt row: the scheduler built it with `build_prefill_step` and set
+//       `PromptSkipHint::prompt_rows` (decode, MTP / DSpark verify, jump-forward, Prefill Lane and PP steps never set it);
+//   (b) max_q_len > 16 (W17's rule, the one lever 3 uses in localkv.rs): a step whose prompt chunks are all 16 rows or
+//       shorter keeps the FP32 sum.
+// So a decode or verify row never meets an FP16 sum, whatever runs beside it; a prompt row meets one only in a step with a
+// chunk of 17 rows or more. The rule depends only on the step input, which all TP ranks share, so all ranks call the same
+// all-reduce. A graph capture or replay has decode / verify dims (max_q_len <= 5), so (b) keeps it FP32 even if the noted
+// flag is stale.
+// Which all-reduce path such a sum takes (H = 5,120, FP16 = 10,240 B per row; a step has >= 17 rows = >= 174,080 B):
+//   hierarchical single (<= 40,960 B) and HIER_MULTIROW (<= 163,840 B): never (checked against the C source in the tests);
+//   LL all-reduce (full-mesh P2P only, <= 1,920 KiB): 17..192 rows when `all_p2p`; host-mapped TP4 (the lab): never;
+//   one-shot (count <= 131,072 values): 17..25 rows; RS+AG (and its write-once form, ONECAT_FLAT_ONCE): 26 rows and more.
+//   On full-mesh P2P, steps of 17..64 rows fuse the MoE sum into the next LL all-reduce + mHC at most layers (FP32, as
+//   before); the FP16 wire then only runs where that fusion is impossible.
+// Refused at start (flag_combos.rs): ROW_OWNED and ROW_TAIL (their reduce-scatter of rows replaces this all-reduce, FP32
+// only), PREFILL_COMM (pair prefill, on hold; its FP16 path was never run with this switch).
 // Rounding points per MoE block of such a step (TP4, after routed + shared are added in FP32):
 //   R1  each rank's FP32 partial `d_block_out_fp32` -> clamp to +-65,504 -> FP16, round to nearest even,
 //       written to `d_block_out_fp16` (free here: the post-attention transition has consumed it and the
 //       next layer's attention rewrites it).
-//   R2  the flat FP16 all-reduce (nvlink_allreduce.cu one-shot / RS+AG; the pair bulk mode writes the
-//       same bytes) widens the four FP16 partials, sums them in FP32 in rank order 0,1,2,3 and rounds the
-//       sum to FP16 (nearest even).
+//   R2  the flat FP16 all-reduce (nvlink_allreduce.cu one-shot / RS+AG) widens the four FP16 partials, sums them in FP32
+//       in rank order 0,1,2,3 and rounds the sum to FP16 (nearest even).
 //   W   FP16 sum -> FP32 into `d_block_out_fp32`: exact; +-inf from R2 -> +-65,504 (= Maya's saturated sum).
 // After W nothing changes: the mHC transition / expand adds `d_block_out_fp32` into the FP32 residual
 // `d_hidden_fp32` in FP32, as before. NaN is not clamped (stays visible); Maya clamps it.
@@ -28,6 +42,7 @@ use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, Oneca
 use tracing::info;
 
 use super::DeepseekV41Rank;
+use crate::StepInput;
 
 pub(super) const ENV_MOE_AR16: &str = "ONECAT_DSV41_MOE_AR16";
 pub(super) const ENV_MOE_AR16_SATLOG: &str = "ONECAT_DSV41_MOE_AR16_SATLOG";
@@ -61,7 +76,10 @@ struct SatLog {
 
 /// Per-rank switch state, read once at load.
 pub(super) struct MoeAr16 {
+    rank: usize,
     on: bool,
+    /// The noted eager step reads prompt rows only (rule (a) of the file header).
+    prompt_rows: bool,
     sat: Option<SatLog>,
 }
 
@@ -81,7 +99,7 @@ impl MoeAr16 {
             on,
             satlog,
             min_q_len = MOE_AR16_MIN_Q_LEN + 1,
-            "DeepSeek-V4.1 MoE all-reduce FP16 wire on prefill steps ({ENV_MOE_AR16}; rounding-changing)"
+            "DeepSeek-V4.1 MoE all-reduce FP16 wire on prompt-reading steps of 17+ rows ({ENV_MOE_AR16}; rounding-changing)"
         );
         let sat = if on && satlog {
             Some(SatLog {
@@ -94,12 +112,14 @@ impl MoeAr16 {
         } else {
             None
         };
-        Ok(Self::from_flags(on, tp_size, sat))
+        Ok(Self::from_flags(rank, on, tp_size, sat))
     }
 
-    fn from_flags(on: bool, tp_size: usize, sat: Option<SatLog>) -> Self {
+    fn from_flags(rank: usize, on: bool, tp_size: usize, sat: Option<SatLog>) -> Self {
         Self {
+            rank,
             on: on && tp_size > 1,
+            prompt_rows: false,
             sat,
         }
     }
@@ -107,13 +127,32 @@ impl MoeAr16 {
     /// The flag-off state (CPU tests).
     #[cfg(test)]
     pub(super) fn for_test(on: bool, tp_size: usize) -> Self {
-        Self::from_flags(on, tp_size, None)
+        Self::from_flags(1, on, tp_size, None)
     }
 
-    /// Whether this step's MoE sums go over the FP16 wire.
+    /// Notes rule (a) for the eager step being prepared (called from `upload_step_noting_skip`).
+    pub(super) fn note_step(&mut self, input: &StepInput) {
+        self.note(input.prompt_skip.prompt_rows, input.is_pure_decode);
+        // Evidence (like the W16 skip lines): one rank-0 line per eager step whose MoE sums take the FP16 wire.
+        if self.rank == 0 && self.on_for_step(input.max_q_len) {
+            info!(
+                first_pos = input.positions.first().copied().unwrap_or(-1),
+                rows = input.num_tokens,
+                seqs = input.num_seqs,
+                max_q_len = input.max_q_len,
+                "W17 MoE AR16 step: FP16 MoE sums"
+            );
+        }
+    }
+
+    pub(super) fn note(&mut self, prompt_rows: bool, is_pure_decode: bool) {
+        self.prompt_rows = prompt_rows && !is_pure_decode;
+    }
+
+    /// Whether this step's MoE sums go over the FP16 wire: rules (a) and (b) of the file header.
     #[inline]
     pub(super) fn on_for_step(&self, max_q_len: i32) -> bool {
-        self.on && step_is_prefill(max_q_len)
+        self.on && self.prompt_rows && step_is_prefill(max_q_len)
     }
 
     fn counters(&self) -> (DeviceMutPtr, DeviceMutPtr) {

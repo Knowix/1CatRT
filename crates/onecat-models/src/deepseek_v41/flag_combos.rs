@@ -7,7 +7,7 @@
 use anyhow::{Result, bail};
 
 /// `(switch A, switch B, reason)`.
-const REFUSED: [(&str, &str, &str); 5] = [
+const REFUSED: [(&str, &str, &str); 8] = [
     (
         "ONECAT_FLAT_ONCE",
         "ONECAT_PREFILL_COMM",
@@ -33,7 +33,16 @@ const REFUSED: [(&str, &str, &str); 5] = [
         "ONECAT_DSV41_ENGRAM_DUMP_DIR",
         ROW_OWNED_DUMP,
     ),
+    ("ONECAT_DSV41_MOE_AR16", "ONECAT_DSV41_ROW_OWNED", AR16_ROWS),
+    ("ONECAT_DSV41_MOE_AR16", "ONECAT_DSV41_ROW_TAIL", AR16_ROWS),
+    (
+        "ONECAT_DSV41_MOE_AR16",
+        "ONECAT_PREFILL_COMM",
+        "the pair prefill path (on hold) was never run with the FP16 MoE sum of this port",
+    ),
 ];
+const AR16_ROWS: &str = "the row-owned residual replaces the MoE all-reduce by an FP32 reduce-scatter of rows, so the FP16 \
+     MoE sum would silently not run; the two were never built or measured together";
 const ROW_OWNED_DUMP: &str = "the dump reads residual rows that this rank no longer computes";
 
 /// `(switch, reason)`: refused together with parking of idle conversations (`--hicache-gb` above 0, `HICACHE_GB` of the

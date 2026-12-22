@@ -105,6 +105,9 @@ pub struct PromptSkipHint {
     /// Rows from the end of this step to the next state anything reads (state snapshot or prompt end), for a step of one
     /// sequence with `ONECAT_DSV41_ROW_TAIL=1`. The scheduler promises that no snapshot is taken before that row.
     pub state_gap: Option<u32>,
+    /// Every row of this step is a prompt row (no decode, verify or jump-forward row). Set only by the single-stage prefill
+    /// scheduler; DeepSeek-V4.1 sums the MoE outputs of such a step on the FP16 wire when `ONECAT_DSV41_MOE_AR16=1`.
+    pub prompt_rows: bool,
 }
 
 /// Host-side descriptor for a single forward step (prefill, chunked prefill, or decode).
