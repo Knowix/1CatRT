@@ -357,6 +357,7 @@ pub async fn serve_http_with_ops(
     port: u16,
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
+    anthropic_billing::check_switch_at_start()?;
     pd_api::attach_pd_client_if_configured(&engine, &ops_cfg)?;
     let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg);
     let ops = Arc::clone(&state.ops);

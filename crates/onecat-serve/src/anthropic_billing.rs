@@ -6,14 +6,25 @@
 //! with the same system prompt and tools differ from about the 40th prompt token on, and the
 //! prefix cache can share nothing between them. The line carries no instruction for the model.
 //!
-//! With `ONECAT_ANTHROPIC_DROP_BILLING_LINE=1` (read once; any other value or unset = off) the
-//! route removes that line where the client puts it: as the first line of a system text block,
-//! or of a plain-string system prompt. A block that held only the line is dropped, so the
-//! rendered prompt equals the one the client sends with the line switched off on its side
-//! (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`). Nothing else changes: the same text later in the
-//! system prompt, in user or tool text, or in non-text blocks stays as it is.
+//! `ONECAT_ANTHROPIC_DROP_BILLING_LINE`: unset, empty or `0` = off (default), `1` = on; any other
+//! value is refused when the server starts (`check_switch_at_start`, before the port is bound),
+//! which also logs the state once. Read once per process.
+//!
+//! With the switch on, the route removes the line wherever it starts a system text: the first line
+//! of **every** system text block that starts with `x-anthropic-billing-header:`, and of a
+//! plain-string system prompt. A block that held only the line is dropped, so the rendered prompt
+//! equals the one the client sends with the line switched off on its side
+//! (`CLAUDE_CODE_ATTRIBUTION_HEADER=0`). Nothing else changes: the same text later in a system
+//! block, in user or tool text, or in non-text blocks stays as it is.
+//!
+//! **One user only.** The line acted as an accidental per-session salt: with it, no two sessions
+//! shared more than ~44 prompt tokens. Without it, `cached_tokens` and the time to first token tell
+//! a client how far its prompt equals an earlier session's prompt. Use the switch only on a server
+//! with a single user, unless the snapshot lookup gets a per-user key (CP-43 W-5).
 
 use std::sync::OnceLock;
+
+use tracing::info;
 
 use crate::anthropic_types::{AnthropicContentBlock, AnthropicSystem};
 
@@ -23,14 +34,45 @@ pub(crate) const DROP_BILLING_LINE_ENV: &str = "ONECAT_ANTHROPIC_DROP_BILLING_LI
 /// The prefix that marks the line (ASCII, compared exactly, case-sensitive).
 pub(crate) const BILLING_LINE_PREFIX: &str = "x-anthropic-billing-header:";
 
-/// `true` only when the switch is exactly `1`. Read once per process.
-pub(crate) fn drop_billing_line_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switch_value_on(std::env::var(DROP_BILLING_LINE_ENV).ok().as_deref()))
+/// Strict parse: unset, empty or `0` = off, `1` = on, anything else is refused (no spaces, no
+/// `true`/`on`). Pure: no environment access.
+pub(crate) fn parse_switch(v: Option<&str>) -> Result<bool, String> {
+    match v {
+        None | Some("") | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "{DROP_BILLING_LINE_ENV}={other:?}: expected unset, empty, 0 or 1"
+        )),
+    }
 }
 
-fn switch_value_on(v: Option<&str>) -> bool {
-    v == Some("1")
+/// The switch's state, read and parsed once per process. A value that is not valid Unicode is
+/// refused too.
+fn switch_state() -> &'static Result<bool, String> {
+    static STATE: OnceLock<Result<bool, String>> = OnceLock::new();
+    STATE.get_or_init(|| match std::env::var(DROP_BILLING_LINE_ENV) {
+        Ok(v) => parse_switch(Some(&v)),
+        Err(std::env::VarError::NotPresent) => parse_switch(None),
+        Err(std::env::VarError::NotUnicode(v)) => Err(format!(
+            "{DROP_BILLING_LINE_ENV}={v:?}: expected unset, empty, 0 or 1"
+        )),
+    })
+}
+
+/// Server start: refuses a wrong value (the server does not start) and logs the state once.
+pub(crate) fn check_switch_at_start() -> anyhow::Result<bool> {
+    let on = switch_state().clone().map_err(anyhow::Error::msg)?;
+    info!(
+        drop_billing_line = on,
+        "Anthropic route: client billing line in the system text ({DROP_BILLING_LINE_ENV})"
+    );
+    Ok(on)
+}
+
+/// `true` only when the switch parsed as `1`. A refused value never reaches a request: the server
+/// stops at start; anywhere else (tests, routers built without `serve`) it counts as off.
+pub(crate) fn drop_billing_line_enabled() -> bool {
+    matches!(switch_state(), Ok(true))
 }
 
 /// Removes a leading billing line from `text`. Returns `None` when `text` does not start with it.
