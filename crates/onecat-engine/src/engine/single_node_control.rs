@@ -390,7 +390,10 @@ pub(super) fn apply_wake_reports(
         )
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
         .with_captured_spec_ks(captured_spec_ks)
-        .with_spec_solo(spec_solo);
+        .with_spec_solo(spec_solo)
+        .with_drafter_loan(super::drafter_loan::agree_from_reports(
+            reports, kv_blocks, false,
+        )?)?;
     Ok(())
 }
 

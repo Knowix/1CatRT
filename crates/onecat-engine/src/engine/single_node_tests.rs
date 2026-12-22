@@ -57,6 +57,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         mtp_lazy_buckets: vec![1, 2, 4, 8],
         captured_spec_ks: vec![(1, vec![2]), (2, vec![2]), (4, vec![2]), (8, vec![2])],
         spec_solo: None,
+        drafter_loan: None,
         usable_kv_blocks: 64,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,
@@ -136,10 +137,6 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
             let mut step_num = 0i32;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    WorkerCmd::Adapter(_)
-                    | WorkerCmd::CreatePrefillLane { .. }
-                    | WorkerCmd::SetMainRestrictedPartition(_)
-                    | WorkerCmd::DrainPrimary => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
                         if done_tx
@@ -228,6 +225,7 @@ fn async_overlap_coordinator_tp2_standard_and_mtp_deterministic_output() {
                             break;
                         }
                     }
+                    _ => unreachable!(),
                 }
             }
         }));
@@ -313,10 +311,6 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
             let mut step_num = 0i32;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    WorkerCmd::Adapter(_)
-                    | WorkerCmd::CreatePrefillLane { .. }
-                    | WorkerCmd::SetMainRestrictedPartition(_)
-                    | WorkerCmd::DrainPrimary => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Sleep => {
                         loaded.store(false, Ordering::SeqCst);
@@ -385,6 +379,7 @@ fn sleep_drains_rejects_and_wake_resumes_exact_generation() {
                     WorkerCmd::EmbedChunk { .. } => {
                         let _ = done_tx.send(Ok(WorkerResult::EmbedHidden(None)));
                     }
+                    _ => unreachable!(),
                 }
             }
         }));
@@ -536,10 +531,6 @@ fn run_overlap_v2_scenario(enable_lookahead: bool) -> (TokenStreamOut, TokenStre
             let mut pending_la: Option<(Vec<i32>, Vec<i32>)> = None;
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
-                    WorkerCmd::Adapter(_)
-                    | WorkerCmd::CreatePrefillLane { .. }
-                    | WorkerCmd::SetMainRestrictedPartition(_)
-                    | WorkerCmd::DrainPrimary => unreachable!(),
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::Step(step) => {
                         let n = step.input.num_seqs as usize;

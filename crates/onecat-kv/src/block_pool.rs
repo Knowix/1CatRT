@@ -69,6 +69,8 @@ pub struct PagedKvPool {
     pub(crate) recycled_bt: Vec<i32>,
     pub(crate) prefix_hits: u64,
     pub(crate) prefix_lookups: u64,
+    /// W29 drafter loan (`block_pool_loan.rs`); `None` = off, every path below as before.
+    pub(crate) loan: Option<crate::block_pool_loan::PoolLoan>,
 }
 
 impl PagedKvPool {
@@ -99,6 +101,7 @@ impl PagedKvPool {
             recycled_bt: Vec::new(),
             prefix_hits: 0,
             prefix_lookups: 0,
+            loan: None,
         }
     }
 
@@ -199,9 +202,7 @@ impl PagedKvPool {
             let blk = &mut self.blocks[phys_id as usize];
             debug_assert!(blk.ref_count == 0 && blk.in_radix);
             blk.in_radix = false;
-            let shard = (phys_id as usize) % self.dcp_size;
-            self.free_unhashed_shards[shard].push_back(phys_id);
-            self.free_unhashed_count += 1;
+            self.push_free_unhashed(phys_id);
         }
         if allow_l2_offload && self.hicache.is_some() {
             match state {
@@ -769,7 +770,7 @@ impl PagedKvPool {
         }
     }
 
-    fn evict_one_radix_to_unhashed(&mut self) -> bool {
+    pub(crate) fn evict_one_radix_to_unhashed(&mut self) -> bool {
         let evicted = self.radix.evict_blocks(1);
         let Some(&id) = evicted.block_ids.first() else {
             return false;
@@ -781,15 +782,12 @@ impl PagedKvPool {
         let blk = &mut self.blocks[id as usize];
         debug_assert!(blk.ref_count == 0 && blk.in_radix);
         blk.in_radix = false;
-        let shard = (id as usize) % self.dcp_size;
-        self.free_unhashed_shards[shard].push_back(id);
-        self.free_unhashed_count += 1;
+        self.push_free_unhashed(id);
         true
     }
 
     fn take_from_unhashed_shard(&mut self, shard: usize) -> Option<i32> {
-        let id = self.free_unhashed_shards[shard].pop_front()?;
-        self.free_unhashed_count -= 1;
+        let id = self.pop_free_unhashed(shard)?;
         let blk = &mut self.blocks[id as usize];
         debug_assert!(blk.ref_count == 0 && !blk.in_radix);
         blk.ref_count = 1;
@@ -880,9 +878,7 @@ impl PagedKvPool {
         }
         blk.ref_count -= 1;
         if blk.ref_count == 0 && !blk.in_radix {
-            let shard = (phys_id as usize) % self.dcp_size;
-            self.free_unhashed_shards[shard].push_back(phys_id);
-            self.free_unhashed_count += 1;
+            self.push_free_unhashed(phys_id);
         }
     }
 }

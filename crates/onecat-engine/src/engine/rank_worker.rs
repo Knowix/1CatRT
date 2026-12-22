@@ -167,6 +167,14 @@ pub(super) fn rank_worker_main(
                     break;
                 }
             }
+            WorkerCmd::DrafterLoan(epoch, to) => {
+                let runner = active.as_mut().map(|st| &mut st.runner);
+                let res =
+                    super::drafter_loan::rank_hand_over(runner, &ctx.sess, ctx.rank, epoch, to);
+                if done_tx.send(res).is_err() {
+                    break;
+                }
+            }
             WorkerCmd::Shutdown => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
                 step_io::clear_active_decode_ring();

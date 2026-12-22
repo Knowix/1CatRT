@@ -40,6 +40,7 @@ set(ONECAT_RUNTIME_SRCS
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/device_session.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sm_partition.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vram_pool.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/runtime/vmm.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/pinned_ring.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/graph_cache.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abort_coordinator.cpp"

@@ -6399,6 +6399,26 @@ unsafe extern "C" {
         out_ptr: *mut *mut c_void,
     ) -> OnecatStatus;
     pub fn onecat_vram_free(sess: OnecatSession, ptr: *mut c_void);
+    pub fn onecat_vmm_granularity(device_id: i32, out_bytes: *mut usize) -> OnecatStatus;
+    pub fn onecat_vmm_reserve(
+        device_id: i32,
+        nbytes: usize,
+        out_va: *mut *mut c_void,
+    ) -> OnecatStatus;
+    pub fn onecat_vmm_unreserve(va: *mut c_void, nbytes: usize);
+    pub fn onecat_vmm_chunk_create(
+        device_id: i32,
+        nbytes: usize,
+        out_handle: *mut u64,
+    ) -> OnecatStatus;
+    pub fn onecat_vmm_chunk_release(handle: u64);
+    pub fn onecat_vmm_map(
+        device_id: i32,
+        va: *mut c_void,
+        nbytes: usize,
+        handle: u64,
+    ) -> OnecatStatus;
+    pub fn onecat_vmm_unmap(va: *mut c_void, nbytes: usize) -> OnecatStatus;
     pub fn onecat_memcpy_h2d_async(
         dst_dev: *mut c_void,
         src_host: *const c_void,

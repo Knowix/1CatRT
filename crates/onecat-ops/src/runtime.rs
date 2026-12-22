@@ -5,6 +5,7 @@
 //! and stream synchronization re-exported from `onecat-sys` so upper crates never depend
 //! directly on `onecat-sys`.
 
+pub use onecat_sys::vmm::{SubAlloc, VmmChunk, VmmRange, vmm_granularity, with_alloc_redirect};
 pub use onecat_sys::{
     AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache, ONECAT_ABI_VERSION,
     OnecatBackendCaps, OnecatBackendInfo, OnecatError, OnecatSmPartitionInfo, OnecatVramPoolStats,

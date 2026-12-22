@@ -3,6 +3,7 @@
 
 pub mod ffi;
 pub mod os;
+pub mod vmm;
 
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
@@ -288,6 +289,9 @@ pub struct DeviceBuffer {
     device_id: i32,
     /// Set for a part of another allocation (`carve`): the memory is freed with the last holder of it.
     parent: Option<std::sync::Arc<DeviceBuffer>>,
+    /// Set for a view of a virtual range (`vmm_view`, `vmm::SubAlloc`): the range's owner maps and frees the
+    /// memory (a sub-allocation gives its bytes back to its `SubAlloc` on drop).
+    vmm: Option<vmm::VmmHold>,
 }
 
 /// Bytes currently held by live `DeviceBuffer`s, per CUDA device (diagnostics only: lets a
@@ -360,7 +364,12 @@ impl DeviceBuffer {
                 nbytes: 0,
                 device_id: -1,
                 parent: None,
+                vmm: None,
             });
+        }
+        // `vmm::with_alloc_redirect` (W29 drafter loan, off unless a caller sets it on this thread).
+        if let Some(buf) = vmm::redirect_alloc(sess, nbytes)? {
+            return Ok(buf);
         }
         let mut ptr: *mut c_void = ptr::null_mut();
         check(unsafe { ffi::onecat_vram_alloc(sess.raw(), nbytes, &mut ptr) })?;
@@ -372,6 +381,7 @@ impl DeviceBuffer {
             nbytes,
             device_id,
             parent: None,
+            vmm: None,
         })
     }
 
@@ -401,6 +411,7 @@ impl DeviceBuffer {
             nbytes,
             device_id: parent.device_id,
             parent: Some(std::sync::Arc::clone(parent)),
+            vmm: None,
         })
     }
 
@@ -486,7 +497,7 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() && self.parent.is_none() {
+        if !self.ptr.is_null() && self.parent.is_none() && self.vmm.is_none() {
             unsafe { ffi::onecat_vram_free(self.sess_raw, self.ptr) };
             self.ptr = ptr::null_mut();
             if let Some(a) = live_bytes_slot(self.device_id) {

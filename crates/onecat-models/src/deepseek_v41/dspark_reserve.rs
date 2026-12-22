@@ -136,6 +136,9 @@ impl DeepseekV41Rank {
     ) -> Result<()> {
         let before = device_query(sess.device_id())?.free_vram_bytes;
         self.spec_load_drafter(sess)?;
+        if let Some(lend) = self.lend.as_mut() {
+            lend.finish_load(sess, self.rank)?;
+        }
         if reserve.total() > 0 {
             let after = device_query(sess.device_id())?.free_vram_bytes;
             let used = before.saturating_sub(after);

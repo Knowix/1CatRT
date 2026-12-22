@@ -28,6 +28,7 @@ fn report(rank: usize, spec_solo: Option<SpecSolo>, mtp_max_batch: usize) -> Ran
         mtp_lazy_buckets: vec![1],
         captured_spec_ks: vec![(1, vec![4])],
         spec_solo,
+        drafter_loan: None,
         usable_kv_blocks: 4_096,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,

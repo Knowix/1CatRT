@@ -716,6 +716,10 @@ impl DeepseekV41Rank {
         // ring/KV budget here and the headroom keeps its meaning (`dspark_reserve.rs`).
         let drafter_reserve =
             dspark_kv_reserve(rank, tp_size, hidden_size as usize, active_state_slots)?;
+        // W29 `ONECAT_DSV41_SPEC_LEND` (off by default): the drafter's weights load into the KV pool's tail chunks.
+        let lend = super::spec_lend_vmm::lend_mode(dcp_size, pp_size)?;
+        let (drafter_reserve, lend_need) =
+            super::spec_lend_vmm::split_reserve(lend, drafter_reserve);
         let headroom_bytes = headroom_bytes + drafter_reserve.total();
         // `ONECAT_DSV41_DETERMINISTIC_TOPK=1`: the indexer's local top-k never takes the multi-CTA path (rows <= 32,
         // score stride > 4096), whose above-pivot output order depends on CTA scheduling. Default: off.
@@ -882,17 +886,22 @@ impl DeepseekV41Rank {
             (false, None)
         };
 
-        let mut comp_kv_i8 = Vec::with_capacity(comp_cache_ratios.len());
-        let mut comp_kv_scales = Vec::with_capacity(comp_cache_ratios.len());
-        let mut k_idx_i8 = Vec::with_capacity(comp_cache_ratios.len());
-        let mut k_idx_scales = Vec::with_capacity(comp_cache_ratios.len());
-        for &r in &comp_cache_ratios {
-            let comp_bs = (block_size / r.max(1)) as usize;
-            comp_kv_i8.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 512, stream)?);
-            comp_kv_scales.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 8 * 4, stream)?);
-            k_idx_i8.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 128, stream)?);
-            k_idx_scales.push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 2 * 4, stream)?);
-        }
+        let (kv, lend) = super::spec_lend_vmm::alloc_kv(
+            sess,
+            rank,
+            lend,
+            lend_need,
+            &comp_cache_ratios,
+            block_size as usize,
+            phys_usable_blocks,
+            stream,
+        )?;
+        let super::spec_lend_vmm::KvTensors {
+            comp_kv_i8,
+            comp_kv_scales,
+            k_idx_i8,
+            k_idx_scales,
+        } = kv;
 
         ops_mem::stream_sync(stream)?;
         vt.mark("vision + KV pool");
@@ -1086,6 +1095,7 @@ impl DeepseekV41Rank {
             _owned_bias_vl: owned_bias_vl,
             step_image_runs: Vec::new(),
             dsv41_vision,
+            lend,
         };
         rank_state.spec_load_drafter_reserved(sess, drafter_reserve)?;
         Ok(rank_state)

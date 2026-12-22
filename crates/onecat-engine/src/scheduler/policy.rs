@@ -850,7 +850,8 @@ impl ContinuousScheduler {
     }
 
     fn draft_width(&mut self, rows: &[usize]) -> Option<usize> {
-        if rows.is_empty() || rows.len() > self.mtp_max_batch {
+        // W29 drafter loan: no round while the KV pool holds the drafter's memory or a hand-over is due.
+        if rows.is_empty() || rows.len() > self.mtp_max_batch || !self.drafting_allowed() {
             return None;
         }
         let allowed = self.adaptive_spec.allowed_ks_for_rows(rows.len())?;
