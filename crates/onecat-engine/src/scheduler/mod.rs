@@ -1408,3 +1408,7 @@ mod spec_solo_tests;
 #[cfg(test)]
 #[path = "spec_solo_sim_tests.rs"]
 mod spec_solo_sim_tests;
+
+#[cfg(test)]
+#[path = "prefix_points_tests.rs"]
+mod prefix_points_tests;
