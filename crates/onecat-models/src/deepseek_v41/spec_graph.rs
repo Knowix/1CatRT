@@ -35,6 +35,7 @@ use crate::{
 use super::DeepseekV41Rank;
 use super::dspark_exl3::dspark_commit_rows;
 use super::spec::{MAX_ROUND_K, SpecCommit, SpecMode, build_verify_step};
+use super::spec_long::{tier_key, verify_tier};
 use super::spec_phase::Phase;
 use super::spec_window::{cut_drafts, cut_round, widen_outputs};
 use super::types::{DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH};
@@ -158,6 +159,11 @@ pub struct SpecGraphState {
     pub graph_rounds: u64,
     pub eager_rounds: u64,
     pub eager_over_cap: u64,
+    /// `ONECAT_DSV41_SPEC_LONG` (`spec_long.rs`): long verify capture lengths, ascending (empty = off), the length
+    /// of the verify capture being prepared (`None` = the short one), and the rounds that replayed a long one.
+    pub long_lens: Vec<i32>,
+    pub capture_kv: Option<i32>,
+    pub long_rounds: u64,
 }
 
 impl SpecGraphState {
@@ -165,7 +171,11 @@ impl SpecGraphState {
         format!(
             "graph_rounds={} eager_rounds={} eager_over_cap={}",
             self.graph_rounds, self.eager_rounds, self.eager_over_cap
-        )
+        ) + &if self.long_lens.is_empty() {
+            String::new()
+        } else {
+            format!(" long_rounds={}", self.long_rounds)
+        }
     }
 }
 
@@ -272,7 +282,8 @@ impl DeepseekV41Rank {
         self.spec_graph_clear_flags();
         let (_, k1) = self.spec_graph_tier(bucket)?;
         let full = self.graph_max_kv_len;
-        self.graph_max_kv_len = spec_graph_kv_cap(full);
+        let long = self.spec_graphs().and_then(|g| g.capture_kv);
+        self.graph_max_kv_len = long.unwrap_or_else(|| spec_graph_kv_cap(full));
         let dims = self.prepare_verify_capture(sess, bucket, k1, stream);
         self.graph_max_kv_len = full;
         let dims = dims?;
@@ -358,9 +369,15 @@ impl DeepseekV41Rank {
             .map(|&l| l.saturating_add(k1 as i32))
             .max()
             .unwrap_or(0);
-        let cap = spec_graph_kv_cap(self.graph_max_kv_len);
+        // ONECAT_DSV41_SPEC_LONG: past the short cap the verify graph of the smallest long length that holds it.
+        let short = spec_graph_kv_cap(self.graph_max_kv_len);
+        let (tier, cap) = verify_tier(
+            round_kv,
+            short,
+            self.spec_graphs().map_or(&[], |g| &g.long_lens),
+        );
         let plan = plan_graph_round(bucket, b, k, max_k, round_kv, cap, |key| {
-            graph_cache.has(key)
+            graph_cache.has(tier_key(tier, key))
         });
         let bucket = match plan {
             Ok(bucket) => bucket,
@@ -404,7 +421,12 @@ impl DeepseekV41Rank {
         // ONECAT_DSV41_SPEC_WINDOW: verify only the first `w` drafts (`spec_window.rs`).
         let w = {
             let s = self.spec_mut()?;
-            let has = |w| graph_cache.has(spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k));
+            let has = |w| {
+                graph_cache.has(tier_key(
+                    tier,
+                    spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k),
+                ))
+            };
             s.window
                 .pick(&conf, b, draft_k, !round.materialize_logits, has)
         };
@@ -431,7 +453,10 @@ impl DeepseekV41Rank {
         self.spec_verify_upload(sess, &step, bucket, w1, stream)?;
         self.spec_phase(Phase::HostMid, true);
         graph_cache.launch(
-            spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k),
+            tier_key(
+                tier,
+                spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k),
+            ),
             stream,
         )?;
         self.spec_phase_sync(stream)?;
@@ -453,6 +478,7 @@ impl DeepseekV41Rank {
         if let Some(g) = spec.graphs.as_mut() {
             g.last_graph_round = Some((bucket, k));
             g.graph_rounds += 1;
+            g.long_rounds += u64::from(tier.is_some());
         }
         Ok(Some((drafts, verify)))
     }

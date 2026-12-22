@@ -33,8 +33,8 @@ pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
 pub use long_graph::{
-    GraphKvLimits, LONG_DECODE_GRAPH_BASE, boot_graph_keys, is_long_graph_key, key_bucket,
-    prepare_keyed_capture,
+    GraphKvLimits, LONG_DECODE_GRAPH_BASE, LONG_VERIFY_MAX_TIERS, boot_graph_keys,
+    is_long_graph_key, key_bucket, long_verify_graph_key, prepare_keyed_capture,
 };
 pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
@@ -439,6 +439,15 @@ pub trait ModelRunner: Send {
         let k = self.mtp_steps();
         if k > 0 { vec![k] } else { Vec::new() }
     }
+
+    /// W27 `ONECAT_DSV41_SPEC_LONG`: ascending KV lengths above the verify graphs' own at which the engine captures
+    /// every verify width once more (`long_verify_graph_key`, tier = index). Empty (default): none.
+    fn spec_long_verify_kv_lens(&self) -> Vec<i32> {
+        Vec::new()
+    }
+
+    /// `Some(kv)`: the next `prepare_mtp_verify_capture` captures at `kv`; `None`: at the runner's own length.
+    fn set_spec_verify_capture_kv(&mut self, _kv: Option<i32>) {}
 
     /// Selects the active draft width `k` for subsequent `prepare_mtp_*_capture` and
     /// `forward_mtp_*_prepared` calls during multi-tier CUDA Graph warmup.

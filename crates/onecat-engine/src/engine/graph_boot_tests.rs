@@ -359,10 +359,7 @@ fn exact_sizes_are_captured_at_load_without_boot_rows() {
 #[test]
 fn five_chats_use_the_five_row_graph() {
     let sizes = [1, 2, 4, 5, 8];
-    let kv = onecat_models::GraphKvLimits {
-        short: 16_384,
-        long: LONG_KV,
-    };
+    let kv = onecat_models::GraphKvLimits::new(16_384, LONG_KV);
     for (chats, rows) in [(1, 1), (2, 2), (3, 4), (4, 4), (5, 5), (6, 8), (8, 8)] {
         assert_eq!(kv.pick(&sizes, chats, 16_384), Some(rows));
         assert_eq!(kv.pick(&sizes, chats, 16_385), Some(L + rows));

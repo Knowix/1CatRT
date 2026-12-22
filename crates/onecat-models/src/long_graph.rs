@@ -41,19 +41,35 @@ pub const fn key_bucket(key: usize) -> usize {
 pub struct GraphKvLimits {
     pub short: i32,
     pub long: i32,
+    /// W27 (`ONECAT_DSV41_SPEC_LONG`): longest KV length the runner's long verify graphs hold (0 = none).
+    pub spec_long: i32,
 }
 
 impl From<i32> for GraphKvLimits {
     fn from(short: i32) -> Self {
-        Self { short, long: 0 }
+        Self::new(short, 0)
     }
 }
 
 impl GraphKvLimits {
+    /// Decode limits only (no long verify graphs).
+    pub const fn new(short: i32, long: i32) -> Self {
+        Self {
+            short,
+            long,
+            spec_long: 0,
+        }
+    }
+
     pub fn of(runner: &dyn ModelRunner) -> Self {
         Self {
             short: runner.graph_max_kv_len(),
             long: runner.long_graph_max_kv_len(),
+            spec_long: runner
+                .spec_long_verify_kv_lens()
+                .last()
+                .copied()
+                .unwrap_or(0),
         }
     }
 
@@ -63,6 +79,7 @@ impl GraphKvLimits {
             .reduce(|a, b| Self {
                 short: a.short.min(b.short),
                 long: a.long.min(b.long),
+                spec_long: a.spec_long.min(b.spec_long),
             })
             .unwrap_or_default()
     }
@@ -78,6 +95,17 @@ impl GraphKvLimits {
         };
         let fits = |&cap: &usize| cap >= num_seqs as usize;
         buckets.iter().copied().find(fits).map(|b| base + b)
+    }
+
+    /// Batch bucket of the graphs an MTP round of `num_seqs` rows up to `kv_len` replays; `None` = run eager. Above
+    /// the short limit only with long verify graphs (`spec_long`), so with none it is the old short-only pick.
+    pub fn pick_mtp(self, buckets: &[usize], num_seqs: i32, kv_len: i32) -> Option<usize> {
+        let mtp = Self {
+            short: self.short,
+            long: self.spec_long,
+            spec_long: 0,
+        };
+        mtp.pick(buckets, num_seqs, kv_len).map(key_bucket)
     }
 
     /// Longest `max_kv_len` the graph named `key` may replay.
@@ -103,6 +131,20 @@ pub fn boot_graph_keys(eager_buckets: Vec<usize>, long_graph_max_kv_len: i32) ->
     keys
 }
 
+/// W27 (`ONECAT_DSV41_SPEC_LONG`): key offset of the verify graphs captured again at long KV lengths. They sit in the
+/// verify phase's own range (`MTP_VERIFY_GRAPH_BASE..+0x10000`), above every `spec_graph_key` there (which stays below
+/// `+0x800`: `k <= 7`, `bucket <= 255`) and below `LONG_DECODE_GRAPH_BASE`, so no decode key and no other phase moves.
+pub const LONG_VERIFY_KEY_OFFSET: u64 = 0x8000;
+/// Long capture lengths a runner may list for its verify graphs (tier `t` in `0..8`).
+pub const LONG_VERIFY_MAX_TIERS: usize = 8;
+
+/// Key of the verify graph `verify_key` (a `spec_graph_key` of the verify phase) captured at the runner's long
+/// length number `tier` (ascending list, `ModelRunner::spec_long_verify_kv_lens`).
+#[inline]
+pub const fn long_verify_graph_key(tier: usize, verify_key: u64) -> u64 {
+    verify_key + LONG_VERIFY_KEY_OFFSET + ((tier as u64) << 12)
+}
+
 /// Prepares the capture of the decode graph named `key` (either set).
 pub fn prepare_keyed_capture(
     runner: &mut dyn ModelRunner,
@@ -123,10 +165,7 @@ mod tests {
     use crate::{MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, spec_graph_key};
 
     const BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 32, 64];
-    const ON: GraphKvLimits = GraphKvLimits {
-        short: 16_384,
-        long: 262_144,
-    };
+    const ON: GraphKvLimits = GraphKvLimits::new(16_384, 262_144);
 
     /// The rule before W22 (`single_node_dispatch.rs`), kept here as the reference for the flag-off case.
     fn old_pick(buckets: &[usize], num_seqs: i32, kv_len: i32, max_kv: i32) -> Option<usize> {
@@ -136,6 +175,72 @@ mod tests {
                 .copied()
                 .find(|&cap| cap >= num_seqs as usize)
         })?
+    }
+
+    #[test]
+    fn mtp_pick_is_the_old_short_pick_without_long_verify_graphs() {
+        let spec_long = GraphKvLimits {
+            spec_long: 262_144,
+            ..ON
+        };
+        for kv in [1, 16_383, 16_384, 16_385, 100_000, 262_144, 262_145] {
+            for n in [0, 1, 2, 5, 64, 65] {
+                // Off (decode long graphs or not): the rule before W27, `GraphKvLimits::from(short).pick`.
+                let old = old_pick(&BUCKETS, n, kv, 16_384);
+                assert_eq!(ON.pick_mtp(&BUCKETS, n, kv), old, "{n} rows at {kv}");
+                assert_eq!(GraphKvLimits::from(16_384).pick_mtp(&BUCKETS, n, kv), old);
+                // On: a plain bucket (never a long decode key) up to the longest long verify length.
+                assert_eq!(
+                    spec_long.pick_mtp(&BUCKETS, n, kv),
+                    old_pick(&BUCKETS, n, kv, 262_144)
+                );
+            }
+        }
+        let rows = |l: GraphKvLimits| l.pick_mtp(&BUCKETS, 1, 200_000);
+        assert_eq!(rows(spec_long), Some(1));
+        assert_eq!(
+            rows(GraphKvLimits::min_over([spec_long, ON].into_iter())),
+            None,
+            "one rank without: eager"
+        );
+    }
+
+    #[test]
+    fn long_verify_keys_stay_in_the_verify_range_and_never_meet() {
+        for max_k in 1..=7usize {
+            // One load has one max_k: within it every (tier, bucket, k) gets its own key.
+            let mut seen = std::collections::HashSet::new();
+            for bucket in [1usize, 2, 4, 5, 8, 255] {
+                for k in 1..=max_k {
+                    let v = spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, k, max_k);
+                    assert!(
+                        v < MTP_VERIFY_GRAPH_BASE + 0x800,
+                        "short verify keys stay below +0x800"
+                    );
+                    for t in 0..LONG_VERIFY_MAX_TIERS {
+                        let l = long_verify_graph_key(t, v);
+                        assert!(
+                            (MTP_VERIFY_GRAPH_BASE + LONG_VERIFY_KEY_OFFSET..MTP_SYNC_GRAPH_BASE)
+                                .contains(&l)
+                        );
+                        assert!(
+                            !is_long_graph_key(l as usize)
+                                && l != spec_graph_key(MTP_DRAFT_GRAPH_BASE, bucket, k, max_k)
+                        );
+                        assert!(seen.insert(l), "{l:#x} twice (max_k {max_k})");
+                    }
+                }
+            }
+        }
+        // Distinct per (tier, short key): same short key, different tiers, and different short keys never meet.
+        let keys: std::collections::HashSet<u64> = (0..LONG_VERIFY_MAX_TIERS)
+            .flat_map(|t| {
+                (1..=4usize).map(move |k| {
+                    long_verify_graph_key(t, spec_graph_key(MTP_VERIFY_GRAPH_BASE, 1, k, 4))
+                })
+            })
+            .collect();
+        assert_eq!(keys.len(), LONG_VERIFY_MAX_TIERS * 4);
     }
 
     #[test]

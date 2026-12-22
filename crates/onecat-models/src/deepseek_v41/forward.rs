@@ -621,6 +621,14 @@ impl ModelRunner for DeepseekV41Rank {
         self.spec_graph_set_width(k);
     }
 
+    fn spec_long_verify_kv_lens(&self) -> Vec<i32> {
+        self.spec_long_lens()
+    }
+
+    fn set_spec_verify_capture_kv(&mut self, kv: Option<i32>) {
+        self.spec_long_set_capture_kv(kv);
+    }
+
     fn prepare_mtp_draft_capture(&mut self, _: &Session, b: usize, st: OnecatStream) -> Result<()> {
         self.spec_graph_prepare_draft(b, st)
     }

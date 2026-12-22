@@ -740,7 +740,7 @@ mod tests {
         tracker.reset();
         assert!(tracker.needs_lazy_capture(&dummy_mtp(8, 7), &buckets, &buckets, 128));
         // W22: the long graph of a bucket is its own lazy capture (dummy steps: 16 tokens).
-        let long = GraphKvLimits { short: 8, long: 16 };
+        let long = GraphKvLimits::new(8, 16);
         assert!(tracker.needs_lazy_capture(&dummy_step(8, true), &buckets, &buckets, long));
         assert!(!tracker.needs_lazy_capture(&dummy_step(8, true), &buckets, &buckets, long));
         assert!(!tracker.needs_lazy_capture(&dummy_step(4, true), &buckets, &buckets, long));

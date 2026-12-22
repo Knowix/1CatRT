@@ -921,7 +921,7 @@ impl DeepseekV41Rank {
             "initialized exact DeepseekV41Rank (INT8+DCP+Ring+L20Prune)"
         );
 
-        let spec = super::spec::Dsv41Spec::build(
+        let mut spec = super::spec::Dsv41Spec::build(
             super::spec::SpecConfig::from_env()?,
             rank,
             max_batch,
@@ -929,6 +929,10 @@ impl DeepseekV41Rank {
             pp_size <= 1,
             plan.enable_cudagraph,
         )?;
+        // W27 ONECAT_DSV41_SPEC_LONG: verify graphs again at the long decode graphs' length (W28: their list).
+        super::spec_long::attach(spec.as_mut(), &[long_graph_max_kv_len], rank, |k| {
+            std::env::var(k).ok()
+        })?;
 
         let mut accel = plan.accel.clone();
         if accel.spec.policy == SpecAccelPolicy::DSparkMarkov {

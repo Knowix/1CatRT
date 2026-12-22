@@ -11,8 +11,11 @@
 
 use std::sync::atomic::Ordering;
 
-use anyhow::{Result, bail};
-use onecat_models::{MTP_VERIFY_GRAPH_BASE, ModelRunner, spec_graph_key};
+use anyhow::{Result, anyhow, bail};
+use onecat_models::{
+    LONG_VERIFY_MAX_TIERS, MTP_VERIFY_GRAPH_BASE, ModelRunner, long_verify_graph_key,
+    spec_graph_key,
+};
 use onecat_ops::{GraphCache, OnecatStream, stream_sync};
 
 use super::rank_worker_init::{RankCtx, capture_mtp_phase};
@@ -36,7 +39,27 @@ pub(super) fn extra_verify_widths(
     w
 }
 
-/// Captures the extra verify widths of `bucket` in TP lockstep (every rank runs every barrier).
+/// Long verify tiers of a runner (`spec_long_verify_kv_lens`, ascending): `(tier, kv_len)` for each verify width
+/// (`max_k` first, then the extra widths), every tier in turn. Empty when the runner lists no long length.
+pub(super) fn long_verify_captures(
+    long_lens: &[i32],
+    max_k: usize,
+    extra: &[usize],
+) -> Vec<(usize, i32, usize)> {
+    let widths: Vec<usize> = std::iter::once(max_k)
+        .chain(extra.iter().copied())
+        .collect();
+    long_lens
+        .iter()
+        .take(LONG_VERIFY_MAX_TIERS)
+        .enumerate()
+        .flat_map(|(t, &len)| widths.iter().map(move |&w| (t, len, w)))
+        .collect()
+}
+
+/// Captures the extra verify widths of `bucket` in TP lockstep (every rank runs every barrier), then, for a runner
+/// with long verify lengths (`ONECAT_DSV41_SPEC_LONG`), every verify width again at each long length, keyed
+/// `long_verify_graph_key(tier, verify key)`. Any failure stops the start, on every rank.
 pub(super) fn capture_extra_verify_widths(
     ctx: &RankCtx,
     runner: &mut dyn ModelRunner,
@@ -46,55 +69,99 @@ pub(super) fn capture_extra_verify_widths(
     stream: OnecatStream,
 ) -> Result<()> {
     let widths = extra_verify_widths(&runner.spec_capture_widths(), max_k, ctx.plan.spec_dynamic);
+    for &w in &widths {
+        let key = spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k);
+        capture_verify(
+            ctx,
+            runner,
+            graph_cache,
+            bucket,
+            w,
+            max_k,
+            key,
+            None,
+            stream,
+        )
+        .map_err(|e| anyhow!("extra verify graph B={bucket} w={w} (max K {max_k}): {e}"))?;
+    }
+    for (t, len, w) in long_verify_captures(&runner.spec_long_verify_kv_lens(), max_k, &widths) {
+        let key = long_verify_graph_key(t, spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k));
+        capture_verify(
+            ctx,
+            runner,
+            graph_cache,
+            bucket,
+            w,
+            max_k,
+            key,
+            Some(len),
+            stream,
+        )
+        .map_err(|e| {
+            anyhow!(
+                "long verify graph B={bucket} w={w} (max K {max_k}) at kv {len} (tier {t}): {e}"
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// One verify graph of width `w` under `key`, captured at `capture_kv` (`None` = the runner's own length).
+#[allow(clippy::too_many_arguments)]
+fn capture_verify(
+    ctx: &RankCtx,
+    runner: &mut dyn ModelRunner,
+    graph_cache: &GraphCache,
+    bucket: usize,
+    w: usize,
+    max_k: usize,
+    key: u64,
+    capture_kv: Option<i32>,
+    stream: OnecatStream,
+) -> Result<()> {
     let (sess, comm, bar, abort) = (
         &ctx.sess,
         ctx.comm.as_ref(),
         &ctx.graph_barrier,
         &ctx.mtp_graph_abort,
     );
-    for w in widths {
-        runner.set_mtp_capture_width(w);
-        let res = capture_mtp_phase(
-            runner,
-            graph_cache,
-            bar,
-            abort,
-            spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k),
-            stream,
-            |r| {
-                r.prepare_mtp_verify_capture(sess, bucket, stream)?;
-                r.forward_mtp_verify_prepared(sess, comm, bucket, stream)?;
-                stream_sync(stream)?;
-                Ok(())
-            },
-            |r| r.forward_mtp_verify_prepared(sess, comm, bucket, stream),
-        );
-        runner.set_mtp_capture_width(max_k);
-        let aborted = abort.load(Ordering::Acquire);
-        bar.wait();
-        if ctx.rank == 0 {
-            abort.store(false, Ordering::Release);
-        }
-        bar.wait();
-        if let Err(e) = res {
-            bail!(
-                "extra verify graph B={bucket} w={w} (max K {max_k}) failed on rank {}: {e}",
-                ctx.rank
-            );
-        }
-        if aborted {
-            bail!(
-                "extra verify graph B={bucket} w={w} (max K {max_k}) failed on a peer rank (rank {})",
-                ctx.rank
-            );
-        }
+    runner.set_mtp_capture_width(w);
+    runner.set_spec_verify_capture_kv(capture_kv);
+    let res = capture_mtp_phase(
+        runner,
+        graph_cache,
+        bar,
+        abort,
+        key,
+        stream,
+        |r| {
+            r.prepare_mtp_verify_capture(sess, bucket, stream)?;
+            r.forward_mtp_verify_prepared(sess, comm, bucket, stream)?;
+            stream_sync(stream)?;
+            Ok(())
+        },
+        |r| r.forward_mtp_verify_prepared(sess, comm, bucket, stream),
+    );
+    runner.set_spec_verify_capture_kv(None);
+    runner.set_mtp_capture_width(max_k);
+    let aborted = abort.load(Ordering::Acquire);
+    bar.wait();
+    if ctx.rank == 0 {
+        abort.store(false, Ordering::Release);
+    }
+    bar.wait();
+    if let Err(e) = res {
+        bail!("failed on rank {}: {e}", ctx.rank);
+    }
+    if aborted {
+        bail!("failed on a peer rank (rank {})", ctx.rank);
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::extra_verify_widths;
+    use super::{extra_verify_widths, long_verify_captures};
 
     #[test]
     fn only_track_a_widths_below_max_k() {
@@ -110,6 +177,33 @@ mod tests {
         assert!(
             extra_verify_widths(&[4, 3, 2], 4, true).is_empty(),
             "Track B: full tiers"
+        );
+    }
+
+    #[test]
+    fn long_tiers_capture_every_width_at_every_length() {
+        assert!(
+            long_verify_captures(&[], 4, &[3, 2, 1]).is_empty(),
+            "off: nothing more"
+        );
+        assert_eq!(
+            long_verify_captures(&[262_144], 4, &[3, 2, 1]),
+            vec![
+                (0, 262_144, 4),
+                (0, 262_144, 3),
+                (0, 262_144, 2),
+                (0, 262_144, 1)
+            ]
+        );
+        assert_eq!(
+            long_verify_captures(&[262_144, 1_048_576], 2, &[]),
+            vec![(0, 262_144, 2), (1, 1_048_576, 2)]
+        );
+        let nine: Vec<i32> = (1..=9).map(|i| 16_384 + i).collect();
+        assert_eq!(
+            long_verify_captures(&nine, 1, &[]).len(),
+            8,
+            "at most 8 tiers"
         );
     }
 }

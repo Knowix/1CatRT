@@ -63,6 +63,7 @@ mod route_log;
 mod row_owned;
 mod spec;
 mod spec_graph;
+mod spec_long;
 mod spec_lookup;
 mod spec_phase;
 mod spec_prefetch;

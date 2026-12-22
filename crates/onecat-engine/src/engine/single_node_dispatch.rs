@@ -376,8 +376,8 @@ pub(super) fn dispatch_work(
             })
         }
         ScheduledWork::MtpRound(mut scheduled_mtp) => {
-            // MTP rounds have no long graphs: above the first limit they run eager.
-            let mtp_bucket = GraphKvLimits::from(max_kv.short).pick(
+            // MTP rounds above the first limit run eager unless the runner has long verify graphs (W27 SPEC_LONG).
+            let mtp_bucket = max_kv.pick_mtp(
                 mtp_graph_buckets,
                 scheduled_mtp.round.num_seqs,
                 scheduled_mtp.round.max_kv_len,

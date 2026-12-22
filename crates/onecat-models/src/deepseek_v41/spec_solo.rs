@@ -88,15 +88,16 @@ pub fn decode_graph_commits(spec: Option<&Dsv41Spec>, bucket: usize) -> bool {
     step_commits_ctx(spec.and_then(|s| s.solo), true, bucket)
 }
 
-/// `ModelRunner::spec_solo` of the DeepSeek runner. Graph rounds stop at the verify graphs' capture length;
-/// eager rounds (spec graphs off) have no cap.
+/// `ModelRunner::spec_solo` of the DeepSeek runner. Graph rounds stop at the verify graphs' capture length (the
+/// longest long one under `ONECAT_DSV41_SPEC_LONG`); eager rounds (spec graphs off) have no cap.
 pub fn runner_spec_solo(
     spec: Option<&Dsv41Spec>,
     graph_max_kv_len: i32,
 ) -> Option<crate::SpecSolo> {
     let s = spec?;
-    let max_kv = if s.graphs.is_some() {
-        super::spec_graph::spec_graph_kv_cap(graph_max_kv_len).max(0) as usize
+    let max_kv = if let Some(g) = &s.graphs {
+        let short = super::spec_graph::spec_graph_kv_cap(graph_max_kv_len);
+        super::spec_long::verify_kv_cap(short, &g.long_lens).max(0) as usize
     } else {
         usize::MAX
     };

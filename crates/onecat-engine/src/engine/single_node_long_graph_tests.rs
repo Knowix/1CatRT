@@ -88,10 +88,7 @@ fn decode_steps(
 
 #[test]
 fn a_chat_moves_to_the_long_graph_above_16384_tokens() {
-    let long = GraphKvLimits {
-        short: CAP,
-        long: 20_480,
-    };
+    let long = GraphKvLimits::new(CAP, 20_480);
     let steps = decode_steps(long, 16_382, 6);
     let key = Some(LONG_DECODE_GRAPH_BASE + 1);
     assert_eq!(
