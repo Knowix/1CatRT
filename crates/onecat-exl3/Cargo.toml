@@ -1,0 +1,10 @@
+[package]
+name = "onecat-exl3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CPU-side EXL3 (exllamav3 trellis) safetensors loader for 1CatRT: header/index parsing, DeepSeek-V4.1 name mapping, TP/PP planning, expert strip-major packing, GGUF Engram row access."
+
+[dependencies]
+anyhow.workspace = true
+serde_json.workspace = true
