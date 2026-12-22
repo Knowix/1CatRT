@@ -20,4 +20,4 @@ crates/onecat-engine/src/scheduler/commit.rs 1350 # Cohesive standard, Jump-Forw
 crates/onecat-engine/src/scheduler/lane.rs 1300 # Cohesive Mini-PD Prefill Lane admission, chunk slicing, checkpoint commit, and symmetric demotion
 crates/onecat-models/src/deepseek_v41/init.rs 1122 # Cohesive DeepseekV41Rank load-order constructor: topology, per-rank switches, VRAM buffer allocation (+lever-3 LocalKv init/check, +W13 LocalIdx init, +Engram-full buffer, +fixed-buffer switches of vram_fit.rs, +LocalCopy init/finish, +row-owned switch (#42), +shared weight block (#49))
 crates/onecat-models/src/deepseek_v41/mla_dcp.rs 820 # Cohesive DCP MLA indexer + attention launch sequence (one chunk loop: score, top-k, pair exchange, merge); W13 #5 local pair exchange branch
-crates/onecat-models/src/deepseek_v41/forward.rs 852 # Cohesive ModelRunner trait impl of DeepseekV41Rank; +host-tier methods forwarding to host_park.rs; +W27 spec_solo (852 on stack-fast13)
+crates/onecat-models/src/deepseek_v41/forward.rs 850 # Cohesive ModelRunner trait impl of DeepseekV41Rank; +host-tier methods forwarding to host_park.rs

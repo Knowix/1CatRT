@@ -65,6 +65,7 @@ pub mod spec_solo;
 mod spec_stats;
 mod spec_window;
 mod stage_graph;
+mod step_phys;
 mod types;
 mod verify;
 mod vram_fit;
