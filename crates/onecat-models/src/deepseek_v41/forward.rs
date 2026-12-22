@@ -26,61 +26,6 @@ use super::row_owned::RowSplit;
 use super::types::DSV41_IMAGE_TOKEN_ID;
 
 impl DeepseekV41Rank {
-    /// Final PP stage: delayed mHC collapse + RMSNorm -> optional row gather -> `lm_head` -> local argmax.
-    fn run_final_stage_lm_head(
-        &self,
-        sess: &Session,
-        comm: Option<&Comm>,
-        num_tokens: i32,
-        held: Option<RowSplit>,
-        logit_token_indices: Option<&[i32]>,
-        stream: OnecatStream,
-    ) -> Result<*const c_void> {
-        if let Some(indices) = logit_token_indices
-            && indices.is_empty()
-        {
-            return Ok(ptr::null());
-        }
-        let out = &self.d_block_out_fp16;
-        let last = self.layers.len() - 1;
-        self.collapse_into(comm, held, last, self.final_norm, out, num_tokens, stream)?;
-
-        if self.lm_head.is_sharded() || self.rank == 0 {
-            let (lm_input, logit_rows) = self.lm_head.select_lm_input(
-                &self.d_block_out_fp16,
-                num_tokens,
-                num_tokens,
-                logit_token_indices,
-                false,
-                stream,
-            )?;
-            let used_qpn4 = self.verify_save_c2
-                && self
-                    .lm_head
-                    .project_qpn4_certify_local_argmax(lm_input, logit_rows, stream)?;
-            if !used_qpn4 {
-                self.lm_head.project_and_local_argmax(
-                    sess,
-                    lm_input,
-                    logit_rows,
-                    DeviceMutPtr::from_buf(&self.d_workspace),
-                    self.d_workspace.len(),
-                    0,
-                    4096,
-                    stream,
-                )?;
-            }
-            if self.verify_save_c2 {
-                let _ = self
-                    .lm_head
-                    .try_fuse_p2p_ll_verify_top1x(logit_rows, stream)?;
-            }
-            Ok(self.lm_head.logits_ptr())
-        } else {
-            Ok(ptr::null())
-        }
-    }
-
     /// Executes a contiguous local layer slice `[start_li..end_li)` with optional stage ingress
     /// and egress, enabling split CUDA Graph capture around Layer-1 Engram without duplicating
     /// forward logic.
@@ -663,6 +608,9 @@ impl ModelRunner for DeepseekV41Rank {
 
     fn mtp_max_batch(&self) -> usize {
         self.spec.as_ref().map_or(0, |s| s.max_batch)
+    }
+    fn spec_solo(&self) -> Option<crate::SpecSolo> {
+        super::spec_solo::runner_spec_solo(self.spec.as_ref(), self.graph_max_kv_len)
     }
 
     fn spec_capture_widths(&self) -> Vec<usize> {

@@ -519,6 +519,8 @@ pub(super) struct RankInitReport {
     pub(super) mtp_captured_buckets: Vec<usize>,
     pub(super) mtp_lazy_buckets: Vec<usize>,
     pub(super) captured_spec_ks: Vec<(usize, Vec<usize>)>,
+    /// W27 `ModelRunner::spec_solo` of this rank.
+    pub(super) spec_solo: Option<onecat_models::SpecSolo>,
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_gdn_prefix_slots: usize,
@@ -696,7 +698,7 @@ impl LoopMetrics {
     }
 }
 
-pub(super) use super::pd_api::intersect_captured_spec_ks;
+pub(super) use super::pd_api::{agree_spec_solo, intersect_captured_spec_ks};
 pub(super) use super::submit::{drain_incoming_fast, reject_incoming_fast};
 
 #[inline]

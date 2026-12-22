@@ -38,6 +38,7 @@ use super::spec_graph::{ENV_SPEC_GRAPHS, SpecGraphState, parse_spec_graphs};
 use super::spec_lookup::LookupConfig;
 use super::spec_phase::{ENV_SPEC_PHASES, Phase, PhaseTimer};
 use super::spec_prefetch::{ENV_SPEC_ENGRAM_PREFETCH, parse_engram_prefetch};
+use super::spec_solo::{ENV_SPEC_SOLO, SoloMode, spec_solo_for};
 pub use super::spec_stats::SpecStats;
 use super::spec_window::SpecWindow;
 use super::types::{DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, SPEC_HIST_ROWS};
@@ -431,6 +432,8 @@ pub struct Dsv41Spec {
     /// `ONECAT_DSV41_SPEC_ENGRAM_PREFETCH=1` (`spec_prefetch.rs`); off by default.
     pub engram_prefetch: bool,
     pub window: SpecWindow, // ONECAT_DSV41_SPEC_CONF / _WINDOW (spec_window.rs); off by default
+    /// W27 `ONECAT_DSV41_SPEC_SOLO` (spec_solo.rs); `None` = off (default).
+    pub solo: Option<SoloMode>,
 }
 
 impl Dsv41Spec {
@@ -464,6 +467,8 @@ impl Dsv41Spec {
         cudagraph: bool,
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>> {
+        // W27 (CP-50 ON-5): read before the drafting-off return, so a set switch without drafting stops the load.
+        let solo = spec_solo_for(&cfg, get(ENV_SPEC_SOLO).as_deref())?;
         match cfg.mode {
             SpecMode::Off => return Ok(None),
             SpecMode::Dspark => {
@@ -513,6 +518,7 @@ impl Dsv41Spec {
                 graphs = graphs.is_some(),
                 phases = phases.on(),
                 engram_prefetch,
+                solo = ?solo,
                 "DSV41 speculative decoding ON (greedy verify)"
             );
         }
@@ -528,6 +534,7 @@ impl Dsv41Spec {
             phases,
             engram_prefetch,
             window,
+            solo,
         }))
     }
 

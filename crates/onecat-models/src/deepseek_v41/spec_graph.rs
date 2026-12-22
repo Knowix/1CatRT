@@ -501,6 +501,11 @@ impl DeepseekV41Rank {
             return Ok(());
         }
         self.spec_graph_clear_flags();
+        if !self.spec_graph_decode_commits(bucket) {
+            // W27 `SPEC_SOLO=lean`: this bucket's graph is the plain graph of a load without drafting.
+            self.dspark_clear_aux_capture();
+            return Ok(());
+        }
         ensure!(
             (1..=DSPARK_AUX_MAX_TOKS).contains(&bucket),
             "DSV41 spec decode graph: bucket {bucket} > {DSPARK_AUX_MAX_TOKS} aux rows"
@@ -530,8 +535,17 @@ impl DeepseekV41Rank {
             return Ok(());
         }
         self.spec_graph_clear_flags();
+        if !self.spec_graph_decode_commits(bucket) {
+            return Ok(());
+        }
         let (slots, pos) = decode_ctx_rows(mapped, bucket)?;
         self.spec_graph_upload_ctx(&slots, &pos, bucket, stream)
+    }
+
+    /// Whether the decode graph of `bucket` captures and commits its rows' drafter context. The same answer at
+    /// capture and at replay (both keyed by bucket): `false` only for buckets of 2+ under `SPEC_SOLO=lean`.
+    fn spec_graph_decode_commits(&self, bucket: usize) -> bool {
+        super::spec_solo::decode_graph_commits(self.spec.as_ref(), bucket)
     }
 
     /// After a forward: in an armed decode capture, the ctx commit (recorded into the graph).

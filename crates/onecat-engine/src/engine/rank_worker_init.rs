@@ -540,7 +540,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         // set of graphs on every rank or a larger rank can deadlock at its next barrier.
         ctx.spec_batch_limit.fetch_min(
             if runner.has_mtp() {
-                runner.mtp_max_batch()
+                onecat_models::SpecSolo::draft_batch(runner.spec_solo(), runner.mtp_max_batch())
             } else {
                 0
             },
@@ -726,6 +726,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         mtp_captured_buckets,
         mtp_lazy_buckets,
         captured_spec_ks,
+        spec_solo: runner.spec_solo(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),

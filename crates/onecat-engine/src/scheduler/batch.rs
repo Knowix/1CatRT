@@ -671,8 +671,8 @@ impl ContinuousScheduler {
             {
                 let seq = &mut self.running[idx];
                 seq.kv_len = pos + 1;
-                // Standard 1-token decode advances target KV without updating MTP KV.
-                seq.mtp_ready = false;
+                // Standard 1-token decode advances target KV without updating MTP KV (W27 solo keeps it).
+                seq.mtp_ready &= self.spec_solo.is_some();
 
                 let last_tok = *seq
                     .generated_tokens

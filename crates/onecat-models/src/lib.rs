@@ -11,6 +11,7 @@ mod long_graph;
 pub mod mistral5;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
+mod spec_solo;
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -38,6 +39,7 @@ pub use long_graph::{
 pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
+pub use spec_solo::SpecSolo;
 
 /// CUDA Graph bucket key bases for MTP draft, target verify, and MTP post-verify sync.
 pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
@@ -423,6 +425,12 @@ pub trait ModelRunner: Send {
     /// Maximum batch size supported by MTP speculative decoding.
     fn mtp_max_batch(&self) -> usize {
         0
+    }
+
+    /// W27 solo drafting: `Some` when this runner drafts for one writing chat at a time and its plain steps
+    /// keep the drafter context (see [`SpecSolo`]). Every other runner: `None`, nothing changes.
+    fn spec_solo(&self) -> Option<SpecSolo> {
+        None
     }
 
     /// Discrete speculative draft widths (`k`, sorted descending starting with `mtp_steps()`)
