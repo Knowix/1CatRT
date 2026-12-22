@@ -474,6 +474,19 @@ impl ModelRunner for DeepseekV41Rank {
         self.prepare_decode_capture(bucket_size, self.long_graph_max_kv_len, stream)
     }
 
+    fn prepare_mid_graph_capture(
+        &mut self,
+        _sess: &Session,
+        bucket_size: usize,
+        kv_len: i32,
+        stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        if kv_len <= self.graph_max_kv_len || !self.mid_graph_kv_lens.contains(&kv_len) {
+            anyhow::bail!("mid long graph capture at kv_len {kv_len}: not a length of this load");
+        }
+        self.prepare_decode_capture(bucket_size, kv_len, stream)
+    }
+
     fn prepare_graph_replay(
         &mut self,
         _sess: &Session,
@@ -611,6 +624,10 @@ impl ModelRunner for DeepseekV41Rank {
 
     fn long_graph_max_kv_len(&self) -> i32 {
         self.long_graph_max_kv_len
+    }
+
+    fn mid_graph_kv_lens(&self) -> [i32; crate::MAX_MID_TIERS] {
+        self.mid_graph_kv_lens
     }
 
     fn usable_kv_blocks(&self) -> usize {

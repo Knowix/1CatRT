@@ -31,9 +31,9 @@ pub(super) const FETCH_MIN_BLOCKS: usize = 8;
 const GRAPH_RESERVE_BYTES_PER_BUCKET: u64 = 12 << 20;
 
 /// KV-pool bytes left free for the graph sets on top of the first one: the copy twin, and with long graphs
-/// (`ONECAT_DSV41_LONG_GRAPHS`) also the long set and its own twin.
-pub(super) fn graph_reserve(buckets: usize, long_graphs: bool) -> u64 {
-    let sets = if long_graphs { 3 } else { 1 };
+/// (`ONECAT_DSV41_LONG_GRAPHS`) also each long set (`long_sets`: 1, plus W28's mid sets) and its own twin.
+pub(super) fn graph_reserve(buckets: usize, long_sets: usize) -> u64 {
+    let sets = 1 + 2 * long_sets as u64;
     buckets as u64 * sets * GRAPH_RESERVE_BYTES_PER_BUCKET
 }
 

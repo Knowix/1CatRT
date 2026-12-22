@@ -17,9 +17,12 @@ use super::spec::{SpecConfig, SpecMode};
 use super::types::{
     DSV41_CAND_PRUNE_MIN_COMP, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, dsv41_graph_max_kv_len,
 };
-use crate::GraphCaptureDims;
+use crate::{GraphCaptureDims, MAX_MID_TIERS};
 
 pub const ENV_LONG_GRAPHS: &str = "ONECAT_DSV41_LONG_GRAPHS";
+
+/// W28 (default unset = W22's two sets): more long decode graph sets, captured at these lengths.
+pub const ENV_LONG_GRAPH_LENS: &str = "ONECAT_DSV41_LONG_GRAPH_LENS";
 
 /// Unset, empty, `0` or `off` = off; `1` or `on` = on; anything else is refused.
 pub(super) fn parse_long_graphs(v: Option<&str>) -> Result<bool> {
@@ -37,6 +40,60 @@ pub(super) fn long_graph_kv_len(on: bool, drafting: bool, max_context: usize) ->
     } else {
         0
     }
+}
+
+/// W28: `ONECAT_DSV41_LONG_GRAPH_LENS` = up to `MAX_MID_TIERS` capture lengths, comma separated, strictly ascending, each
+/// above the short limit `short`. Lengths at or above the long limit `long` are dropped (the top long set covers them),
+/// so one list serves a 262,144 and a 1,048,576 load alike. Unset or empty = none. With no long set (`long == 0`) the
+/// list is not used. Anything else is refused.
+pub(super) fn parse_mid_lens(
+    v: Option<&str>,
+    short: usize,
+    long: usize,
+) -> Result<[i32; MAX_MID_TIERS]> {
+    let mut out = [0; MAX_MID_TIERS];
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(out);
+    };
+    let mut prev = short;
+    let mut kept = 0;
+    for (i, part) in v.split(',').map(str::trim).enumerate() {
+        if i >= MAX_MID_TIERS {
+            bail!("{ENV_LONG_GRAPH_LENS}={v}: at most {MAX_MID_TIERS} lengths");
+        }
+        let n: usize = part.parse().map_err(|_| {
+            anyhow::anyhow!("{ENV_LONG_GRAPH_LENS}={v}: '{part}' is not a token count")
+        })?;
+        if n <= prev || n > i32::MAX as usize {
+            bail!(
+                "{ENV_LONG_GRAPH_LENS}={v}: lengths must rise and lie above the short graph limit {short}"
+            );
+        }
+        prev = n;
+        if long > 0 && n < long {
+            out[kept] = n as i32;
+            kept += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// W28: the mid capture lengths of this load (`parse_mid_lens` on the environment), with their log line.
+pub(super) fn resolve_mid_lens(rank: usize, short: i32, long: i32) -> Result<[i32; MAX_MID_TIERS]> {
+    let raw = std::env::var(ENV_LONG_GRAPH_LENS).ok();
+    let mid = parse_mid_lens(raw.as_deref(), short as usize, long.max(0) as usize)?;
+    if raw.as_deref().map(str::trim).is_some_and(|v| !v.is_empty()) {
+        let on: Vec<i32> = mid.iter().copied().filter(|&m| m > 0).collect();
+        info!(
+            rank,
+            short,
+            long,
+            "W28 long decode graph lengths ({ENV_LONG_GRAPH_LENS}={}): captures kv_len={on:?} below the long set, \
+             each replayed for the steps it is the smallest cover of; lengths at or above the long set dropped",
+            raw.as_deref().unwrap_or_default().trim()
+        );
+    }
+    Ok(mid)
 }
 
 /// `(graph_max_kv_len, long_graph_max_kv_len)` of this load, with their log lines.

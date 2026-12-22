@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::super::local_copy::twin_in_lockstep;
 use super::*;
+use onecat_models::{LONG_DECODE_GRAPH_BASE, boot_graph_keys};
 
 const BUCKETS: [usize; 4] = [1, 2, 4, 8];
 const L: usize = LONG_DECODE_GRAPH_BASE;
@@ -362,6 +363,7 @@ fn five_chats_use_the_five_row_graph() {
     let kv = onecat_models::GraphKvLimits {
         short: 16_384,
         long: LONG_KV,
+        ..Default::default()
     };
     for (chats, rows) in [(1, 1), (2, 2), (3, 4), (4, 4), (5, 5), (6, 8), (8, 8)] {
         assert_eq!(kv.pick(&sizes, chats, 16_384), Some(rows));
@@ -372,4 +374,60 @@ fn five_chats_use_the_five_row_graph() {
         assert_eq!(onecat_models::key_bucket(key), 5);
         assert_eq!((C | key) % 0x10000, 5);
     }
+}
+
+/// W28: the mid tiers come after W22's short and long set in each group of row counts; none = `boot_keys`.
+#[test]
+fn boot_keys_with_mid_tiers_keep_w22s_order_first() {
+    use onecat_models::{GraphKvLimits, mid_graph_key};
+    let all = [1, 2, 4, 8, 16];
+    let no_mid = GraphKvLimits {
+        short: 16_384,
+        long: 1_048_576,
+        ..Default::default()
+    };
+    for rows in [0, 8, 16] {
+        assert_eq!(
+            boot_keys_tiers(&all, 64, no_mid, rows),
+            boot_keys(&all, 64, 1_048_576, rows)
+        );
+    }
+    let two = GraphKvLimits {
+        mid: [65_536, 262_144],
+        ..no_mid
+    };
+    let (m0, m1) = (|b| mid_graph_key(0, b), |b| mid_graph_key(1, b));
+    assert_eq!(
+        boot_keys_tiers(&all, 64, two, 0),
+        [
+            1,
+            2,
+            4,
+            L + 1,
+            L + 2,
+            L + 4,
+            m0(1),
+            m0(2),
+            m0(4),
+            m1(1),
+            m1(2),
+            m1(4)
+        ]
+    );
+    assert_eq!(
+        boot_keys_tiers(&all, 64, two, 8)[12..],
+        [8, L + 8, m0(8), m1(8)]
+    );
+    // A mid length at or above the long one, or at or below the short one, is no tier.
+    for bad in [[1_048_576, 0], [16_384, 0], [0, 2_000_000]] {
+        let lim = GraphKvLimits { mid: bad, ..no_mid };
+        assert_eq!(
+            boot_keys_tiers(&all, 64, lim, 0),
+            boot_keys(&all, 64, 1_048_576, 0),
+            "{bad:?}"
+        );
+    }
+    // No long set: no mid set either.
+    let off = GraphKvLimits { long: 0, ..two };
+    assert_eq!(boot_keys_tiers(&all, 64, off, 0), [1, 2, 4]);
 }

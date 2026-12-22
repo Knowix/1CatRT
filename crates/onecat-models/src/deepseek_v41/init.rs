@@ -292,6 +292,13 @@ impl DeepseekV41Rank {
         super::flag_combos::check(plan.hicache_cpu_gb, |k| std::env::var(k).ok())?;
         let (graph_max_kv_len, long_graph_max_kv_len) =
             super::long_graph::resolve_capture_lens(rank, plan.max_context)?;
+        let mid_graph_kv_lens =
+            super::long_graph::resolve_mid_lens(rank, graph_max_kv_len, long_graph_max_kv_len)?;
+        let long_sets = if long_graph_max_kv_len > 0 {
+            1 + mid_graph_kv_lens.iter().filter(|&&m| m > 0).count()
+        } else {
+            0
+        };
         let max_comp_cap = plan.max_context.max(32768);
         let idx_score_stride = ((max_comp_cap / dcp_size) + (max_comp_cap / 4) + 2048)
             .min(max_comp_cap)
@@ -771,7 +778,7 @@ impl DeepseekV41Rank {
             pp_size,
             max_batch,
             max_blocks_per_seq_cap,
-            long_graph_max_kv_len > 0,
+            long_sets,
             stream,
         )?;
         let headroom_bytes = headroom_bytes + localcopy.graph_reserve_bytes();
@@ -985,6 +992,7 @@ impl DeepseekV41Rank {
             num_prefix_slots,
             graph_max_kv_len,
             long_graph_max_kv_len,
+            mid_graph_kv_lens,
             idx_score_chunk_rows,
             idx_score_stride,
             engram_gather_chunk_rows,

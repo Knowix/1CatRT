@@ -337,3 +337,36 @@ fn unsorted_candidate_merge_top512_depends_on_warp_order() {
         picks.len()
     );
 }
+
+/// W28 `ONECAT_DSV41_LONG_GRAPH_LENS`: unset = none; lengths at or above the long set dropped; bad lists refused.
+#[test]
+fn long_graph_lens_parse_and_drop_what_the_long_set_covers() {
+    use super::long_graph::parse_mid_lens;
+    let p = |v: Option<&str>, long: usize| parse_mid_lens(v, 16_384, long);
+    for v in [None, Some(""), Some("  ")] {
+        assert_eq!(p(v, 1_048_576).unwrap(), [0, 0], "{v:?}");
+    }
+    assert_eq!(p(Some("262144"), 1_048_576).unwrap(), [262_144, 0]);
+    assert_eq!(
+        p(Some(" 65536 , 262144 "), 1_048_576).unwrap(),
+        [65_536, 262_144]
+    );
+    // the same list on a 262,144 load: 262,144 is the long set itself
+    assert_eq!(p(Some("65536,262144"), 262_144).unwrap(), [65_536, 0]);
+    assert_eq!(p(Some("262144"), 262_144).unwrap(), [0, 0]);
+    // no long set (switch off, drafting on, short MAX_CONTEXT): nothing
+    assert_eq!(p(Some("65536,262144"), 0).unwrap(), [0, 0]);
+    for bad in [
+        "16384",
+        "100",
+        "262144,65536",
+        "65536,65536",
+        "65536,131072,262144",
+        "64k",
+        "-1",
+        "1,",
+        "3000000000",
+    ] {
+        assert!(p(Some(bad), 1_048_576).is_err(), "{bad}");
+    }
+}

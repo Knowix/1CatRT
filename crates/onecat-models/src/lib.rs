@@ -32,7 +32,8 @@ pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
 pub use long_graph::{
-    GraphKvLimits, LONG_DECODE_GRAPH_BASE, boot_graph_keys, is_long_graph_key, key_bucket,
+    GraphKvLimits, LONG_DECODE_GRAPH_BASE, LONG_TIER_STRIDE, MAX_MID_TIERS, boot_graph_keys,
+    boot_graph_keys_tiers, is_long_graph_key, key_bucket, long_keys_of, mid_graph_key, mid_tier_of,
     prepare_keyed_capture,
 };
 pub use mistral5::Mistral5Rank;
@@ -353,6 +354,22 @@ pub trait ModelRunner: Send {
     /// Capture length of a second set of decode graphs for steps above `graph_max_kv_len` (0 = no such set).
     fn long_graph_max_kv_len(&self) -> i32 {
         0
+    }
+
+    /// W28: capture lengths of the mid long sets (`GraphKvLimits::mid`); `[0, 0]` = none.
+    fn mid_graph_kv_lens(&self) -> [i32; MAX_MID_TIERS] {
+        [0; MAX_MID_TIERS]
+    }
+
+    /// W28: `prepare_graph_capture` for a mid long set, at `kv_len` (one of `mid_graph_kv_lens`).
+    fn prepare_mid_graph_capture(
+        &mut self,
+        _sess: &Session,
+        _bucket_size: usize,
+        _kv_len: i32,
+        _stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        bail!("this model has no mid long decode graphs")
     }
 
     /// `prepare_graph_capture` for the second set, at `long_graph_max_kv_len`.
