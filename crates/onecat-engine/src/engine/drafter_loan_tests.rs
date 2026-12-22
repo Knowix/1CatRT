@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use onecat_kv::PoolLoanState;
-use onecat_models::{DrafterLoan, LoanTo, SpecSolo};
+use onecat_models::{DrafterLoan, LoanKeep, LoanTo, SpecSolo};
 use onecat_plan::ModelFamily;
 use tokio::sync::mpsc;
 
@@ -29,7 +29,7 @@ fn loan(pool: usize, lent: usize, epoch: u64, to: LoanTo) -> DrafterLoan {
     DrafterLoan {
         pool_blocks: pool,
         lent_blocks: lent,
-        keep_s: Some(1_800),
+        keep: LoanKeep::Secs(1_800),
         epoch,
         to,
     }

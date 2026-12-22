@@ -12,6 +12,26 @@ pub enum LoanTo {
     Pool,
 }
 
+/// How long cached history wins over the drafter (`ONECAT_DSV41_SPEC_LEND`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoanKeep {
+    /// History unused for this many seconds of wall time gives way (`keep:<s>`, `on` = 1,800).
+    Secs(u64),
+    /// History always wins (`keep:inf`).
+    Inf,
+    /// Ski rental (`auto`): history gives way once the drafting time lost by keeping it equals the time to read it
+    /// again (half that for a chat that never came back); history the clock can no longer place falls back to
+    /// `fallback_s` seconds.
+    Auto { fallback_s: u64 },
+}
+
+impl LoanKeep {
+    /// `Some(s)` = `Secs(s)`, `None` = `Inf`.
+    pub fn from_secs(s: Option<u64>) -> Self {
+        s.map_or(LoanKeep::Inf, LoanKeep::Secs)
+    }
+}
+
 /// One rank's loan as it stands (`set_drafter_loan` answer, init report).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrafterLoan {
@@ -19,8 +39,8 @@ pub struct DrafterLoan {
     pub pool_blocks: usize,
     /// Blocks `[pool_blocks - lent_blocks, pool_blocks)` whose memory the drafter holds while `to == Drafter`.
     pub lent_blocks: usize,
-    /// History younger than this many seconds wins over the drafter (`None` = always, `keep:inf`).
-    pub keep_s: Option<u64>,
+    /// How long cached history wins over the drafter.
+    pub keep: LoanKeep,
     /// Hand-overs done so far (0 at init); every rank must agree after each one.
     pub epoch: u64,
     pub to: LoanTo,
@@ -31,7 +51,7 @@ pub struct DrafterLoan {
 pub struct AgreedLoan {
     /// Withheld block ids `[lo, sched_blocks)` of the scheduler pool while the drafter holds the memory.
     pub lo: usize,
-    pub keep_s: Option<u64>,
+    pub keep: LoanKeep,
     pub epoch: u64,
     pub to: LoanTo,
 }
@@ -63,13 +83,13 @@ pub fn agree_drafter_loan(
     );
     let mut lo = usize::MAX;
     for (r, &l) in lending.iter().enumerate() {
-        if l.keep_s != first.keep_s || l.epoch != first.epoch || l.to != first.to {
+        if l.keep != first.keep || l.epoch != first.epoch || l.to != first.to {
             bail!(
                 "drafter loan: rank {r} has keep {:?} epoch {} {:?}, rank 0 has keep {:?} epoch {} {:?}",
-                l.keep_s,
+                l.keep,
                 l.epoch,
                 l.to,
-                first.keep_s,
+                first.keep,
                 first.epoch,
                 first.to
             );
@@ -93,7 +113,7 @@ pub fn agree_drafter_loan(
     );
     Ok(Some(AgreedLoan {
         lo,
-        keep_s: first.keep_s,
+        keep: first.keep,
         epoch: first.epoch,
         to: first.to,
     }))
@@ -110,7 +130,7 @@ pub fn check_loan_answers(
         .ok_or_else(|| anyhow::anyhow!("drafter loan: no answers"))?;
     ensure!(
         now.lo == agreed.lo
-            && now.keep_s == agreed.keep_s
+            && now.keep == agreed.keep
             && now.epoch == agreed.epoch
             && now.to == agreed.to,
         "drafter loan: ranks answered {now:?}, expected {agreed:?}"
@@ -126,7 +146,7 @@ mod tests {
         Some(DrafterLoan {
             pool_blocks: pool,
             lent_blocks: lent,
-            keep_s: Some(1800),
+            keep: LoanKeep::Secs(1800),
             epoch: 0,
             to: LoanTo::Drafter,
         })
@@ -164,7 +184,7 @@ mod tests {
         c.as_mut().unwrap().to = LoanTo::Pool;
         assert!(agree_drafter_loan(&[loan(100, 10), c], 100).is_err());
         let mut k = loan(100, 10);
-        k.as_mut().unwrap().keep_s = None;
+        k.as_mut().unwrap().keep = LoanKeep::Inf;
         assert!(agree_drafter_loan(&[loan(100, 10), k], 100).is_err());
         assert!(agree_drafter_loan(&[loan(100, 0)], 100).is_err());
         assert!(agree_drafter_loan(&[loan(100, 100)], 100).is_err());
@@ -180,7 +200,7 @@ mod tests {
         let ans = |to, epoch| DrafterLoan {
             pool_blocks: 1_000,
             lent_blocks: 100,
-            keep_s: Some(1800),
+            keep: LoanKeep::Secs(1800),
             epoch,
             to,
         };

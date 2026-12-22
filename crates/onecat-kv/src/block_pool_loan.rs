@@ -10,67 +10,18 @@
 // `pop_free_unhashed` are the old `push_back` / `pop_front` on the shard lists, nothing else changes.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{Result, bail, ensure};
 
 use crate::block_pool::PagedKvPool;
+use crate::loan_age::{LoanAge, LoanAgeClock};
 
 /// Where the lent ids are: with the drafter (withheld) or in the pool (free or in use).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolLoanState {
     Drafter,
     Pool,
-}
-
-/// Wall-clock age of radix accesses from samples `(radix tick, time)`: an access with tick `t` had happened by
-/// the time of the first sample whose tick is `>= t`. Used to evict only history older than the keep time.
-#[derive(Debug, Default, Clone)]
-pub struct LoanAgeClock {
-    samples: VecDeque<(u64, Instant)>,
-}
-
-/// One sample per second at most: the clock holds at most `keep` seconds + 2 samples.
-const CLOCK_STEP: Duration = Duration::from_secs(1);
-
-impl LoanAgeClock {
-    /// Records the current radix tick. `keep` = `None` (history always wins): nothing is ever old.
-    pub fn note(&mut self, tick: u64, now: Instant, keep: Option<Duration>) {
-        let due = self
-            .samples
-            .back()
-            .is_none_or(|&(t, at)| t != tick && now.saturating_duration_since(at) >= CLOCK_STEP);
-        if due {
-            self.samples.push_back((tick, now));
-        }
-        // Keep one sample at or before `now - keep` (it answers for every older tick) and all newer ones.
-        let Some(keep) = keep else {
-            self.samples.truncate(1);
-            return;
-        };
-        while self.samples.len() >= 2 && self.samples[1].1 + keep <= now {
-            self.samples.pop_front();
-        }
-    }
-
-    /// True only when an access with radix tick `tick` surely lies `keep` or more in the past.
-    pub fn older_than(&self, tick: u64, now: Instant, keep: Option<Duration>) -> bool {
-        let Some(keep) = keep else {
-            return false;
-        };
-        self.samples
-            .iter()
-            .find(|&&(t, _)| t >= tick)
-            .is_some_and(|&(_, at)| at + keep <= now)
-    }
-
-    pub fn len(&self) -> usize {
-        self.samples.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
-    }
 }
 
 #[derive(Debug)]
@@ -248,27 +199,42 @@ impl PagedKvPool {
     }
 
     /// Samples the radix clock (once per scheduling pass is enough).
-    pub fn loan_note_time(&mut self, now: Instant, keep: Option<Duration>) {
+    pub fn loan_note_time<'a>(&mut self, now: Instant, age: impl Into<LoanAge<'a>>) {
         let tick = self.radix.tick;
         if let Some(l) = self.loan.as_mut() {
-            l.clock.note(tick, now, keep);
+            l.clock.note(tick, now, age);
         }
     }
 
-    /// Whether the radix access `tick` lies `keep` or more in the past (`keep` `None`: never).
-    fn loan_is_old(&self, tick: u64, now: Instant, keep: Option<Duration>) -> bool {
+    /// Whether history last used at radix tick `tick`, `blocks` long, is old under `age`.
+    fn loan_is_old(
+        &self,
+        tick: u64,
+        now: Instant,
+        age: &LoanAge<'_>,
+        blocks: usize,
+        returned: bool,
+    ) -> bool {
         self.loan
             .as_ref()
-            .is_some_and(|l| l.clock.older_than(tick, now, keep))
+            .is_some_and(|l| l.clock.is_old(tick, now, age, blocks, returned))
     }
 
-    /// Cached history older than `keep` that eviction can free, as `(blocks below the lent range, blocks in it)`.
+    /// Old cached history (under `age`) that eviction can free, as `(blocks below the lent range, blocks in it)`.
     ///
-    /// A node counts when it is unpinned, its last access is older than `keep`, and every node below it counts
+    /// A node counts when it is unpinned, it is old (last access), and every node below it counts
     /// too: then repeated leaf eviction frees all of it. Every turn of a multi-turn chat is one node of a chain;
     /// all of them count once the chat is old (CP-73 F-i: the first head counted the last node of each chain only).
-    pub fn loan_old_history(&self, now: Instant, keep: Option<Duration>) -> (usize, usize) {
-        if self.loan.is_none() || keep.is_none() {
+    ///
+    /// `Auto` judges a node by its whole subtree (what a returning chat would read again) and by whether a chat
+    /// came back to any of it.
+    pub fn loan_old_history<'a>(
+        &self,
+        now: Instant,
+        age: impl Into<LoanAge<'a>>,
+    ) -> (usize, usize) {
+        let age = age.into();
+        if self.loan.is_none() || !age.can_be_old() {
             return (0, 0);
         }
         let lo = self.loan_first_block();
@@ -283,6 +249,8 @@ impl PagedKvPool {
             }
         }
         let mut ok = vec![false; nodes.len()];
+        let mut size = vec![0usize; nodes.len()];
+        let mut back = vec![false; nodes.len()];
         let (mut low, mut tail) = (0usize, 0usize);
         for &id in order.iter().rev() {
             if id == crate::unified_radix::ROOT_ID {
@@ -291,8 +259,13 @@ impl PagedKvPool {
             let Some(n) = nodes.get(id).and_then(Option::as_ref) else {
                 continue;
             };
+            size[id] = n.blocks.len() + n.children.values().map(|&c| size[c]).sum::<usize>();
+            back[id] = age.returned_in(&n.keys) || n.children.values().any(|&c| back[c]);
             let free_below = n.children.values().all(|&c| ok[c]);
-            if free_below && n.lock_ref == 0 && self.loan_is_old(n.last_access_tick, now, keep) {
+            if free_below
+                && n.lock_ref == 0
+                && self.loan_is_old(n.last_access_tick, now, &age, size[id], back[id])
+            {
                 ok[id] = true;
                 for &b in &n.blocks {
                     if (b as usize) >= lo {
@@ -306,21 +279,45 @@ impl PagedKvPool {
         (low, tail)
     }
 
-    /// The least recently used evictable leaf older than `keep`, in the pool's eviction order (orphans first).
+    /// The evictable leaf to give up first: `Keep`, the least recently used one if old, in the pool's eviction
+    /// order (orphans first); `Auto`, the least recently used old leaf of a chat that never came back, then of one
+    /// that did (each leaf judged by its own blocks).
     fn loan_old_leaf(
         &self,
         now: Instant,
-        keep: Option<Duration>,
+        age: &LoanAge<'_>,
     ) -> Option<crate::unified_radix::NodeId> {
-        keep?;
-        (0u8..=1).find_map(|rank| {
-            self.radix
-                .evictable_leaves
-                .range((rank, 0, 0)..(rank + 1, 0, 0))
-                .next()
-                .filter(|&&(_, tick, _)| self.loan_is_old(tick, now, keep))
-                .map(|&(_, _, id)| id)
+        if !age.can_be_old() {
+            return None;
+        }
+        let leaves = &self.radix.evictable_leaves;
+        if let LoanAge::Keep(_) = age {
+            return (0u8..=1).find_map(|rank| {
+                leaves
+                    .range((rank, 0, 0)..(rank + 1, 0, 0))
+                    .next()
+                    .filter(|&&(_, tick, id)| {
+                        self.loan_is_old(tick, now, age, self.leaf_len(id), false)
+                    })
+                    .map(|&(_, _, id)| id)
+            });
+        }
+        [false, true].into_iter().find_map(|came_back| {
+            leaves.iter().find_map(|&(_, tick, id)| {
+                let n = self.radix.nodes.get(id).and_then(Option::as_ref)?;
+                (age.returned_in(&n.keys) == came_back
+                    && self.loan_is_old(tick, now, age, n.blocks.len(), came_back))
+                .then_some(id)
+            })
         })
+    }
+
+    fn leaf_len(&self, id: crate::unified_radix::NodeId) -> usize {
+        self.radix
+            .nodes
+            .get(id)
+            .and_then(Option::as_ref)
+            .map_or(0, |n| n.blocks.len())
     }
 
     /// Evicts up to `max` blocks from the end of leaf `id` (unpinned, childless) to free ids; returns
@@ -342,17 +339,18 @@ impl PagedKvPool {
         (n, tail)
     }
 
-    /// Evicts history older than `keep`, least recently used leaf first (from its newest end), at most
+    /// Evicts old history (under `age`), the leaf `loan_old_leaf` picks first (from its newest end), at most
     /// `max_blocks`. Returns the blocks evicted.
-    pub fn loan_evict_old(
+    pub fn loan_evict_old<'a>(
         &mut self,
         now: Instant,
-        keep: Option<Duration>,
+        age: impl Into<LoanAge<'a>>,
         max_blocks: usize,
     ) -> usize {
+        let age = age.into();
         let mut n = 0;
         while n < max_blocks {
-            let Some(id) = self.loan_old_leaf(now, keep) else {
+            let Some(id) = self.loan_old_leaf(now, &age) else {
                 break;
             };
             let got = self.loan_evict_leaf(id, max_blocks - n).0;
@@ -365,17 +363,18 @@ impl PagedKvPool {
     }
 
     /// What a lend-back would need now (pure; `None` when off or the drafter already holds the memory).
-    pub fn loan_lend_check(
+    pub fn loan_lend_check<'a>(
         &self,
         now: Instant,
-        keep: Option<Duration>,
+        age: impl Into<LoanAge<'a>>,
         want: usize,
     ) -> Option<LendCheck> {
+        let age = age.into();
         if self.loan_state() != Some(PoolLoanState::Pool) {
             return None;
         }
         let (used, cached) = self.loan_tail_usage();
-        let (old_low, old_tail) = self.loan_old_history(now, keep);
+        let (old_low, old_tail) = self.loan_old_history(now, age);
         Some(LendCheck {
             tail_used: used,
             tail_cached: cached,
@@ -387,17 +386,18 @@ impl PagedKvPool {
     }
 
     /// `Pool -> Drafter` with the cached history in the lent range moved down instead of evicted (CP-73 F-i):
-    /// evicts history older than `keep` (least recently used first) only while the moves lack room, moves every
+    /// evicts old history (under `age`, `loan_old_leaf` order) only while the moves lack room, moves every
     /// remaining cached lent block to a free id below the lent range (radix ids follow), then withholds the lent
     /// ids. Returns the moves `(lent id, new id)` the ranks copy before they unmap, or `None` (nothing changed)
     /// when the check fails. Young history is never evicted here; a lent id held by a running chat blocks it.
-    pub fn loan_lend_moving(
+    pub fn loan_lend_moving<'a>(
         &mut self,
         now: Instant,
-        keep: Option<Duration>,
+        age: impl Into<LoanAge<'a>>,
         want: usize,
     ) -> Result<Option<Vec<(i32, i32)>>> {
-        let Some(c) = self.loan_lend_check(now, keep, want) else {
+        let age = age.into();
+        let Some(c) = self.loan_lend_check(now, age, want) else {
             return Ok(None);
         };
         if !c.ok() {
@@ -407,7 +407,7 @@ impl PagedKvPool {
         let mut cached = c.tail_cached;
         while self.loan_free_nonlent() < cached + want {
             let short = cached + want - self.loan_free_nonlent();
-            let Some(id) = self.loan_old_leaf(now, keep) else {
+            let Some(id) = self.loan_old_leaf(now, &age) else {
                 break;
             };
             let (got, tail) = self.loan_evict_leaf(id, short);
@@ -474,11 +474,11 @@ pub struct LendCheck {
     pub tail_used: usize,
     /// Lent ids that hold cached history (moved down at the lend-back).
     pub tail_cached: usize,
-    /// Of them, history younger than the keep time.
+    /// Of them, history that is not old.
     pub tail_young: usize,
     /// Free ids below the lent range.
     pub free_low: usize,
-    /// History older than the keep time below the lent range (evictable for room).
+    /// Old history below the lent range (evictable for room).
     pub old_low: usize,
     /// Free ids the pool must keep after the lend-back (need + margin + band).
     pub want: usize,

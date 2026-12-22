@@ -3,12 +3,14 @@
 //
 // The real ContinuousScheduler (DSV41, prefix reuse with state snapshots, solo drafting) runs multi-turn chats on a
 // fake clock. Nothing here is MEASURED: the clock advances by a time model built from earlier lab numbers:
-//   reading 640 tok/s (MEASURED five-chat FP16 reading 637), plain decode one row 51 tok/s and five rows 133 tok/s
-//   (MEASURED; linear in between: 15.1 + 4.5 b ms per step), a drafting round 81 tok/s (MEASURED W27, short chat),
+//   reading 803 tok/s (MEASURED F5T, FP16 sums, up to 261K), plain decode one row 50 tok/s and five rows 133 tok/s
+//   (MEASURED; linear in between: 15.6 + 4.4 b ms per step), drafting alone 96.6 tok/s at 16K and 82.7 tok/s at 94K
+//   of context (MEASURED W27 L27A, mean of code and prose, n = 1; linear in between, flat outside),
 //   hand-over pauses: to the pool 0.11 s, to the drafter 0.40 s (MEASURED one-card VMM probe), plus the block moves
 //   at 27,200 B per block per card at 200 GB/s (THEORETICAL).
 // Arms:
-//   loan     W29 loan, pool 81,812 blocks, 36,756 lent (LAB-UNIT2 L0 prediction, INFERRED), keep as given;
+//   loan     W29 loan, pool 81,812 blocks, 36,756 lent (LAB-UNIT2 L0 prediction, INFERRED), keep as given, or
+//            `auto` (ski rental, scheduler/drafter_loan.rs);
 //   fixed    the fixed reserve: pool 48,224 blocks (81,812 minus 871 MiB of drafter at 617 tokens per MiB,
 //            INFERRED), the drafter always resident;
 //   none     no drafter: the whole pool, never drafting (re-read floor).
@@ -18,13 +20,14 @@
 //
 // Run: cargo test -p onecat-engine --offline drafter_loan_sim -- --ignored --nocapture
 // (W29_SIM_OUT=<file> also writes the table there; W29_SIM_ONLY=<trace prefix> runs some traces only;
-// W29_SIM_KEEPS=1800,300 sets the loan arms' keep times.)
+// W29_SIM_KEEPS=1800,300,auto sets the loan arms. The trace-C fix, ONECAT_PREFIX_PROTECT_WAITING, is its own
+// branch optb/w29-protect-waiting.)
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use onecat_kv::{PagedKvPool, PoolLoanState, SparseCheckpointPolicy};
-use onecat_models::{AgreedLoan, LoanTo};
+use onecat_models::{AgreedLoan, LoanKeep, LoanTo};
 use onecat_plan::ModelFamily;
 use tokenizers::Tokenizer;
 use tokio::sync::mpsc;
@@ -40,8 +43,7 @@ const POOL: usize = 81_812;
 const LENT: usize = 36_756;
 const FIXED_POOL: usize = 48_224;
 const MAX_CTX: usize = 1_048_576;
-const READ_TPS: f64 = 640.0;
-const DRAFT_TPS: f64 = 81.0;
+const READ_TPS: f64 = 803.0;
 const TAKE_BACK_S: f64 = 0.11;
 const LEND_BACK_S: f64 = 0.40;
 const MOVE_BPS: f64 = 200e9;
@@ -53,16 +55,21 @@ const SNAPSHOT_SLOTS: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Arm {
     Loan(u64),
+    Auto,
     Fixed,
     None,
+    /// No drafter on a pool of this many blocks (diagnostics).
+    Plain(usize),
 }
 
 impl Arm {
     fn name(self) -> String {
         match self {
             Arm::Loan(k) => format!("loan keep {k} s"),
+            Arm::Auto => "loan auto".into(),
             Arm::Fixed => "fixed reserve".into(),
             Arm::None => "no drafter".into(),
+            Arm::Plain(b) => format!("no drafter, {b} blocks"),
         }
     }
 }
@@ -77,26 +84,34 @@ struct ChatPlan {
 
 fn sched(arm: Arm) -> ContinuousScheduler {
     let gdn = CONC + 2 + CONC * (K + 1);
-    let blocks = if arm == Arm::Fixed { FIXED_POOL } else { POOL };
+    let (blocks, plain) = match arm {
+        Arm::Fixed => (FIXED_POOL, false),
+        Arm::Plain(b) => (b, true),
+        Arm::None => (POOL, true),
+        Arm::Loan(_) | Arm::Auto => (POOL, false),
+    };
     let kv = PagedKvPool::new(blocks, 16, true);
-    let k = if arm == Arm::None { 0 } else { K };
+    let k = if plain { 0 } else { K };
+    let slots = std::env::var("W29_SIM_SLOTS").map_or(SNAPSHOT_SLOTS, |v| v.parse().unwrap());
     let s = ContinuousScheduler::new(kv, gdn, CONC, 4_096, MAX_CTX, true, k, 1, vec![EOS])
         .with_model_family(ModelFamily::DeepseekV41)
         .with_spec_dynamic(false)
-        .with_hybrid_prefix_cache(gdn as i32, SNAPSHOT_SLOTS)
+        .with_hybrid_prefix_cache(gdn as i32, slots)
         .with_sparse_checkpoint_policy(
             SparseCheckpointPolicy::sparse_default()
                 .with_retention_interval(DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS),
         )
-        .with_spec_solo(if arm == Arm::None {
-            None
-        } else {
-            lean(MAX_CTX)
-        });
+        .with_spec_solo(if plain { None } else { lean(MAX_CTX) });
     let loan = match arm {
         Arm::Loan(k) => Some(AgreedLoan {
             lo: POOL - LENT,
-            keep_s: Some(k),
+            keep: LoanKeep::Secs(k),
+            epoch: 0,
+            to: LoanTo::Drafter,
+        }),
+        Arm::Auto => Some(AgreedLoan {
+            lo: POOL - LENT,
+            keep: LoanKeep::Auto { fallback_s: 300 },
             epoch: 0,
             to: LoanTo::Drafter,
         }),
@@ -135,10 +150,15 @@ struct Live {
     out: Vec<i32>,
     cached: usize,
     history: usize,
+    id: u64,
+    sent_s: f64,
+    /// (admitted at, resident blocks of its prompt at the last look while it waited)
+    admitted_s: Option<f64>,
+    resident_waiting: usize,
 }
 
 fn decode_step_s(rows: usize) -> f64 {
-    (15.1 + 4.5 * rows as f64) / 1_000.0
+    (15.6 + 4.4 * rows as f64) / 1_000.0
 }
 
 fn run(arm: Arm, plans: &[ChatPlan]) -> Res {
@@ -177,6 +197,20 @@ fn run(arm: Arm, plans: &[ChatPlan]) -> Res {
             hist[c].extend(new);
             let (mut q, rx) = req(next_id, 0, out);
             q.prompt_tokens = hist[c].clone();
+            if std::env::var_os("W29_SIM_TURNS").is_some() && history > 0 {
+                let res = s.peek_resident_hashes(&q.prompt_tokens, &[], 0);
+                let marks: Vec<usize> = s.hybrid_cache.as_ref().map_or(Vec::new(), |hc| {
+                    (1..=res.len())
+                        .filter(|&m| hc.contains(res[m - 1]))
+                        .collect()
+                });
+                eprintln!(
+                    "send t={t:.0} chat {c} #{} prompt {} resident {} blocks, restore points at blocks {marks:?}",
+                    next_turn[c],
+                    q.prompt_tokens.len(),
+                    res.len()
+                );
+            }
             next_id += 1;
             s.enqueue(q);
             live.push(Live {
@@ -186,6 +220,10 @@ fn run(arm: Arm, plans: &[ChatPlan]) -> Res {
                 out: Vec::new(),
                 cached: 0,
                 history,
+                id: next_id - 1,
+                sent_s: t,
+                admitted_s: None,
+                resident_waiting: usize::MAX,
             });
         }
         if live.is_empty() && (0..plans.len()).all(|c| next_turn[c] >= plans[c].turns.len()) {
@@ -224,8 +262,13 @@ fn run(arm: Arm, plans: &[ChatPlan]) -> Res {
             }
             Some(ScheduledWork::MtpRound(m)) => {
                 let b = m.seq_ids.len();
+                let depth = s
+                    .running
+                    .iter()
+                    .find(|x| Some(&x.req.id) == m.seq_ids.first())
+                    .map_or(0, |x| x.kv_len);
                 s.commit_mtp_round(&m, &vec![20; b * K], &vec![20; b * (K + 1)], Some(b), &tok);
-                let dt = (K + 1) as f64 / DRAFT_TPS;
+                let dt = (K + 1) as f64 / super::drafter_loan::loan_auto_draft_tok_s(depth);
                 if solo && b == 1 {
                     r.solo_draft_s += dt;
                     r.solo_draft_tok += K + 1;
@@ -244,8 +287,20 @@ fn run(arm: Arm, plans: &[ChatPlan]) -> Res {
             }
         }
         passes += 1;
-        if arm != Arm::Fixed
-            && arm != Arm::None
+        if std::env::var_os("W29_SIM_TURNS").is_some() {
+            for l in live.iter_mut().filter(|l| l.admitted_s.is_none()) {
+                if s.running.iter().any(|x| x.req.id == l.id) {
+                    l.admitted_s = Some(t);
+                } else if passes.is_multiple_of(50) {
+                    let w = s.waiting.iter().find(|w| w.req.id == l.id);
+                    if let Some(w) = w {
+                        l.resident_waiting =
+                            s.peek_resident_hashes(&w.req.prompt_tokens, &[], 0).len();
+                    }
+                }
+            }
+        }
+        if matches!(arm, Arm::Loan(_) | Arm::Auto)
             && passes.is_multiple_of(256)
             && s.kv_pool.loan_state() == Some(PoolLoanState::Drafter)
         {
@@ -288,11 +343,15 @@ fn run(arm: Arm, plans: &[ChatPlan]) -> Res {
                 r.reread += miss;
                 if std::env::var_os("W29_SIM_TURNS").is_some() {
                     eprintln!(
-                        "turn t={t:.0} chat {c} #{} history {} cached {} miss {miss} free {} running {}",
+                        "turn t={t:.0} chat {c} #{} waited {:.0} s (resident while waiting {}) history {} cached {} miss {miss} \
+                         unused {} cached-evictable {} running {}",
                         l.turn,
+                        l.admitted_s.map_or(-1.0, |a| a - l.sent_s),
+                        l.resident_waiting,
                         l.history,
                         l.cached,
-                        s.kv_pool.free_blocks(),
+                        s.kv_pool.free_blocks() - s.kv_pool.radix_evictable_blocks(),
+                        s.kv_pool.radix_evictable_blocks(),
                         s.running.len()
                     );
                 }
@@ -424,6 +483,39 @@ fn traces() -> Vec<(String, Vec<ChatPlan>)> {
         "E2 main chat + two 300K chats back every 10 min".to_string(),
         e2,
     ));
+    // F: five chats filled to ~260K each (the pool's full 5 x 261K), then chat 0 goes on alone for 20 more turns.
+    let mut f: Vec<ChatPlan> = (0..5)
+        .map(|i| steady(3.0 * i as f64, 248_000, 4, 3_500, 300, 10.0))
+        .collect();
+    f[0] = steady(0.0, 248_000, 24, 3_500, 300, 15.0);
+    v.push(("F five chats of ~260K, then one alone".to_string(), f));
+    // M: the main setup's question (coordinator 21:00Z): five big chats (~240K each, the pool nearly full) and
+    // sub-agents every 2 minutes, more requests than the five rows: do waiting chats lose their history?
+    let mut m: Vec<ChatPlan> = (0..5)
+        .map(|i| {
+            steady(
+                2.0 * i as f64,
+                200_000,
+                12,
+                4_000,
+                300,
+                20.0 + 5.0 * i as f64,
+            )
+        })
+        .collect();
+    for k in 0..8 {
+        for j in 0..2 {
+            m.push(steady(
+                300.0 + 120.0 * k as f64 + j as f64,
+                20_000,
+                4,
+                3_000,
+                300,
+                3.0,
+            ));
+        }
+    }
+    v.push(("M five big chats + sub-agents every 2 min".to_string(), m));
     // H: heavy random mixes: 2-5 chats from 20K-150K, +2K-20K a turn (the pool fills past the non-lent part).
     for seed in 1..=10u64 {
         let mut g = Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
@@ -508,7 +600,10 @@ fn drafter_loan_sim() {
         let keeps = std::env::var("W29_SIM_KEEPS").unwrap_or_else(|_| "1800,300".into());
         let mut arms: Vec<Arm> = keeps
             .split(',')
-            .map(|k| Arm::Loan(k.trim().parse().unwrap()))
+            .map(|k| match k.trim() {
+                "auto" => Arm::Auto,
+                k => Arm::Loan(k.parse().unwrap()),
+            })
             .collect();
         arms.extend([Arm::Fixed, Arm::None]);
         for arm in arms {
@@ -522,4 +617,31 @@ fn drafter_loan_sim() {
     if let Ok(p) = std::env::var("W29_SIM_OUT") {
         std::fs::write(p, &out).unwrap();
     }
+}
+
+/// Diagnostics for the 0-cached turns of trace C (CP-73 fix, coordinator 21:00Z): a chat X of 100K, then one-shot
+/// sub-agents, then X's next turn. Pools and slot counts from the environment (`W29_DIAG_POOL`, `W29_SIM_SLOTS`).
+#[test]
+#[ignore = "diagnostics; run by hand"]
+fn drafter_loan_sim_diag() {
+    let pool: usize = std::env::var("W29_DIAG_POOL").map_or(POOL, |v| v.parse().unwrap());
+    let subs: usize = std::env::var("W29_DIAG_SUBS").map_or(16, |v| v.parse().unwrap());
+    let sub_len: usize = std::env::var("W29_DIAG_SUB_LEN").map_or(20_000, |v| v.parse().unwrap());
+    let sub_turns: usize = std::env::var("W29_DIAG_SUB_TURNS").map_or(1, |v| v.parse().unwrap());
+    let mut plans = vec![ChatPlan {
+        start_s: 0.0,
+        turns: vec![(100_000, 300, 3_000.0), (2_000, 300, 1.0)],
+    }];
+    for j in 0..subs {
+        plans.push(steady(
+            400.0 + 60.0 * j as f64,
+            sub_len,
+            sub_turns,
+            2_000,
+            300,
+            3.0,
+        ));
+    }
+    let r = run(Arm::Plain(pool), &plans);
+    eprintln!("{}", row("diag", Arm::Plain(pool), &r));
 }

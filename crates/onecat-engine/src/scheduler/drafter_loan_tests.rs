@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use onecat_kv::{PagedKvPool, PoolLoanState};
-use onecat_models::{AgreedLoan, LoanTo};
+use onecat_models::{AgreedLoan, LoanKeep, LoanTo};
 use onecat_plan::ModelFamily;
 use tokenizers::Tokenizer;
 
@@ -22,7 +22,7 @@ const PASS: Duration = Duration::from_millis(50);
 fn loan(keep_s: Option<u64>) -> AgreedLoan {
     AgreedLoan {
         lo: BLOCKS - LENT,
-        keep_s,
+        keep: LoanKeep::from_secs(keep_s),
         epoch: 0,
         to: LoanTo::Drafter,
     }
@@ -39,6 +39,10 @@ fn sched_reuse(keep_s: Option<Option<u64>>) -> ContinuousScheduler {
 }
 
 fn sched_with(keep_s: Option<Option<u64>>, reuse: bool) -> ContinuousScheduler {
+    sched_loan(keep_s.map(loan), reuse)
+}
+
+fn sched_loan(agreed: Option<AgreedLoan>, reuse: bool) -> ContinuousScheduler {
     let conc = 5;
     let kv = PagedKvPool::new(BLOCKS, 16, true);
     ContinuousScheduler::new(
@@ -55,7 +59,7 @@ fn sched_with(keep_s: Option<Option<u64>>, reuse: bool) -> ContinuousScheduler {
     .with_model_family(ModelFamily::DeepseekV41)
     .with_spec_dynamic(false)
     .with_spec_solo(lean(262_144))
-    .with_drafter_loan(keep_s.map(loan))
+    .with_drafter_loan(agreed)
     .unwrap()
 }
 
@@ -579,4 +583,60 @@ fn a_next_turn_counts_only_its_uncached_part() {
     );
     assert!(cached >= 169_000, "{cached}");
     assert!(labels.iter().filter(|l| l.starts_with('R')).count() > 10);
+}
+
+/// `auto`: idle wall time does not age a finished chat's history; drafting time a lone chat loses does. A
+/// one-shot 224K chat (~14,000 blocks, read again in ~279 s at 803 tok/s) is given up once short chats alone
+/// have lost half that (~139 s): ~14,500 plain tokens at ~0.0096 s lost per token, then the next one drafts.
+#[test]
+fn auto_gives_history_up_once_the_lost_drafting_time_pays_its_re_read() {
+    let tok = dummy_tokenizer();
+    let mut l = loan(None);
+    l.keep = LoanKeep::Auto { fallback_s: 300 };
+    let mut s = sched_loan(Some(l), true);
+    let mut now = Instant::now();
+    let mut hand = Vec::new();
+    let (a, mut ra) = turn_req(1, chat_tokens(1, 0, 224_000), 20);
+    s.enqueue(a);
+    now = run_until_done(&mut s, &tok, now, &mut ra, &mut hand).3;
+    assert_eq!(hand.last().map(|h| h.1), Some(LoanTo::Pool), "{hand:?}");
+    assert!(
+        s.kv_pool.loan_tail_usage().1 > 0,
+        "its history sits in lent ids"
+    );
+    now = idle(&mut s, &tok, now, Duration::from_secs(2_000), &mut hand);
+    assert_eq!(
+        hand.last().map(|h| h.1),
+        Some(LoanTo::Pool),
+        "no wall-clock age"
+    );
+    let b0 = s.drafter_loan_benefit_s();
+    // Short chats one after another (512 tokens each, alone): plain until the hand-over, then drafting.
+    let (mut plain, mut drafted) = (0usize, 0usize);
+    for c in 0..60u64 {
+        let (y, mut ry) = turn_req(100 + c, chat_tokens(100 + c, 0, 500), 512);
+        s.enqueue(y);
+        let (_, labels, _, n) = run_until_done(&mut s, &tok, now, &mut ry, &mut hand);
+        now = n;
+        for l in &labels {
+            match l.as_bytes().first() {
+                Some(b'R') => drafted += 1,
+                Some(b'D') if drafted == 0 => plain += 1,
+                _ => {}
+            }
+        }
+        if drafted > 0 {
+            break;
+        }
+        // A second between turns: the lend-back cannot come while a chat runs on lent ids (its new blocks take
+        // free lent ids first), so it waits for a gap.
+        now = idle(&mut s, &tok, now, Duration::from_secs(1), &mut hand);
+    }
+    assert_eq!(hand.last().map(|h| h.1), Some(LoanTo::Drafter), "{hand:?}");
+    assert!(
+        (13_500..16_500).contains(&plain),
+        "plain tokens before the lend-back: {plain}"
+    );
+    let b = s.drafter_loan_benefit_s() - b0;
+    assert!((139.0..160.0).contains(&b), "benefit {b}");
 }

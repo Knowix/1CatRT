@@ -17,12 +17,17 @@
 // A hand-over pauses every rank for 0.1-0.5 s (MEASURED by the one-card VMM probe: lend ~0.4 s, reclaim ~0.1 s),
 // so the band and the 30 s dwell keep it rare. No drafting while the pool holds the memory or a hand-over is due.
 // `max_kv` comes from the runner (`SpecSolo`), never from a fixed 16,384.
+// "Old" is the keep time (`keep:<s>`), or with `auto` the ski-rental rule (onecat-kv `loan_age.rs`): history is old
+// once the drafting time a lone chat gained or lost since its last use reaches the time to read it again (half
+// that for history no later turn came back to). The benefit counts decoded tokens of a lone chat at the MEASURED
+// rates below, not wall time; the decision is the scheduler's alone, the ranks follow its hand-overs.
 
+use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail, ensure};
-use onecat_kv::PoolLoanState;
-use onecat_models::{AgreedLoan, LoanTo};
+use onecat_kv::{AutoAge, LoanAge, PoolLoanState};
+use onecat_models::{AgreedLoan, LoanKeep, LoanTo};
 use tracing::info;
 
 use super::ContinuousScheduler;
@@ -37,6 +42,30 @@ pub const LOAN_DWELL: Duration = Duration::from_secs(30);
 /// the radix).
 pub const LOAN_CHECK_EVERY: Duration = Duration::from_millis(250);
 
+/// `auto` rates (MEASURED): plain decode of one chat 50-52 tok/s; drafting at 16,384 tokens of context 106.6 (code)
+/// and 86.5 (prose) tok/s, at 94,208 tokens 74.7 and 90.6 tok/s (W27 L27A, 2026-12-22 20:47Z, n = 1; speed valid
+/// per CP-76, tokens on HOLD). The rule uses the mean of code and prose at each depth, linear in between and flat
+/// outside. Reading 803 tok/s with FP16 sums up to 261K (F5T).
+pub const LOAN_AUTO_PLAIN_TOK_S: f64 = 50.0;
+pub const LOAN_AUTO_DRAFT_TOK_S: [(usize, f64); 2] = [(16_384, 96.55), (94_208, 82.65)];
+pub const LOAN_AUTO_READ_TOK_S: f64 = 803.0;
+/// Share of its re-read time a history that no later turn came back to must wait (one-shot chats go first).
+pub const LOAN_AUTO_ONE_SHOT_WEIGHT: f64 = 0.5;
+/// Block hashes of "came back" marks kept (oldest dropped first).
+const LOAN_AUTO_MARKS: usize = 4096;
+
+/// Drafting speed of one chat alone at context depth `depth` (tok/s) as `auto` assumes it.
+pub fn loan_auto_draft_tok_s(depth: usize) -> f64 {
+    let [(d0, r0), (d1, r1)] = LOAN_AUTO_DRAFT_TOK_S;
+    let x = depth.clamp(d0, d1);
+    r0 + (r1 - r0) * (x - d0) as f64 / (d1 - d0) as f64
+}
+
+/// Seconds one token decoded alone gains with drafting at context depth `depth` (`auto`).
+pub fn loan_auto_gain_s(depth: usize) -> f64 {
+    (1.0 / LOAN_AUTO_PLAIN_TOK_S - 1.0 / loan_auto_draft_tok_s(depth)).max(0.0)
+}
+
 /// One hand-over to run: (epoch, side, block moves `(src, dst)` done before the remap).
 pub type LoanHandOver = (u64, LoanTo, Vec<(i32, i32)>);
 
@@ -50,6 +79,28 @@ pub struct LoanPolicy {
     lend_backs: u64,
     /// Last lend-back room check (`LOAN_CHECK_EVERY`).
     checked_at: Option<Instant>,
+    /// `auto`: drafting seconds a lone chat gained or lost so far, and the lone chat's (id, tokens) at the last pass.
+    benefit_s: f64,
+    solo: Option<(u64, usize)>,
+    /// `auto`: block hashes where a later turn found its chat's history, oldest first; running ids already marked.
+    returned: HashSet<u64>,
+    returned_order: VecDeque<u64>,
+    marked: HashSet<u64>,
+}
+
+/// The age rule of the switch value, with the `auto` inputs as they stand.
+fn loan_age(p: &LoanPolicy, block_size: usize) -> LoanAge<'_> {
+    match p.agreed.keep {
+        LoanKeep::Secs(s) => LoanAge::Keep(Some(Duration::from_secs(s))),
+        LoanKeep::Inf => LoanAge::Keep(None),
+        LoanKeep::Auto { fallback_s } => LoanAge::Auto(AutoAge {
+            benefit_s: p.benefit_s,
+            reread_s_per_block: block_size as f64 / LOAN_AUTO_READ_TOK_S,
+            one_shot_weight: LOAN_AUTO_ONE_SHOT_WEIGHT,
+            returned: &p.returned,
+            fallback: Duration::from_secs(fallback_s),
+        }),
+    }
 }
 
 impl ContinuousScheduler {
@@ -74,7 +125,7 @@ impl ContinuousScheduler {
             lent_blocks = a.lent_blocks(total),
             pool_blocks = total,
             lent_tokens = a.lent_blocks(total) * self.kv_pool.block_size(),
-            keep_s = ?a.keep_s,
+            keep = ?a.keep,
             margin = LOAN_MARGIN_BLOCKS,
             band = LOAN_BAND_BLOCKS,
             "W29 drafter loan on: the drafter holds the pool's top blocks until the pool needs them"
@@ -86,6 +137,11 @@ impl ContinuousScheduler {
             take_backs: 0,
             lend_backs: 0,
             checked_at: None,
+            benefit_s: 0.0,
+            solo: None,
+            returned: HashSet::new(),
+            returned_order: VecDeque::new(),
+            marked: HashSet::new(),
         });
         Ok(self)
     }
@@ -99,11 +155,80 @@ impl ContinuousScheduler {
         self.kv_pool.loan_state()
     }
 
-    fn loan_keep(&self) -> Option<Duration> {
-        self.drafter_loan
-            .as_ref()
-            .and_then(|p| p.agreed.keep_s)
-            .map(Duration::from_secs)
+    /// `auto` inputs, once per pass: the lone decoding chat's new tokens add their drafting gain to the benefit;
+    /// a newly admitted turn that found cached history marks the block where it matched (its chat came back).
+    fn loan_account(&mut self) {
+        let Some(p) = self.drafter_loan.as_ref() else {
+            return;
+        };
+        let bs = self.kv_pool.block_size().max(1);
+        let lone = (self.running.len() == 1 && self.waiting.is_empty())
+            .then(|| &self.running[0])
+            .filter(|s| !s.is_prefilling());
+        let solo = lone.map(|s| (s.req.id, s.generated_tokens.len()));
+        let gain = match (p.solo, solo, lone) {
+            (Some((id0, n0)), Some((id, n)), Some(s)) if id0 == id && n > n0 => {
+                (n - n0) as f64 * loan_auto_gain_s(s.kv_len)
+            }
+            _ => 0.0,
+        };
+        let mut marks = Vec::new();
+        if matches!(p.agreed.keep, LoanKeep::Auto { .. }) {
+            for s in self
+                .running
+                .iter()
+                .filter(|s| !p.marked.contains(&s.req.id))
+            {
+                let cached = s
+                    .req
+                    .prompt_tokens
+                    .len()
+                    .saturating_sub(s.initial_uncached_tokens);
+                let blocks = cached / bs;
+                let mark = (blocks > 0)
+                    .then(|| {
+                        let head = &s.req.prompt_tokens
+                            [..(blocks * bs + 1).min(s.req.prompt_tokens.len())];
+                        self.peek_resident_hashes(head, &s.req.vision_images, s.req.lora_hash())
+                    })
+                    .and_then(|h| (h.len() == blocks).then(|| h[blocks - 1]));
+                // A chat that came back: the end of this turn's prompt is its history too (text prompts; the
+                // newest turn must not look one-shot).
+                let mut hs: Vec<u64> = mark.into_iter().collect();
+                if !hs.is_empty() && s.req.vision_images.is_empty() {
+                    let full = s.req.prompt_tokens.len() / bs * bs;
+                    hs.extend(
+                        self.kv_pool
+                            .compute_block_hashes_for_lora(
+                                &s.req.prompt_tokens[..full],
+                                s.req.lora_hash(),
+                            )
+                            .last(),
+                    );
+                }
+                marks.push((s.req.id, hs));
+            }
+        }
+        let running: HashSet<u64> = self.running.iter().map(|s| s.req.id).collect();
+        let Some(p) = self.drafter_loan.as_mut() else {
+            return;
+        };
+        p.benefit_s += gain;
+        p.solo = solo;
+        p.marked.retain(|id| running.contains(id));
+        for (id, hs) in marks {
+            p.marked.insert(id);
+            for h in hs {
+                if p.returned.insert(h) {
+                    p.returned_order.push_back(h);
+                }
+            }
+            while p.returned_order.len() > LOAN_AUTO_MARKS
+                && let Some(old) = p.returned_order.pop_front()
+            {
+                p.returned.remove(&old);
+            }
+        }
     }
 
     /// Blocks the next passes may take: every running prefill to the end of its prompt (as admission counts
@@ -143,43 +268,48 @@ impl ContinuousScheduler {
 
     /// At a safe point: whether a hand-over should run now (then `drafter_loan_begin`). Off: always `false`.
     pub fn drafter_loan_due(&mut self, now: Instant) -> bool {
+        if self.drafter_loan.is_none() {
+            return false;
+        }
+        self.loan_account();
+        let need = self.loan_need_blocks();
+        let bs = self.kv_pool.block_size().max(1);
+        let calm = self.waiting.is_empty() && self.running.len() <= 1;
         let Some(p) = self.drafter_loan.as_ref() else {
             return false;
         };
-        let keep = self.loan_keep();
-        let reclaimed_at = p.reclaimed_at;
+        let age = loan_age(p, bs);
         let check_due = p
             .checked_at
             .is_none_or(|t| now.saturating_duration_since(t) >= LOAN_CHECK_EVERY);
-        self.kv_pool.loan_note_time(now, keep);
-        let need = self.loan_need_blocks();
-        let (to, want) = match self.kv_pool.loan_state() {
+        let dwell = p
+            .reclaimed_at
+            .is_none_or(|t| now.duration_since(t) >= LOAN_DWELL);
+        self.kv_pool.loan_note_time(now, age);
+        let (to, want, checked) = match self.kv_pool.loan_state() {
             Some(PoolLoanState::Drafter) => {
                 let want = need + LOAN_MARGIN_BLOCKS;
                 let free = self.kv_pool.loan_free_nonlent();
-                let short = free < want && free + self.kv_pool.loan_old_history(now, keep).0 < want;
-                (short.then_some(LoanTo::Pool), want)
+                let short = free < want && free + self.kv_pool.loan_old_history(now, age).0 < want;
+                (short.then_some(LoanTo::Pool), want, false)
             }
             Some(PoolLoanState::Pool) => {
                 let want = need + LOAN_MARGIN_BLOCKS + LOAN_BAND_BLOCKS;
-                let calm = check_due
-                    && self.waiting.is_empty()
-                    && self.running.len() <= 1
-                    && reclaimed_at.is_none_or(|t| now.duration_since(t) >= LOAN_DWELL);
-                if calm && let Some(p) = self.drafter_loan.as_mut() {
-                    p.checked_at = Some(now);
-                }
+                let calm = check_due && calm && dwell;
                 let room = calm
                     && self
                         .kv_pool
-                        .loan_lend_check(now, keep, want)
+                        .loan_lend_check(now, age, want)
                         .is_some_and(|c| c.ok());
-                (room.then_some(LoanTo::Drafter), want)
+                (room.then_some(LoanTo::Drafter), want, calm)
             }
-            None => (None, 0),
+            None => (None, 0, false),
         };
         if let Some(p) = self.drafter_loan.as_mut() {
             p.due = to.map(|t| (t, now, want));
+            if checked {
+                p.checked_at = Some(now);
+            }
         }
         to.is_some()
     }
@@ -207,8 +337,12 @@ impl ContinuousScheduler {
         };
         let mut moves = Vec::new();
         if to == LoanTo::Drafter {
-            let keep = self.loan_keep();
-            match self.kv_pool.loan_lend_moving(at, keep, want)? {
+            let bs = self.kv_pool.block_size().max(1);
+            let lent = match self.drafter_loan.as_ref() {
+                Some(p) => self.kv_pool.loan_lend_moving(at, loan_age(p, bs), want)?,
+                None => None,
+            };
+            match lent {
                 Some(m) => moves = m,
                 None => {
                     if let Some(p) = self.drafter_loan.as_mut() {
@@ -254,9 +388,15 @@ impl ContinuousScheduler {
             pool_blocks = total,
             running = self.running.len(),
             waiting = self.waiting.len(),
+            benefit_s = self.drafter_loan.as_ref().map_or(0.0, |p| p.benefit_s),
             "W29 drafter loan: hand-over done"
         );
         Ok(())
+    }
+
+    /// `auto`: drafting seconds a lone chat gained or lost so far (0 when off).
+    pub fn drafter_loan_benefit_s(&self) -> f64 {
+        self.drafter_loan.as_ref().map_or(0.0, |p| p.benefit_s)
     }
 
     /// Take-backs and lend-backs so far (`(0, 0)` when off).

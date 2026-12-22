@@ -30,20 +30,13 @@ fn parse_values() {
     for off in [None, Some(""), Some("0"), Some("off"), Some(" off ")] {
         assert_eq!(parse_spec_lend(off).unwrap(), None);
     }
-    assert_eq!(
-        parse_spec_lend(Some("on")).unwrap().unwrap().keep_s,
-        Some(1800)
-    );
-    assert_eq!(
-        parse_spec_lend(Some("keep:60")).unwrap().unwrap().keep_s,
-        Some(60)
-    );
-    assert_eq!(
-        parse_spec_lend(Some("keep:inf")).unwrap().unwrap().keep_s,
-        None
-    );
+    let keep = |v: &str| parse_spec_lend(Some(v)).unwrap().unwrap().keep;
+    assert_eq!(keep("on"), LoanKeep::Secs(1800));
+    assert_eq!(keep("keep:60"), LoanKeep::Secs(60));
+    assert_eq!(keep("keep:inf"), LoanKeep::Inf);
+    assert_eq!(keep(" auto "), LoanKeep::Auto { fallback_s: 300 });
     for bad in [
-        "1", "yes", "keep:", "keep:0", "keep:-5", "keep:1.5", "keep:INF", "lend",
+        "1", "yes", "keep:", "keep:0", "keep:-5", "keep:1.5", "keep:INF", "lend", "auto:", "AUTO",
     ] {
         assert!(parse_spec_lend(Some(bad)).is_err(), "{bad}");
     }
@@ -215,7 +208,12 @@ fn only_the_weights_leave_the_fixed_reserve() {
     let r = DsparkReserve::from_parts(855 * MIB as u64, 21 * MIB as u64);
     let (off, need) = split_reserve(None, r);
     assert_eq!((off, need), (r, 0));
-    let (on, need) = split_reserve(Some(LendMode { keep_s: Some(1800) }), r);
+    let (on, need) = split_reserve(
+        Some(LendMode {
+            keep: LoanKeep::Secs(1800),
+        }),
+        r,
+    );
     assert_eq!(on.weights, 0);
     assert_eq!((on.scratch, on.slack), (r.scratch, r.slack));
     assert_eq!(need, r.weights + LEND_REGION_SLACK_BYTES);

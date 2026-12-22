@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use onecat_models::{AgreedLoan, DrafterLoan, GraphKvLimits, LoanTo, SpecSolo};
+use onecat_models::{AgreedLoan, DrafterLoan, GraphKvLimits, LoanKeep, LoanTo, SpecSolo};
 use onecat_plan::ModelFamily;
 
 use super::cancel_tests::{large_prefill_cfg, push_cancelable_req, test_tokenizer};
@@ -174,7 +174,7 @@ fn rank(
                     Ok(WorkerResult::Loan(DrafterLoan {
                         pool_blocks: BLOCKS,
                         lent_blocks: LENT,
-                        keep_s: o.keep_s,
+                        keep: LoanKeep::from_secs(o.keep_s),
                         epoch,
                         to,
                     }))
@@ -220,7 +220,7 @@ fn start(keep_s: Option<u64>, sync_in_round: bool) -> Engine {
         }))
         .with_drafter_loan(Some(AgreedLoan {
             lo: BLOCKS - LENT,
-            keep_s,
+            keep: LoanKeep::from_secs(keep_s),
             epoch: 0,
             to: LoanTo::Drafter,
         }))

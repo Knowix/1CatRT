@@ -29,7 +29,8 @@ pub use blocks::{
     StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
 };
 pub use deepseek_v41::DeepseekV41Rank;
-pub use drafter_loan::{AgreedLoan, DrafterLoan, LoanTo, agree_drafter_loan, check_loan_answers};
+pub use drafter_loan::{AgreedLoan, DrafterLoan, LoanKeep, LoanTo};
+pub use drafter_loan::{agree_drafter_loan, check_loan_answers};
 pub use gemma4::Gemma4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
@@ -435,8 +436,7 @@ pub trait ModelRunner: Send {
         None
     }
 
-    /// W29 drafter loan (`ONECAT_DSV41_SPEC_LEND`, off by default): `Some` when the drafter's weights sit on
-    /// memory the KV pool can borrow (see [`DrafterLoan`]). Every other runner: `None`, nothing changes.
+    /// W29 drafter loan (`ONECAT_DSV41_SPEC_LEND`, off by default; [`DrafterLoan`]); other runners: `None`.
     fn drafter_loan(&self) -> Option<DrafterLoan> {
         None
     }

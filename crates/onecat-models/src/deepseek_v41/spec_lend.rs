@@ -9,6 +9,8 @@
 //                        when the pool needs the tail for live chats or for such history, the scheduler takes the
 //                        chunks back (drafting stops); it lends them to the drafter again when the tail is clear.
 //   `keep:inf`           any history wins over the drafter.
+//   `auto`               ski rental: history gives way once the drafting time lost by keeping it equals the time
+//                        to read it again (half that for a chat that never came back); fallback keep 300 s.
 //   anything else        the load stops.
 // Tokens: a load without drafting computes the same tokens with the switch on or off; with drafting, a chat that
 // drafts again after a reclaim starts from a stale drafter context (fewer accepted drafts; every draft is still
@@ -16,34 +18,50 @@
 
 use anyhow::{Result, bail, ensure};
 
+use crate::drafter_loan::LoanKeep;
+
 pub const ENV_SPEC_LEND: &str = "ONECAT_DSV41_SPEC_LEND";
 
 /// Default keep time of `on` (s): option c of DESIGN.md section 4.
 pub const SPEC_LEND_DEFAULT_KEEP_S: u64 = 1800;
 
-/// The switch: `Some(keep)` = on, `keep` `None` = `keep:inf`.
+/// `auto`: keep time for history the benefit clock can no longer place (s).
+pub const SPEC_LEND_AUTO_FALLBACK_S: u64 = 300;
+
+/// The switch when on: how long cached history wins over the drafter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LendMode {
-    pub keep_s: Option<u64>,
+    pub keep: LoanKeep,
 }
 
-/// `None` = off. Anything but off / on / keep:<s> / keep:inf is refused.
+/// `None` = off. Anything but off / on / keep:<s> / keep:inf / auto is refused.
 pub fn parse_spec_lend(v: Option<&str>) -> Result<Option<LendMode>> {
     match v.map(str::trim) {
         None | Some("" | "0" | "off") => Ok(None),
         Some("on") => Ok(Some(LendMode {
-            keep_s: Some(SPEC_LEND_DEFAULT_KEEP_S),
+            keep: LoanKeep::Secs(SPEC_LEND_DEFAULT_KEEP_S),
         })),
-        Some("keep:inf") => Ok(Some(LendMode { keep_s: None })),
+        Some("keep:inf") => Ok(Some(LendMode {
+            keep: LoanKeep::Inf,
+        })),
+        Some("auto") => Ok(Some(LendMode {
+            keep: LoanKeep::Auto {
+                fallback_s: SPEC_LEND_AUTO_FALLBACK_S,
+            },
+        })),
         Some(x) => {
             let s = x
                 .strip_prefix("keep:")
                 .and_then(|n| n.parse::<u64>().ok())
                 .filter(|&n| n > 0);
             match s {
-                Some(n) => Ok(Some(LendMode { keep_s: Some(n) })),
+                Some(n) => Ok(Some(LendMode {
+                    keep: LoanKeep::Secs(n),
+                })),
                 None => {
-                    bail!("{ENV_SPEC_LEND}={x}: expected off, on, keep:<seconds > 0> or keep:inf")
+                    bail!(
+                        "{ENV_SPEC_LEND}={x}: expected off, on, keep:<seconds > 0>, keep:inf or auto"
+                    )
                 }
             }
         }

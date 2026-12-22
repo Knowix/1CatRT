@@ -393,7 +393,7 @@ pub(super) fn alloc_kv(
     let sub = SubAlloc::new(&region, 0, plan.region_bytes)?;
     info!(
         rank,
-        keep_s = ?mode.keep_s,
+        keep = ?mode.keep,
         pool_blocks,
         lent_blocks = plan.lent_blocks,
         lent_lo = plan.lent_lo(),
@@ -476,7 +476,7 @@ impl LendState {
         DrafterLoan {
             pool_blocks: self.plan.pool_blocks,
             lent_blocks: self.plan.lent_blocks,
-            keep_s: self.mode.keep_s,
+            keep: self.mode.keep,
             epoch: self.epoch,
             to: self.to,
         }
