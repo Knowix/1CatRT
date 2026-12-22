@@ -284,7 +284,7 @@ impl OnecatEngine {
             Vec::new()
         };
         let captured_spec_ks = intersect_captured_spec_ks(&reports, active_mtp_steps);
-        let spec_solo = agree_spec_solo(&reports, active_mtp_steps);
+        let spec_solo = agree_spec_solo(&reports, active_mtp_steps)?;
         let (limiting_rank, usable_kv_blocks) = reports
             .iter()
             .min_by_key(|r| r.usable_kv_blocks)

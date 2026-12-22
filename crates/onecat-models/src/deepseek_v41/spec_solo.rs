@@ -10,7 +10,10 @@
 //   `lean`               as `ring`, but plain steps with 2 or more rows capture and commit nothing for the
 //                        drafter: their graphs and kernels are those of a load without drafting. A chat that is
 //                        alone again drafts with a partly stale 256-position ring (fewer accepted drafts until
-//                        its own rounds have rewritten it, never other tokens: every draft is verified).
+//                        its own rounds have rewritten it; every draft is still verified).
+//   anything else        the load stops, also with drafting off (CP-50 ON-5; read in `Dsv41Spec::build_with`).
+// Limits (CP-50 F-6, ON-6): greedy requests only keep the tokens of plain decoding, and only up to rounding at
+// near-ties; sampled requests and requests with logprobs keep a round's sampler path; no round above 16,384 tokens.
 //
 // What the runner changes with the switch on:
 //   - the engine draws one row per round (`SpecSolo::draft_batch`): spec graphs for bucket 1 only, less VRAM;
@@ -72,6 +75,17 @@ pub fn spec_solo_from_env() -> Result<Option<SoloMode>> {
 /// Whether a normal step writes drafter context: always, except a pure decode step of 2+ rows under `lean`.
 pub fn step_commits_ctx(mode: Option<SoloMode>, pure_decode: bool, rows: usize) -> bool {
     !(mode.is_some_and(SoloMode::lean) && pure_decode && rows > 1)
+}
+
+/// `long_graph.rs`: drafting keeps the long decode graphs off, unless solo drafting is on (no round above the
+/// verify-graph length, so every long step is a plain one).
+pub fn drafting_blocks_long_graphs(spec: SpecMode, solo: Option<SoloMode>) -> bool {
+    spec != SpecMode::Off && solo.is_none()
+}
+
+/// Whether the decode graph of `bucket` captures and commits drafter context: not for 2+ rows under `lean`.
+pub fn decode_graph_commits(spec: Option<&Dsv41Spec>, bucket: usize) -> bool {
+    step_commits_ctx(spec.and_then(|s| s.solo), true, bucket)
 }
 
 /// `ModelRunner::spec_solo` of the DeepSeek runner. Graph rounds stop at the verify graphs' capture length;
@@ -173,6 +187,64 @@ mod tests {
         );
         assert!(build("yes").is_err());
         assert!(Dsv41Spec::build_with(cfg("ngram"), 0, 1, 32, true, false, env("ring")).is_err());
+    }
+
+    fn spec(spec_mode: &str, solo: &'static str, graphs: bool) -> Result<Option<Dsv41Spec>> {
+        use super::super::spec::ENV_SPEC_DSPARK_ALLOW;
+        let get = move |k: &str| match k {
+            ENV_SPEC_DSPARK_ALLOW => Some("1".to_string()),
+            ENV_SPEC_SOLO => Some(solo.to_string()),
+            "ONECAT_DSV41_SPEC_GRAPHS" => Some(if graphs { "1" } else { "0" }.to_string()),
+            _ => None,
+        };
+        Dsv41Spec::build_with(cfg(spec_mode), 0, 5, 32, true, graphs, get)
+    }
+
+    #[test]
+    fn drafting_off_refuses_a_set_switch() {
+        for v in ["lean", "ring", "Lean", "1", "banana"] {
+            assert!(spec("off", v, false).is_err(), "{v}");
+        }
+        for v in ["", "0", "off", " off "] {
+            assert!(spec("off", v, false).unwrap().is_none(), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn long_graphs_beside_drafting_only_with_solo() {
+        let (r, l) = (Some(SoloMode::Ring), Some(SoloMode::Lean));
+        assert!(drafting_blocks_long_graphs(SpecMode::Dspark, None));
+        assert!(drafting_blocks_long_graphs(SpecMode::Ngram, None));
+        assert!(!drafting_blocks_long_graphs(SpecMode::Dspark, l));
+        assert!(!drafting_blocks_long_graphs(SpecMode::Dspark, r));
+        assert!(!drafting_blocks_long_graphs(SpecMode::Off, None));
+    }
+
+    #[test]
+    fn lean_decode_graphs_commit_bucket_one_only() {
+        let lean = spec("dspark", "lean", true).unwrap().unwrap();
+        let ring = spec("dspark", "ring", true).unwrap().unwrap();
+        let off = spec("dspark", "off", true).unwrap().unwrap();
+        for b in 1..=5 {
+            assert_eq!(decode_graph_commits(Some(&lean), b), b == 1, "lean {b}");
+            assert!(decode_graph_commits(Some(&ring), b), "ring {b}");
+            assert!(decode_graph_commits(Some(&off), b), "off {b}");
+            assert!(decode_graph_commits(None, b), "no spec {b}");
+        }
+    }
+
+    #[test]
+    fn runner_reports_the_verify_graph_cap() {
+        let lean = spec("dspark", "lean", true).unwrap().unwrap();
+        let want = |max_kv| Some(crate::SpecSolo { lean: true, max_kv });
+        assert_eq!(runner_spec_solo(Some(&lean), 262_144), want(16_384));
+        assert_eq!(runner_spec_solo(Some(&lean), 8_192), want(8_192));
+        let eager = spec("dspark", "ring", false).unwrap().unwrap();
+        let got = runner_spec_solo(Some(&eager), 262_144).unwrap();
+        assert_eq!((got.lean, got.max_kv), (false, usize::MAX));
+        let off = spec("dspark", "off", true).unwrap().unwrap();
+        assert_eq!(runner_spec_solo(Some(&off), 262_144), None);
+        assert_eq!(runner_spec_solo(None, 262_144), None);
     }
 
     #[test]

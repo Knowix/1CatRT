@@ -545,8 +545,7 @@ impl DeepseekV41Rank {
     /// Whether the decode graph of `bucket` captures and commits its rows' drafter context. The same answer at
     /// capture and at replay (both keyed by bucket): `false` only for buckets of 2+ under `SPEC_SOLO=lean`.
     fn spec_graph_decode_commits(&self, bucket: usize) -> bool {
-        let solo = self.spec.as_ref().and_then(|s| s.solo);
-        super::spec_solo::step_commits_ctx(solo, true, bucket)
+        super::spec_solo::decode_graph_commits(self.spec.as_ref(), bucket)
     }
 
     /// After a forward: in an armed decode capture, the ctx commit (recorded into the graph).

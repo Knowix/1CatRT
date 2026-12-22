@@ -332,12 +332,13 @@ pub(super) fn apply_wake_reports(
     mtp_graph_buckets: &mut Vec<usize>,
     mtp_steps: &mut usize,
     graph_max_kv_len: &mut GraphKvLimits,
-) {
+) -> Result<()> {
     let Some(r0) = reports.first() else {
-        return;
+        return Ok(());
     };
-    *graph_buckets = r0.lazy_buckets.clone();
     let active_mtp = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+    let spec_solo = agree_spec_solo(reports, active_mtp)?;
+    *graph_buckets = r0.lazy_buckets.clone();
     let active_mtp_mb = reports.iter().map(|r| r.mtp_max_batch).min().unwrap_or(0);
     *mtp_steps = active_mtp;
     *mtp_graph_buckets = if active_mtp > 0 {
@@ -372,7 +373,6 @@ pub(super) fn apply_wake_reports(
         .min()
         .unwrap_or(0);
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
-    let spec_solo = agree_spec_solo(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
         (a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active)
             || spec_lookup_requested(sched_cfg.model_family)
@@ -391,6 +391,7 @@ pub(super) fn apply_wake_reports(
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
         .with_captured_spec_ks(captured_spec_ks)
         .with_spec_solo(spec_solo);
+    Ok(())
 }
 
 /// Runs real GPU last-layer hidden-state extraction for one batched `ControlCmd::Embed` using
@@ -573,7 +574,7 @@ pub(super) fn run_sleeping_iteration(
                             let _ = reply_tx.send(res);
                             return true;
                         }
-                        apply_wake_reports(
+                        if let Err(e) = apply_wake_reports(
                             &reports,
                             sched_cfg,
                             scheduler,
@@ -581,7 +582,11 @@ pub(super) fn run_sleeping_iteration(
                             mtp_graph_buckets,
                             mtp_steps,
                             graph_max_kv_len,
-                        );
+                        ) {
+                            let res = execute_sleep_workers(worker_txs, worker_done_rxs);
+                            let _ = reply_tx.send(res.and_then(|_| Err(e)));
+                            return true;
+                        }
                         if let Some(pool) = lane_pool.as_mut() {
                             match recreate_lane_runners_after_wake(pool, worker_txs) {
                                 Ok(true) => {}

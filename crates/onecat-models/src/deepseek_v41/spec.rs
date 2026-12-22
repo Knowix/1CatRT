@@ -467,6 +467,8 @@ impl Dsv41Spec {
         cudagraph: bool,
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>> {
+        // W27 (CP-50 ON-5): read before the drafting-off return, so a set switch without drafting stops the load.
+        let solo = spec_solo_for(&cfg, get(ENV_SPEC_SOLO).as_deref())?;
         match cfg.mode {
             SpecMode::Off => return Ok(None),
             SpecMode::Dspark => {
@@ -502,7 +504,6 @@ impl Dsv41Spec {
         let phases = PhaseTimer::parse(get(ENV_SPEC_PHASES).as_deref())?;
         let engram_prefetch = parse_engram_prefetch(get(ENV_SPEC_ENGRAM_PREFETCH).as_deref())?;
         let window = SpecWindow::build(&get, &cfg, graphs.is_some(), rank)?;
-        let solo = spec_solo_for(&cfg, get(ENV_SPEC_SOLO).as_deref())?;
         let slots = SpecSlots::new(max_batch, cfg.k, num_prefix_slots);
         let ngram = NgramLookupDrafter::new(cfg.k, max_batch, max_batch + 2);
         if rank == 0 {

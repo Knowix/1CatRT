@@ -12,6 +12,8 @@
 //   R1  a round holds one chat, that chat is the only writer, and its round fits `max_kv`;
 //   R2  a plain decode step holds every writer (no turn-taking);
 //   R3  (big pool) a lone writer that can draft gets a round, never a plain step;
+//   R4  (every arm) each row of a pure decode step and of a round reads position / KV length prompt + written - 1,
+//       feeds the chat's last token and writes the KV slots of its own blocks (CP-50 F-5: the model checks inputs);
 // and at the end: every chat's tokens are `f(id, 0..n)`; finished chats deliver all `out` tokens, as in the plain
 // run; no draft slot or state slot is lost or doubled; and over all cases there were rounds, shared plain steps,
 // re-entries (a round after shared plain steps), preemptions, restores and cancels.
@@ -86,6 +88,33 @@ fn generated(s: &ContinuousScheduler, id: u64) -> usize {
         .map_or(0, |q| q.generated_tokens.len())
 }
 
+/// F-5 (CP-50): the model checks its own inputs. A row of chat `id` with `g` tokens written must read position
+/// `plen + g - 1`, feed its last token and write the KV slots of its own blocks; `slots[t]` is position `pos + t`.
+fn check_row(
+    name: &str,
+    id: u64,
+    (g, plen): (usize, usize),
+    (pos, last): (i32, i32),
+    slots: &[i32],
+    table: &[i32],
+) {
+    assert!(g >= 1, "{name}: chat {id} decodes before its first token");
+    assert_eq!(
+        pos as usize,
+        plen + g - 1,
+        "{name}: chat {id} KV length / position"
+    );
+    assert_eq!(last, f(id, g - 1), "{name}: chat {id} input token");
+    for (t, &slot) in slots.iter().enumerate() {
+        let p = pos as usize + t;
+        assert_eq!(
+            slot,
+            table[p / 16] * 16 + (p % 16) as i32,
+            "{name}: chat {id} KV slot of {p}"
+        );
+    }
+}
+
 fn scheduler(mtp: bool, solo: Option<SpecSolo>, o: Opts) -> ContinuousScheduler {
     let blocks = if o.small_pool { 24 } else { 8_192 };
     let kv = PagedKvPool::new(blocks, 16, true);
@@ -157,6 +186,7 @@ fn run(
     let mut cancels: HashMap<u64, CancellationToken> = HashMap::new();
     // Chats that were in a plain step of 2+ rows since their last round.
     let mut shared_since: HashMap<u64, bool> = HashMap::new();
+    let plen: HashMap<u64, usize> = chats.iter().map(|c| (c.id, c.prompt.len())).collect();
     let mut clock = 0usize;
     for _ in 0..400_000 {
         if todo.is_empty() && !s.has_work() {
@@ -227,6 +257,22 @@ fn run(
                         }
                     }
                 }
+                if st.input.is_pure_decode {
+                    let w = st.input.max_blocks_per_seq as usize;
+                    for (i, &id) in ids.iter().enumerate() {
+                        let (pos, last) = (st.input.positions[i], st.input.token_ids[i]);
+                        let slot = &st.input.slot_mapping[i..=i];
+                        let table = &st.input.block_table[i * w..(i + 1) * w];
+                        check_row(
+                            name,
+                            id,
+                            (generated(&s, id), plen[&id]),
+                            (pos, last),
+                            slot,
+                            table,
+                        );
+                    }
+                }
                 let toks: Vec<i32> = ids.iter().map(|&id| f(id, generated(&s, id))).collect();
                 s.commit_step(&st, &toks, tok);
             }
@@ -243,6 +289,20 @@ fn run(
                     assert!(
                         r.round.max_kv_len as usize <= max_kv,
                         "{name}: R1 above max_kv"
+                    );
+                }
+                let (w, x) = (r.round.max_blocks_per_seq as usize, &r.round);
+                for (i, &id) in r.seq_ids.iter().enumerate() {
+                    let slots = &x.verify_slot_mapping[i * (K + 1)..(i + 1) * (K + 1)];
+                    let table = &x.block_table[i * w..(i + 1) * w];
+                    let (pos, last) = (x.base_kv_lens[i], x.last_accepted_tokens[i]);
+                    check_row(
+                        name,
+                        id,
+                        (generated(&s, id), plen[&id]),
+                        (pos, last),
+                        slots,
+                        table,
                     );
                 }
                 let mut drafts = Vec::new();

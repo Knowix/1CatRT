@@ -29,6 +29,8 @@ impl ContinuousScheduler {
                 max_kv = s.max_kv,
                 draft_slots = self.mtp_slot_cap(),
                 draft_batch = self.mtp_max_batch,
+                limits = "greedy requests only; tokens can differ from plain decoding at near-ties \
+                          (rounding); no drafting above max_kv tokens of chat length",
                 "W27 solo drafting on: rounds only while one chat writes"
             );
         }

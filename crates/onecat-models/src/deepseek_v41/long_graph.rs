@@ -14,7 +14,7 @@ use onecat_ops::{DeviceMutPtr, OnecatStream, mem as ops_mem};
 use tracing::info;
 
 use super::DeepseekV41Rank;
-use super::spec::{SpecConfig, SpecMode};
+use super::spec::SpecConfig;
 use super::types::{
     DSV41_CAND_PRUNE_MIN_COMP, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, dsv41_graph_max_kv_len,
 };
@@ -55,8 +55,10 @@ pub(super) fn resolve_capture_lens(rank: usize, max_context: usize) -> Result<(i
     let on = parse_long_graphs(std::env::var(ENV_LONG_GRAPHS).ok().as_deref())?;
     // W27: solo drafting runs no round above the verify-graph length; long steps are plain (spec_solo.rs).
     let drafting = on
-        && SpecConfig::from_env()?.mode != SpecMode::Off
-        && super::spec_solo::spec_solo_from_env()?.is_none();
+        && super::spec_solo::drafting_blocks_long_graphs(
+            SpecConfig::from_env()?.mode,
+            super::spec_solo::spec_solo_from_env()?,
+        );
     let long = long_graph_kv_len(on, drafting, max_context);
     if long > 0 {
         info!(

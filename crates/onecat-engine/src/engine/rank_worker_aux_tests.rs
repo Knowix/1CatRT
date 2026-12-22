@@ -92,7 +92,7 @@ fn scheduler(woken: bool) -> ContinuousScheduler {
             has_vision_tower: false,
         };
         let (mut b, mut mb, mut k, mut len) = (vec![], vec![], 0, Default::default());
-        apply_wake_reports(&[report], &cfg, &mut s, &mut b, &mut mb, &mut k, &mut len);
+        apply_wake_reports(&[report], &cfg, &mut s, &mut b, &mut mb, &mut k, &mut len).unwrap();
         assert_eq!(k, 7);
     }
     s
