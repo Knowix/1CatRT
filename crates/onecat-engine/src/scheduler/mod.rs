@@ -16,6 +16,7 @@ mod prefill_order;
 pub(crate) mod prefix;
 mod prompt_lookahead;
 mod prompt_skip;
+mod protect_waiting;
 mod shared_wait;
 mod spec_cost;
 mod spec_solo;
@@ -300,6 +301,9 @@ pub struct ContinuousScheduler {
     pub(super) spec_solo: Option<onecat_models::SpecSolo>,
     /// W29 drafter loan (drafter_loan.rs); `None` = off.
     pub(super) drafter_loan: Option<drafter_loan::LoanPolicy>,
+    /// W29 `ONECAT_PREFIX_PROTECT_WAITING` (protect_waiting.rs); its pass count and the newest waiting id seen.
+    pub(super) protect_waiting: bool,
+    protect_passes: (u64, Option<u64>),
     pub(super) adaptive_spec: AdaptiveSpecController,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
@@ -389,6 +393,8 @@ impl ContinuousScheduler {
             mtp_max_batch,
             spec_solo: None,
             drafter_loan: None,
+            protect_waiting: protect_waiting::protect_waiting_from_env(),
+            protect_passes: (0, None),
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
@@ -1239,6 +1245,7 @@ impl ContinuousScheduler {
     /// Admits waiting requests (LPM/FCFS + watermark + anti-starvation) and constructs the next
     /// Pure Prefill, Pure MTP Round, or Pure Decode step (never mixed P+D batching).
     pub fn schedule_next(&mut self) -> Option<ScheduledWork> {
+        self.protect_waiting_prefixes();
         let work = self.schedule_next_inner();
         if let Some(ref w) = work {
             Self::trace_scheduled_work(w);
