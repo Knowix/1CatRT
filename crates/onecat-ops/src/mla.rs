@@ -4,10 +4,10 @@
 use anyhow::Result;
 use onecat_sys::ffi::{
     OnecatC2PoolNormDesc, OnecatDcpMqaKvWriteDesc, OnecatDsaIndexerPrepDesc,
-    OnecatKvBlockTransferDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc,
-    OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc,
-    OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc,
-    OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
+    OnecatKvBlockTransferDesc, OnecatKvQuantEmulDesc, OnecatLayerNormDesc, OnecatMlaAttnDesc,
+    OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
+    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
+    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
     OnecatPagedLatentInt8WriteDesc, OnecatPagedLatentWriteDesc, OnecatRopeTailDesc, OnecatStream,
 };
 use onecat_sys::{Comm, Session, check, ffi};
@@ -195,6 +195,14 @@ pub fn attn_mla_ring_prep_fp16(desc: &OnecatMlaRingPrepDesc, stream: OnecatStrea
     Ok(())
 }
 
+/// DeepSeek-V4.1 KV format emulation (`ONECAT_DSV41_KV_FP4_EMUL`): rounds FP16 rows in place onto the
+/// official FP4 / FP8 grids (see `OnecatKvQuantEmulDesc`).
+#[inline]
+pub fn dsv41_kv_quant_emul_fp16(desc: &OnecatKvQuantEmulDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_dsv41_kv_quant_emul_fp16(desc, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn attn_mla_ring_commit_fp16(
     desc: &OnecatMlaRingCommitDesc,
@@ -292,6 +300,18 @@ pub fn attn_mla_dcp_int8(
     Ok(())
 }
 
+/// One head group against one key shard (`desc.q_fp16` = [rows, 16, 512]; O/LSE of that group only).
+/// Byte-identical to the group's slot of [`attn_mla_dcp_int8`]; needs dcp_size 4 and rows >= 16.
+#[inline]
+pub fn attn_mla_dcp_int8_one_group(
+    sess: &Session,
+    desc: &OnecatMlaDcpInt8AttnDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_dcp_int8_one_group(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn attn_mla_dcp_int8_p2p(
     sess: &Session,
@@ -309,6 +329,40 @@ pub fn attn_mla_dcp_combine_invrope(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_attn_mla_dcp_combine_invrope(desc, stream) })?;
+    Ok(())
+}
+
+/// Pair-first DCP merge of two shard partials per group (1 or 2 groups); see
+/// `onecat_attn_mla_dcp_pair_merge`. `groups[g] = (a, b, o)`, `o` may alias `b`.
+pub fn attn_mla_dcp_pair_merge(
+    groups: &[(DevicePtr, DevicePtr, DeviceMutPtr)],
+    lse_offset_bytes: i64,
+    num_tokens: i32,
+    num_q_heads: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        matches!(groups.len(), 1 | 2),
+        "attn_mla_dcp_pair_merge: 1 or 2 groups, got {}",
+        groups.len()
+    );
+    let (a0, b0, o0) = groups[0];
+    let (a1, b1, o1) = groups.get(1).copied().unwrap_or(groups[0]);
+    check(unsafe {
+        ffi::onecat_attn_mla_dcp_pair_merge(
+            a0.as_ptr(),
+            b0.as_ptr(),
+            o0.as_mut_ptr(),
+            a1.as_ptr(),
+            b1.as_ptr(),
+            o1.as_mut_ptr(),
+            lse_offset_bytes,
+            num_tokens,
+            num_q_heads,
+            groups.len() as i32,
+            stream,
+        )
+    })?;
     Ok(())
 }
 
