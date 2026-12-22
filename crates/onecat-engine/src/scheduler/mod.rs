@@ -1416,3 +1416,7 @@ mod spec_solo_sim_tests;
 #[cfg(test)]
 #[path = "drafter_loan_tests.rs"]
 mod drafter_loan_tests;
+
+#[cfg(test)]
+#[path = "drafter_loan_sim_tests.rs"]
+mod drafter_loan_sim_tests;
