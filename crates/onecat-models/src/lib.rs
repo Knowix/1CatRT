@@ -13,6 +13,7 @@ mod long_graph;
 pub mod mistral5;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
+mod spec_graph_keys;
 mod spec_solo;
 
 use std::ffi::c_void;
@@ -44,24 +45,10 @@ pub use long_graph::{
 pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
+pub use spec_graph_keys::{
+    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, spec_graph_key,
+};
 pub use spec_solo::SpecSolo;
-
-/// CUDA Graph bucket key bases for MTP draft, target verify, and MTP post-verify sync.
-pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
-pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
-pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
-
-/// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
-/// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
-/// inside each phase's `0x10000`-key range (`k <= 7`, `bucket_size <= 255`).
-#[inline]
-pub const fn spec_graph_key(base: u64, bucket_size: usize, k: usize, max_k: usize) -> u64 {
-    if k == max_k {
-        base + bucket_size as u64
-    } else {
-        base + ((k as u64) << 8) + bucket_size as u64
-    }
-}
 
 /// One uncached multimodal image or video clip overlapping the current prefill step chunk.
 #[derive(Debug, Clone)]
