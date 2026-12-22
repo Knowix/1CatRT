@@ -9,7 +9,7 @@ use onecat_kv::HiCacheEvictOp;
 use onecat_models::blocks::step_io;
 use onecat_models::{
     ForwardOutcome, MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE,
-    StepCancelContext, StepInput, spec_graph_key,
+    StepCancelContext, StepInput, key_bucket, spec_graph_key,
 };
 use onecat_ops::comm as ops_comm;
 use onecat_ops::{Comm, DeviceMutPtr, OnecatStream, Session, SmPartition, stream_sync};
@@ -18,9 +18,9 @@ use tracing::info;
 
 use crate::request::TokenLogprobInfo;
 
+use super::graph_boot::capture_on_first_use;
 use super::rank_worker_init::{
-    ActiveRankState, RankCtx, capture_decode_bucket_lockstep, capture_mtp_bucket_lockstep,
-    query_used_vram, rank_worker_init,
+    ActiveRankState, RankCtx, capture_mtp_bucket_lockstep, query_used_vram, rank_worker_init,
 };
 use super::sampler::{
     execute_sparse_spec_rejection, execute_sparse_spec_rejection_masked, sample_standard_step,
@@ -76,6 +76,9 @@ pub(super) fn rank_worker_main(
     if init_tx.send(Ok(report)).is_err() {
         return;
     }
+    ops_comm::hier_gather_log(ctx.comm.as_ref(), rank, "start");
+    ops_comm::prefill_comm_log(ctx.comm.as_ref(), rank, "start");
+    ops_comm::hier_log(ctx.comm.as_ref(), rank, "start");
 
     let primary_stream = ctx.sess.compute_stream();
     let mut main_restricted: Option<SmPartition> = None;
@@ -105,7 +108,13 @@ pub(super) fn rank_worker_main(
     };
 
     let mut cmd_pacer = super::single_node_dispatch::WorkerCmdPacer::new(world_size > 1);
+    let mut hier_gather_beat = std::time::Instant::now();
+    let mut prefill_comm_beat = std::time::Instant::now();
+    let mut hier_beat = std::time::Instant::now();
     while let Ok(cmd) = cmd_pacer.recv(&cmd_rx) {
+        ops_comm::hier_gather_heartbeat(ctx.comm.as_ref(), rank, &mut hier_gather_beat);
+        ops_comm::prefill_comm_heartbeat(ctx.comm.as_ref(), rank, &mut prefill_comm_beat);
+        ops_comm::hier_heartbeat(ctx.comm.as_ref(), rank, &mut hier_beat);
         match cmd {
             WorkerCmd::Adapter(update) => {
                 let stream = select_stream(main_restricted.as_ref(), &mut last_restricted, false);
@@ -237,6 +246,7 @@ pub(super) fn rank_worker_main(
                     Some(st) => execute_rank_step(&ctx, st, &step, vocab_size, stream),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -258,6 +268,7 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -279,6 +290,7 @@ pub(super) fn rank_worker_main(
                     ),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 // Drop `Arc<MtpRoundDispatch>` before waking coordinator so the final rank
                 // recycles the 32-512 KiB `block_table` buffer strictly before next `schedule_next()`.
                 drop(dispatch);
@@ -308,6 +320,7 @@ pub(super) fn rank_worker_main(
                         .map(|()| WorkerResult::Synced),
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
@@ -323,12 +336,25 @@ pub(super) fn rank_worker_main(
                     }
                     None => Err(anyhow::anyhow!("rank {} worker is sleeping", ctx.rank)),
                 };
+                let res = res.and_then(|r| comm_paths_check(&ctx).map(|()| r));
                 if done_tx.send(res).is_err() {
                     break;
                 }
             }
         }
     }
+    ops_comm::hier_gather_log(ctx.comm.as_ref(), rank, "end");
+    ops_comm::prefill_comm_log(ctx.comm.as_ref(), rank, "end");
+    ops_comm::hier_log(ctx.comm.as_ref(), rank, "end");
+}
+
+/// Abort words of the opt-in comm paths after a step: pair-first gather (optb/m4-gather), prefill
+/// bulk comm (optb/prefill-comm), then hierarchical all-reduce (optb/m4). `Ok` when a path is off
+/// or there is no communicator.
+fn comm_paths_check(ctx: &RankCtx) -> Result<()> {
+    ops_comm::hier_gather_check(ctx.comm.as_ref())?;
+    ops_comm::prefill_comm_check(ctx.comm.as_ref())?;
+    ops_comm::hier_check(ctx.comm.as_ref())
 }
 
 fn execute_rank_embed_chunk(
@@ -541,23 +567,8 @@ fn execute_rank_step(
     if allow_decode_graph
         && let Some(bucket) = step.graph_bucket
         && ctx.plan.enable_cudagraph
-        && !ctx.graph_abort.load(Ordering::Acquire)
-        && !st.captured_decode_buckets.contains(&bucket)
-        && !st.failed_decode_buckets.contains(&bucket)
     {
-        let ok = capture_decode_bucket_lockstep(
-            ctx,
-            st.runner.as_mut(),
-            &st.graph_cache,
-            bucket,
-            false,
-            stream,
-        )?;
-        if ok {
-            st.captured_decode_buckets.insert(bucket);
-        } else {
-            st.failed_decode_buckets.insert(bucket);
-        }
+        capture_on_first_use(ctx, st, bucket, stream)?;
     }
 
     let replay_bucket = if allow_decode_graph {
@@ -572,11 +583,12 @@ fn execute_rank_step(
     match replay_bucket {
         Some(bucket) => {
             st.runner
-                .prepare_graph_replay(&ctx.sess, &step.input, bucket, stream)?;
-            st.graph_cache.launch(bucket as u64, stream)?;
+                .prepare_graph_replay(&ctx.sess, &step.input, key_bucket(bucket), stream)?;
+            super::local_copy::launch_decode_graph(ctx.comm.as_ref(), st, bucket, stream)?;
         }
         None => {
             st.runner.prepare_step(&ctx.sess, &step.input, stream)?;
+            st.runner.prompt_lookahead(&step.prompt_lookahead);
             let caps = ctx.model_cfg.family.capabilities();
             let runner_accepts_empty_logits = ctx.model_cfg.num_gdn_layers() > 0
                 || caps.uses_physical_kv_positions
