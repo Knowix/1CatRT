@@ -50,6 +50,7 @@ mod mla;
 mod mla_dcp;
 mod mla_proj;
 mod moe;
+mod moe_ar16;
 mod moe_dump;
 mod moe_exl3;
 mod nodcp;
@@ -104,6 +105,8 @@ mod localkv_tests;
 mod prompt_skip_layered_tests;
 #[cfg(test)]
 mod prompt_skip_tests;
+#[cfg(test)]
+mod moe_ar16_tests;
 #[cfg(test)]
 mod tests;
 
@@ -276,6 +279,7 @@ pub struct DeepseekV41Rank {
     d_idx_owned_counts: DeviceBuffer, // [max_batch] INT32
     idx_topk_flags: i32, // OnecatMlaTopkLocalDesc::flags (ONECAT_DSV41_DETERMINISTIC_TOPK=1 -> DETERMINISTIC)
     engram_late: Option<engram_late::EngramLateRank>, // ONECAT_DSV41_ENGRAM_LATE=1
+    moe_ar16: moe_ar16::MoeAr16, // ONECAT_DSV41_MOE_AR16=1 (W17, prefill MoE sum on the FP16 wire)
     hostgap: bool, // ONECAT_DSV41_HOSTGAP=1: Engram fetch hidden behind GPU work (same rows, same stream order)
     prompt_skip: prompt_skip::PromptSkip, // ONECAT_DSV41_PROMPT_SKIP=1: W16 long-prompt skip (off by default)
     row_owned: row_owned::RowOwned, // ONECAT_DSV41_ROW_OWNED=1: residual update split by rows (off by default)

@@ -122,7 +122,8 @@ impl DeepseekV41Rank {
     /// Runs Shared FP8 Expert (asynchronously overlapped on `shared_stream` for ALL `num_tokens >= 1`
     /// using strictly disjoint scratch buffers `d_shared_gate_up`/`d_shared_mid`/`d_shared_out_fp16`/
     /// `d_shared_workspace` with CUDA-Graph-capturable fork/join events) + Router + Volta QPN MXFP4
-    /// Routed MoE + optional TP4 FP32 AllReduce (skipped when fused into next mHC transition).
+    /// Routed MoE + optional TP4 FP32 AllReduce (skipped when fused into next mHC transition;
+    /// `ar16`: FP16 wire instead, moe_ar16.rs).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_moe_block(
         &self,
@@ -134,6 +135,7 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         hidden_elems: usize,
         skip_output_ar: bool,
+        ar16: bool,
         stream: OnecatStream,
     ) -> Result<()> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
@@ -423,7 +425,11 @@ impl DeepseekV41Rank {
             )?;
         }
 
-        if self.tp_size > 1 && !skip_output_ar {
+        if self.tp_size > 1 && !skip_output_ar && ar16 {
+            // W17 (ONECAT_DSV41_MOE_AR16=1, prefill steps only): FP16 wire, see moe_ar16.rs.
+            let c = require_comm(comm, "DeepSeek-V4.1 MoE all_reduce (FP16 wire)")?;
+            self.moe_all_reduce_fp16(c, hidden_elems, stream)?;
+        } else if self.tp_size > 1 && !skip_output_ar {
             ops_comm::all_reduce(
                 require_comm(comm, "DeepSeek-V4.1 MoE all_reduce")?,
                 DevicePtr::from_buf(&self.d_block_out_fp32),

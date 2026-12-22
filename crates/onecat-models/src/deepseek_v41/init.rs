@@ -999,6 +999,7 @@ impl DeepseekV41Rank {
             step_io,
             layers,
             engram_late: EngramLateRank::init(sess, rank, tp_size, hostgap, &engram_channels)?,
+            moe_ar16: super::moe_ar16::MoeAr16::init(sess, rank, tp_size)?,
             engram_channels,
             window_rope_cache,
             compressed_rope_cache,
