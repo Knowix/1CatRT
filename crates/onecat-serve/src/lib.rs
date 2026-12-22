@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — Production Axum HTTP/SSE server (OpenAI, Responses, Anthropic, Tokenize, Prometheus, Router).
 
 pub mod anthropic;
+mod anthropic_billing;
 mod anthropic_stream;
 mod anthropic_types;
 pub mod chat_template;
@@ -356,6 +357,7 @@ pub async fn serve_http_with_ops(
     port: u16,
     ops_cfg: ServeOpsConfig,
 ) -> Result<()> {
+    anthropic_billing::check_switch_at_start()?;
     pd_api::attach_pd_client_if_configured(&engine, &ops_cfg)?;
     let state = ServeState::with_ops(engine, served_name.clone(), ops_cfg);
     let ops = Arc::clone(&state.ops);

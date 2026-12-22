@@ -13,7 +13,8 @@ use onecat_kv::{
 };
 use onecat_models::blocks::{PoolingStrategy, step_io};
 use onecat_models::{
-    ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate, StepInput,
+    GraphKvLimits, ModelRunner, MtpRoundInput, MtpSyncInput, PrefillLaneRunner, StepCancelGate,
+    StepInput,
 };
 use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, OnecatStream, PinnedBuf,
@@ -30,6 +31,7 @@ use crate::scheduler::{
     SchedulerMetricsSnapshot,
 };
 
+use super::park_host::park_layout;
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
@@ -184,7 +186,18 @@ impl SchedulerRebuildConfig {
         let eff_bpb =
             hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
         let supports_hicache = !self.has_gdn || gdn_host_bytes_per_slot > 0;
-        if allow_prefix_reuse
+        if self.model_family.uses_host_park_layout() {
+            if let Some(layout) = park_layout(
+                self.model_family,
+                per_rank_bytes,
+                kv_host_bytes_per_block,
+                gdn_host_bytes_per_slot,
+                self.block_size,
+                self.dcp_size,
+            ) {
+                scheduler.enable_park(layout, kv_host_bytes_per_block);
+            }
+        } else if allow_prefix_reuse
             && supports_hicache
             && per_rank_bytes > 0
             && eff_bpb > 0
@@ -207,6 +220,7 @@ pub(super) struct LookaheadPlan {
 
 pub(super) struct StepDispatch {
     pub(super) input: StepInput,
+    /// Decode-graph key (`GraphKvLimits::pick`): the bucket, or its long graph; `None` = eager.
     pub(super) graph_bucket: Option<usize>,
     pub(super) lookahead: Option<LookaheadPlan>,
     pub(super) sampling: Vec<SamplingParams>,
@@ -219,6 +233,7 @@ pub(super) struct StepDispatch {
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
     pub(super) ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
+    pub(super) prompt_lookahead: Vec<onecat_models::deepseek_v41::PromptLookahead>,
     pub(super) token_masks: Vec<Option<(Arc<dyn TokenMaskProvider>, String)>>,
     pub(super) use_restricted_stream: bool,
     pub(super) cancel_gate: Option<Arc<StepCancelGate>>,
@@ -272,6 +287,9 @@ pub(super) enum WorkerCmd {
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
+    /// W29: move the drafter's memory to `to` as hand-over `epoch`, after copying the KV block moves `(from, to)`
+    /// (lend-back only; engine/drafter_loan.rs).
+    DrafterLoan(u64, onecat_models::LoanTo, Arc<Vec<(i32, i32)>>),
     Sleep,
     Wake,
     Shutdown,
@@ -300,6 +318,7 @@ pub(super) enum WorkerResult {
         remaining_vram_bytes: u64,
     },
     Woken(Box<RankInitReport>),
+    Loan(onecat_models::DrafterLoan),
 }
 
 /// Per-rank async D2H stream, hardware events & ping-pong token ring for `OverlapScheduler v2`.
@@ -504,11 +523,14 @@ pub(super) struct RankInitReport {
     pub(super) mtp_captured_buckets: Vec<usize>,
     pub(super) mtp_lazy_buckets: Vec<usize>,
     pub(super) captured_spec_ks: Vec<(usize, Vec<usize>)>,
+    /// W27 `ModelRunner::spec_solo` of this rank.
+    pub(super) spec_solo: Option<onecat_models::SpecSolo>,
+    pub(super) drafter_loan: Option<onecat_models::DrafterLoan>,
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_gdn_prefix_slots: usize,
     pub(super) gdn_prefix_slot_start: i32,
-    pub(super) graph_max_kv_len: i32,
+    pub(super) graph_max_kv_len: GraphKvLimits,
     pub(super) kv_host_bytes_per_block: usize,
     pub(super) gdn_host_bytes_per_slot: usize,
     pub(super) supports_embeddings: bool,
@@ -681,7 +703,7 @@ impl LoopMetrics {
     }
 }
 
-pub(super) use super::pd_api::intersect_captured_spec_ks;
+pub(super) use super::pd_api::{agree_spec_solo, intersect_captured_spec_ks};
 pub(super) use super::submit::{drain_incoming_fast, reject_incoming_fast};
 
 #[inline]
@@ -772,3 +794,7 @@ pub(super) fn update_stats(
         *shared.radix_digest_hashes.write() = scheduler.radix_digest(64);
     }
 }
+
+#[cfg(test)]
+#[path = "prefix_gate_tests.rs"]
+mod prefix_gate_tests;
