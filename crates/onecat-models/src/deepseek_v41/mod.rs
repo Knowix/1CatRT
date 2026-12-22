@@ -63,6 +63,8 @@ mod route_log;
 mod row_owned;
 mod spec;
 mod spec_graph;
+mod spec_lend;
+mod spec_lend_vmm;
 mod spec_long;
 mod spec_lookup;
 mod spec_phase;
@@ -333,6 +335,8 @@ pub struct DeepseekV41Rank {
     _owned_bias_vl: Vec<DeviceBuffer>,
     step_image_runs: Vec<(i32, i32, bool)>,
     dsv41_vision: Option<Box<onecat_vision::deepseek_vit::DeepseekV41VisionTower>>,
+    /// W29 drafter loan (`ONECAT_DSV41_SPEC_LEND`, off by default; spec_lend_vmm.rs). Last field: dropped last.
+    lend: Option<spec_lend_vmm::LendState>,
 }
 
 impl DeepseekV41Rank {

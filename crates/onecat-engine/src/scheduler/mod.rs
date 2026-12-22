@@ -7,6 +7,7 @@ mod adaptive_spec;
 mod batch;
 mod commit;
 mod detokenizer;
+mod drafter_loan;
 mod lane;
 mod loop_guard;
 mod pd_handoff;
@@ -295,6 +296,8 @@ pub struct ContinuousScheduler {
     pub(super) mtp_max_batch: usize,
     /// W27 solo drafting (spec_solo.rs); `None` = off.
     pub(super) spec_solo: Option<onecat_models::SpecSolo>,
+    /// W29 drafter loan (drafter_loan.rs); `None` = off.
+    pub(super) drafter_loan: Option<drafter_loan::LoanPolicy>,
     pub(super) adaptive_spec: AdaptiveSpecController,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
@@ -383,6 +386,7 @@ impl ContinuousScheduler {
             mtp_steps,
             mtp_max_batch,
             spec_solo: None,
+            drafter_loan: None,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
@@ -1412,3 +1416,7 @@ mod spec_solo_sim_tests;
 #[cfg(test)]
 #[path = "prefix_points_tests.rs"]
 mod prefix_points_tests;
+
+#[cfg(test)]
+#[path = "drafter_loan_tests.rs"]
+mod drafter_loan_tests;

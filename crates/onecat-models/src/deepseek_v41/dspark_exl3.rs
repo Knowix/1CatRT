@@ -140,6 +140,28 @@ pub(super) struct DsparkExl3Keep {
 impl DeepseekV41Rank {
     /// Loads the DSpark-5 drafter of the EXL3 checkpoint in `ONECAT_EXL3_DIR` on this rank.
     pub(super) fn load_dspark_exl3(&mut self, sess: &Session) -> Result<()> {
+        // W29 drafter loan: the weights (not the scratch `install_dspark` adds) go to the loan's region.
+        let (w, planned_mib, split) = match self.lend.as_ref().map(|l| l.sub()) {
+            None => self.dspark_exl3_weights(sess)?,
+            Some(sub) => onecat_ops::with_alloc_redirect(&sub, || self.dspark_exl3_weights(sess))??,
+        };
+        self.install_dspark(sess, w)?;
+        let tp = self.tp_size.max(1);
+        info!(
+            rank = self.rank % tp,
+            tp,
+            planned_mib,
+            main_proj = ?split,
+            "DSpark-5 drafter loaded from the EXL3 checkpoint (mtp-*)"
+        );
+        Ok(())
+    }
+
+    /// The drafter's weights from the EXL3 checkpoint, its planned MiB and the main_proj split.
+    fn dspark_exl3_weights(
+        &mut self,
+        sess: &Session,
+    ) -> Result<(DsparkWeights, f64, MainProjSplit)> {
         let dir = std::env::var_os("ONECAT_EXL3_DIR")
             .filter(|v| !v.is_empty())
             .ok_or_else(|| anyhow!("ONECAT_DSV41_SPEC=dspark needs ONECAT_EXL3_DIR (Mia EXL3)"))?;
@@ -324,21 +346,14 @@ impl DeepseekV41Rank {
             _dense: dense,
             _raw: raw_bufs,
         };
-        self.install_dspark(
-            sess,
+        Ok((
             DsparkWeights {
                 exl3_keep: Some(keep),
                 ..w
             },
-        )?;
-        info!(
-            rank,
-            tp,
-            planned_mib = plan.bytes.total() as f64 / (1024.0 * 1024.0),
-            main_proj = ?split,
-            "DSpark-5 drafter loaded from the EXL3 checkpoint (mtp-*)"
-        );
-        Ok(())
+            plan.bytes.total() as f64 / (1024.0 * 1024.0),
+            split,
+        ))
     }
 
     /// Col main_proj: local `[count, hidden/tp]` rows, then one FP16 all_gather per row into
@@ -417,6 +432,11 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         if self.dspark.is_none() || self.spec.is_none() {
+            return Ok(());
+        }
+        // W29: while the KV pool holds the drafter's memory, no drafter kernel runs.
+        if self.lend.as_ref().is_some_and(|l| !l.drafter_mapped()) {
+            self.spec_drop_prefill_capture();
             return Ok(());
         }
         // W16 skip step: Layers 37..39 do not run, so capture and commit nothing (stale rows otherwise).

@@ -727,6 +727,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         mtp_lazy_buckets,
         captured_spec_ks,
         spec_solo: runner.spec_solo(),
+        drafter_loan: runner.drafter_loan(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),

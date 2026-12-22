@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod drafter_loan;
 mod graph_boot;
 mod lane_boot;
 mod lane_worker;
@@ -379,7 +380,12 @@ impl OnecatEngine {
                 gdn_host_bytes_per_slot,
             )
             .with_captured_spec_ks(captured_spec_ks)
-            .with_spec_solo(spec_solo);
+            .with_spec_solo(spec_solo)
+            .with_drafter_loan(drafter_loan::agree_from_reports(
+                &reports,
+                usable_kv_blocks,
+                lane_pool.is_some(),
+            )?)?;
 
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);

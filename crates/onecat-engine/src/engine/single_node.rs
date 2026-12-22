@@ -98,6 +98,21 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
         }};
     }
 
+    // W29 drafter loan (off by default): a hand-over only here, with nothing in flight on any rank.
+    macro_rules! loan_point {
+        () => {{
+            !scheduler.drafter_loan_due(Instant::now())
+                || (flush_deferred_sync!()
+                    && (pending_acks.is_empty()
+                        || drain_pending_acks(&worker_done_rxs, &mut pending_acks))
+                    && super::drafter_loan::hand_over_or_stop(
+                        &mut scheduler,
+                        &worker_txs,
+                        &worker_done_rxs,
+                    ))
+        }};
+    }
+
     macro_rules! pump_lane {
         ($admit:expr, $demote:expr, $on_prim:expr, $has_inf:expr, $can_drain:expr) => {{
             let (allow_admit, allow_demote) = ($admit, $demote);
@@ -325,6 +340,10 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
             if let Some(buf) = bt_recycle.lock().pop() {
                 scheduler.recycle_mtp_block_table(buf);
             }
+            if !loan_point!() {
+                fatal_exit = true;
+                break;
+            }
             let Some(work) = scheduler.schedule_next() else {
                 if scheduler.running_count() == 0
                     && scheduler.waiting_count() > 0
@@ -419,7 +438,8 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                             && !shared.has_incoming.load(Ordering::Acquire)
                             && !shared.has_control.load(Ordering::Acquire)
                             && pending_controls.sleep.is_none()
-                            && pending_controls.embeds.is_empty();
+                            && pending_controls.embeds.is_empty()
+                            && !scheduler.drafter_loan_due(Instant::now());
                         match scheduler.schedule_next() {
                             Some(ScheduledWork::Standard(mut sched_n1))
                                 if can_cont
@@ -699,6 +719,10 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
 
         if let Some(buf) = bt_recycle.lock().pop() {
             scheduler.recycle_mtp_block_table(buf);
+        }
+        if !loan_point!() {
+            fatal_exit = true;
+            break;
         }
         if let Some(next_work) = scheduler.schedule_next()
             && !dispatch_next!(next_work)

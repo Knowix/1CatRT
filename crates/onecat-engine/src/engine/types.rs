@@ -287,6 +287,8 @@ pub(super) enum WorkerCmd {
         step: Arc<StepInput>,
         hicache_evict_ops: Vec<HiCacheEvictOp>,
     },
+    /// W29: move the drafter's memory to `to` as hand-over `epoch` (engine/drafter_loan.rs).
+    DrafterLoan(u64, onecat_models::LoanTo),
     Sleep,
     Wake,
     Shutdown,
@@ -315,6 +317,7 @@ pub(super) enum WorkerResult {
         remaining_vram_bytes: u64,
     },
     Woken(Box<RankInitReport>),
+    Loan(onecat_models::DrafterLoan),
 }
 
 /// Per-rank async D2H stream, hardware events & ping-pong token ring for `OverlapScheduler v2`.
@@ -521,6 +524,7 @@ pub(super) struct RankInitReport {
     pub(super) captured_spec_ks: Vec<(usize, Vec<usize>)>,
     /// W27 `ModelRunner::spec_solo` of this rank.
     pub(super) spec_solo: Option<onecat_models::SpecSolo>,
+    pub(super) drafter_loan: Option<onecat_models::DrafterLoan>,
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_gdn_prefix_slots: usize,

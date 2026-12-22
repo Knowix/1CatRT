@@ -630,6 +630,24 @@ impl ModelRunner for DeepseekV41Rank {
         super::spec_solo::runner_spec_solo(self.spec.as_ref(), self.graph_max_kv_len)
     }
 
+    fn drafter_loan(&self) -> Option<crate::DrafterLoan> {
+        self.lend
+            .as_ref()
+            .map(super::spec_lend_vmm::LendState::loan)
+    }
+
+    fn set_drafter_loan(
+        &mut self,
+        s: &Session,
+        e: u64,
+        to: crate::LoanTo,
+    ) -> Result<crate::DrafterLoan> {
+        let Some(lend) = self.lend.as_mut() else {
+            anyhow::bail!("drafter loan: ONECAT_DSV41_SPEC_LEND is off");
+        };
+        lend.set(s, e, to)
+    }
+
     fn spec_capture_widths(&self) -> Vec<usize> {
         self.spec_graph_widths()
     }
@@ -714,6 +732,7 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: Option<usize>,
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
+        self.lend_check_drafter("round")?;
         match self.spec_graph_round(sess, comm, graph_cache, round, bucket_size, stream)? {
             Some(out) => Ok(out),
             None => self.spec_execute_round(sess, comm, round, stream),
@@ -728,6 +747,7 @@ impl ModelRunner for DeepseekV41Rank {
         sync: &MtpSyncInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.lend_check_drafter("sync")?;
         self.spec_execute_sync_timed(sess, comm, graph_cache, sync, stream)
     }
 
