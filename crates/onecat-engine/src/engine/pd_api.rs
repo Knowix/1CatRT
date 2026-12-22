@@ -22,6 +22,29 @@ use super::pp_loop::pp_coordinator_loop;
 use super::telemetry::{ResidentKvSummary, print_ready_and_kv_banner};
 use super::types::{ControlCmd, EngineStats, RankInitReport, SharedState};
 
+/// W27 solo drafting: on only when MTP is active and every rank reports the same [`onecat_models::SpecSolo`].
+/// The ranks are threads of one process and read the same switch, so a difference, or a draft batch above 1
+/// with the switch on, can only be a fault: the start (or wake) stops with an error (CP-50 F-3, ON-4).
+pub(super) fn agree_spec_solo(
+    reports: &[RankInitReport],
+    active_mtp_steps: usize,
+) -> anyhow::Result<Option<onecat_models::SpecSolo>> {
+    let Some(first) = reports.first().map(|r| r.spec_solo) else {
+        return Ok(None);
+    };
+    let all: Vec<_> = reports.iter().map(|r| r.spec_solo).collect();
+    anyhow::ensure!(
+        all.iter().all(|x| *x == first),
+        "ranks disagree on ONECAT_DSV41_SPEC_SOLO ({all:?}): fault, start stopped"
+    );
+    let batch: Vec<usize> = reports.iter().map(|r| r.mtp_max_batch).collect();
+    anyhow::ensure!(
+        first.is_none() || active_mtp_steps == 0 || batch.iter().all(|&b| b <= 1),
+        "ONECAT_DSV41_SPEC_SOLO is on but the draft batch is {batch:?}, not 1: fault, start stopped"
+    );
+    Ok(first.filter(|_| active_mtp_steps > 0))
+}
+
 /// Intersects per-bucket captured speculative widths across all TP ranks (sorted ascending by
 /// bucket, descending by `k`). Returns empty when MTP is inactive or no rank captured graphs.
 pub(super) fn intersect_captured_spec_ks(
@@ -172,13 +195,11 @@ pub(super) fn build_pp_scheduler(
     eos_token_ids: &[i32],
 ) -> ContinuousScheduler {
     let pd_role = plan.scheduler.pd_role;
-    let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_prefix_slots);
+    let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
     let allow_prefix_reuse = if pd_role == PdRole::Decode {
         plan.enable_prefix_cache
     } else {
-        plan.enable_prefix_cache
-            && (model_cfg.num_gdn_layers() == 0
-                || (has_recurrent_prefix_state && num_prefix_slots > 0))
+        plan.enable_prefix_cache && model_cfg.allows_kv_prefix_reuse(num_prefix_slots)
     };
     plan.enable_prefix_cache = allow_prefix_reuse;
 
@@ -332,3 +353,7 @@ impl OnecatEngine {
             .attach_client(transport, peers, min_prompt_tokens, runtime)
     }
 }
+
+#[cfg(test)]
+#[path = "spec_solo_wiring_tests.rs"]
+mod spec_solo_wiring_tests;
