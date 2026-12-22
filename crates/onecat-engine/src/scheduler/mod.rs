@@ -4,6 +4,10 @@
 // SGLang LPM/FCFS Admission, AdmissionWatermark, UnifiedRadixCache Checkpoints & MTP k=1..7.
 
 mod adaptive_spec;
+mod answer_snap;
+pub use answer_snap::{
+    answer_snapshot_every_at_start, check_answer_snapshot_drafter, set_answer_snapshot_think_end,
+};
 mod batch;
 mod commit;
 mod detokenizer;
@@ -11,11 +15,15 @@ mod lane;
 mod loop_guard;
 mod pd_handoff;
 mod policy;
+mod prefill_order;
 pub(crate) mod prefix;
+mod prompt_lookahead;
+mod prompt_skip;
+mod shared_wait;
 mod spec_cost;
 mod vision_prefix;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,6 +31,9 @@ use anyhow::{Result, bail};
 use onecat_kv::{
     HiCacheEvictOp, HiCacheMetrics, HiCachePrefetchOp, HybridCheckpointLevel, HybridPrefixCache,
     PagedKvPool, RadixEvictionPolicy,
+};
+use onecat_models::deepseek_v41::{
+    PromptLookahead, engram_readahead_tokens, engram_readahead_writers,
 };
 use onecat_models::{MtpRoundInput, StepInput};
 use onecat_plan::{
@@ -118,6 +129,8 @@ pub(super) struct ActiveSequence {
     pub(super) penalty_counts: HashMap<i32, i32>,
     /// Most recent sampled token's optional logprob metadata (used by PD Prefill handoff).
     pub(super) last_logprob: Option<crate::request::TokenLogprobInfo>,
+    /// W25 answer-snapshot bookkeeping (`ONECAT_ANSWER_SNAPSHOT_EVERY`, unused when off).
+    pub(super) answer_snap: answer_snap::SeqAnswerSnap,
 }
 
 impl ActiveSequence {
@@ -163,6 +176,8 @@ pub struct ScheduledStep {
     /// Optional `(mtp_slot, cached_prefix_tokens)` seeds for model-free N-gram lookup drafters
     /// when a sequence begins prefill after a prefix-cache hit (`positions[0] > 0`).
     pub ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
+    /// Prompt tokens after this prefill step (`ONECAT_DSV41_ENGRAM_READAHEAD=1`, else empty).
+    pub prompt_lookahead: Vec<PromptLookahead>,
 }
 
 pub(super) fn adapter_ids(seqs: &[ScheduledSeqMeta]) -> Vec<i32> {
@@ -247,6 +262,33 @@ pub struct ContinuousScheduler {
     pub(super) free_mtp_slots: VecDeque<i32>,
     pub(super) max_concurrency: usize,
     pub(super) prefill_chunk: usize,
+    /// W16 long-prompt skip: rows kept through every layer (`ONECAT_DSV41_PROMPT_SKIP=1`), else `None`.
+    pub(super) prompt_skip_keep: Option<usize>,
+    /// `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1`: chunks nearer than `keep` may stop at a higher layer.
+    pub(super) prompt_skip_layered: bool,
+    /// `ONECAT_DSV41_ROW_TAIL=1`: steps tell the model how far the next state is, and it leaves unread rows out.
+    pub(super) prompt_row_tail: bool,
+    /// W16 D1 guard: per running sequence id, the first row at which a state snapshot is exact again after a long-prompt
+    /// skip (`end + reach(cut)`) or a step that left rows out (the planned state). Saves and split targets below it are refused.
+    pub(super) prompt_skip_exact_from: HashMap<u64, usize>,
+    /// Prompt tokens sent ahead with a prefill step (`ONECAT_DSV41_ENGRAM_READAHEAD=1`), 0 = off.
+    pub(super) lookahead_tokens: usize,
+    /// Send them also while another request decodes (`ONECAT_DSV41_ENGRAM_READAHEAD_WRITERS=1`).
+    pub(super) lookahead_writers: bool,
+    /// `ONECAT_PREFILL_SHORT_FIRST`: prompts with at most this many tokens left are read first, 0 = off.
+    pub(super) prefill_short_first: usize,
+    /// Per request id, the tokens of later prompts read ahead of it (guard of the switch above).
+    pub(super) prefill_overtaken: HashMap<u64, usize>,
+    /// `ONECAT_PREFILL_ONE_PROMPT=1`: a prefill step holds rows of one prompt only.
+    pub(super) prefill_one_prompt: bool,
+    /// `ONECAT_PREFILL_SHARED_WAIT=1`, the requests that wait now, and all in the queue that have waited.
+    pub(super) prefill_shared_wait: bool,
+    shared_waits: HashMap<u64, shared_wait::SharedWait>,
+    shared_waited: HashSet<u64>,
+    /// Rows one prompt can keep on the DCP prefill fast path (`ONECAT_PREFILL_LOCALKV`), 0 = none.
+    pub(super) prefill_fast_rows: usize,
+    /// `(request id, rows read)` of the prompt on that path.
+    pub(super) prefill_fast_track: Option<(u64, usize)>,
     pub(super) max_context: usize,
     pub(super) allow_prefix_reuse: bool,
     pub(super) disable_local_prefill_prefix_reuse: bool,
@@ -260,6 +302,12 @@ pub struct ContinuousScheduler {
     pub(super) supports_dynamic_k: bool,
     pub(super) uses_ngram_prefix_seed: bool,
     pub(super) eos_token_ids: Vec<i32>,
+    /// W25 `ONECAT_ANSWER_SNAPSHOT_EVERY`: answer snapshot every this many tokens, 0 = off.
+    pub(super) answer_snap_every: usize,
+    /// `</think>` token id (think point of answer snapshots), if the model has one.
+    pub(super) answer_snap_think_end: Option<i32>,
+    /// CP-46 ON-1: live snapshots per saving request, while answer snapshots are on.
+    pub(super) answer_owners: answer_snap::AnswerOwners,
     pub(super) vocab_size: usize,
     pub(super) lpm_max_wait_steps: u64,
     pub(super) enqueue_seq: u64,
@@ -304,6 +352,9 @@ impl ContinuousScheduler {
         } else {
             max_conc
         };
+        let prefill_fast_rows =
+            onecat_models::deepseek_v41::prefill_localkv_rows(kv_pool.block_size());
+        let answer_snap_every = answer_snap::every_from_env(kv_pool.block_size());
         let mut free_mtp_slots = VecDeque::with_capacity(mtp_slot_cap);
         for s in 0..mtp_slot_cap {
             free_mtp_slots.push_back(s as i32);
@@ -317,6 +368,20 @@ impl ContinuousScheduler {
             free_mtp_slots,
             max_concurrency: max_conc,
             prefill_chunk: prefill_chunk.max(1),
+            prompt_skip_keep: onecat_models::deepseek_v41::prompt_skip_keep_rows(),
+            prompt_skip_layered: onecat_models::deepseek_v41::prompt_skip_layered(),
+            prompt_row_tail: onecat_models::deepseek_v41::prompt_row_tail(),
+            prompt_skip_exact_from: HashMap::new(),
+            lookahead_tokens: engram_readahead_tokens(),
+            lookahead_writers: engram_readahead_writers(),
+            prefill_short_first: prefill_order::short_first_from_env(),
+            prefill_overtaken: HashMap::new(),
+            prefill_one_prompt: prefill_order::one_prompt_from_env(),
+            prefill_shared_wait: shared_wait::shared_wait_from_env(),
+            shared_waits: HashMap::new(),
+            shared_waited: HashSet::new(),
+            prefill_fast_rows,
+            prefill_fast_track: None,
             max_context,
             allow_prefix_reuse,
             disable_local_prefill_prefix_reuse: false,
@@ -330,6 +395,9 @@ impl ContinuousScheduler {
             supports_dynamic_k: true,
             uses_ngram_prefix_seed: false,
             eos_token_ids,
+            answer_snap_every,
+            answer_snap_think_end: answer_snap::think_end_token(),
+            answer_owners: Default::default(),
             vocab_size: i32::MAX as usize,
             lpm_max_wait_steps: DEFAULT_LPM_MAX_WAIT_STEPS,
             enqueue_seq: 0,
@@ -350,6 +418,7 @@ impl ContinuousScheduler {
             pd_newly_held: Vec::new(),
             pd_reserved_decodes: HashMap::new(),
         }
+        .with_prefill_decode_share(prefill_order::decode_share_from_env())
     }
 
     /// Configures the model vocabulary size passed to `TokenMaskProvider::forced_tokens`.
@@ -786,6 +855,9 @@ impl ContinuousScheduler {
     /// Returns `true` when `w` is an `n > 1` sibling follower whose shared prefix `[0..replay_end)`
     /// is not yet cached and whose leader is still queued or prefilling before `replay_end`.
     pub(super) fn is_waiting_on_prefix_leader(&self, w: &WaitingRequest) -> bool {
+        if self.waits_for_shared_beginning(w.req.id) {
+            return true;
+        }
         let Some(leader_id) = w.req.prefix_leader_id else {
             return false;
         };
@@ -1028,7 +1100,9 @@ impl ContinuousScheduler {
 
         // 2. SGLang LPM / FCFS admission with AdmissionWatermark and anti-starvation aging.
         let mut admitted_any = false;
-        while self.running.len() + self.lane_active_jobs() < self.max_concurrency
+        self.refresh_shared_waits();
+        while self.running.len() + self.lane_active_jobs() + self.shared_waits.len()
+            < self.max_concurrency
             && !self.free_gdn_slots.is_empty()
             && !self.waiting.is_empty()
         {
@@ -1047,7 +1121,7 @@ impl ContinuousScheduler {
 
             for idx in 0..self.waiting.len() {
                 if self.waiting[idx].req.prefix_leader_id == Some(chosen_id)
-                    || self.is_waiting_on_prefix_leader(&self.waiting[idx])
+                    || self.gated_without_aging(&self.waiting[idx])
                 {
                     continue;
                 }
@@ -1086,6 +1160,7 @@ impl ContinuousScheduler {
                 self.promote_prefix_leader_followers(seq_id);
                 break;
             };
+            prompt_skip::log_snapshot_restore(seq_id, plan.cached_tokens, plan.pending_gdn_restore);
             let mtp_slot = if self.mtp_steps > 0 && !Self::supports_spec_request(&req) {
                 -1
             } else {
@@ -1116,7 +1191,9 @@ impl ContinuousScheduler {
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
-            self.running.push(ActiveSequence {
+            self.answer_snap_on_restore(restored_prefix_hash);
+            let place = self.admission_place(seq_id, entry.enqueued_at);
+            let seq = ActiveSequence {
                 req,
                 gdn_slot,
                 mtp_slot,
@@ -1141,13 +1218,16 @@ impl ContinuousScheduler {
                 all_tokens,
                 penalty_counts,
                 last_logprob: None,
-            });
+                answer_snap: Default::default(),
+            };
+            self.running.insert(place, seq);
+            self.refresh_shared_waits();
         }
 
         // 3. Age waiting requests once per step when running slots are saturated.
         if !admitted_any {
             for idx in 0..self.waiting.len() {
-                if self.is_waiting_on_prefix_leader(&self.waiting[idx]) {
+                if self.gated_without_aging(&self.waiting[idx]) {
                     continue;
                 }
                 self.waiting[idx].wait_steps = self.waiting[idx].wait_steps.saturating_add(1);
@@ -1201,6 +1281,7 @@ impl ContinuousScheduler {
             if let Some(step) = self.build_prefill_step(budget) {
                 let produces_output = step.seqs.iter().any(|s| s.produces_output);
                 let active_decoders = self.running.iter().filter(|s| !s.is_prefilling()).count();
+                self.arm_decode_share(step.seqs.first().map(|s| s.seq_id), mixed);
                 self.policy
                     .after_prefill(mixed, produces_output, active_decoders, Instant::now());
                 return Some(ScheduledWork::Standard(step));
@@ -1302,3 +1383,24 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+
+#[cfg(test)]
+mod prompt_lookahead_tests;
+#[cfg(test)]
+#[path = "prompt_skip_layered_tests.rs"]
+mod prompt_skip_layered_tests;
+#[cfg(test)]
+#[path = "prompt_skip_tests.rs"]
+mod prompt_skip_tests;
+
+#[cfg(test)]
+#[path = "prefix_state_gate_tests.rs"]
+mod prefix_state_gate_tests;
+
+#[cfg(test)]
+#[path = "prefill_sim_tests.rs"]
+mod prefill_sim_tests;
+
+#[cfg(test)]
+#[path = "prefill_order_tests.rs"]
+mod prefill_order_tests;

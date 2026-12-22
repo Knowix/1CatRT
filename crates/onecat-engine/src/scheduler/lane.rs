@@ -257,6 +257,7 @@ impl ContinuousScheduler {
             all_tokens,
             penalty_counts,
             last_logprob: None,
+            answer_snap: Default::default(),
         });
     }
 
@@ -462,6 +463,7 @@ impl ContinuousScheduler {
             });
             let target_lane_tokens = self.target_lane_tokens_for(prompt_len, pfx.cached_tokens);
             let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);
+            self.answer_snap_on_restore(restored_prefix_hash);
             self.lane.jobs.push(LaneJob {
                 req: entry.req,
                 gdn_slot,
@@ -642,6 +644,7 @@ impl ContinuousScheduler {
             max_q_len: chunk_len as i32,
             max_kv_len: end as i32,
             is_pure_decode: false,
+            prompt_skip: Default::default(),
             mtp_shifted_tokens: job.req.prompt_tokens[start + 1..end + 1].to_vec(),
             mtp_seq_slots: vec![job.mtp_slot],
             mtp_produces_output: vec![false],

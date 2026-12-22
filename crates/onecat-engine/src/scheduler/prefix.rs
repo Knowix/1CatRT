@@ -11,6 +11,7 @@ use onecat_kv::{
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
+use super::prompt_skip::prompt_skip_target_allowed;
 use super::vision_prefix::{common_multimodal_prefix_len, image_spans, last_block_hash_for_prefix};
 use super::{ContinuousScheduler, SchedulePolicy};
 
@@ -225,6 +226,13 @@ impl ContinuousScheduler {
     pub fn enable_hicache(&mut self, max_bytes: usize, bytes_per_block: usize) {
         if self.allow_prefix_reuse && max_bytes > 0 && bytes_per_block > 0 {
             self.kv_pool.enable_hicache(max_bytes, bytes_per_block);
+        }
+    }
+
+    /// Enables the L2 host tier with the exact park layout (`onecat_kv::ParkLayout`).
+    pub fn enable_park(&mut self, layout: onecat_kv::ParkLayout, bytes_per_block: usize) {
+        if self.allow_prefix_reuse && bytes_per_block > 0 {
+            self.kv_pool.enable_park(layout, bytes_per_block);
         }
     }
 
@@ -470,6 +478,12 @@ impl ContinuousScheduler {
             );
             (kv_blocks, 0, kv_blocks)
         }
+    }
+
+    /// Prompt tokens an admission of `req` could restore now (GPU or host tier).
+    pub(super) fn reusable_prefix_tokens(&self, req: &GenerateRequest) -> usize {
+        let (l1, l2, _) = self.waiting_lpm_score(req);
+        (l1 + l2) * self.kv_pool.block_size()
     }
 
     /// Selects the next waiting queue index to admit using configured [`SchedulePolicy`]
@@ -732,18 +746,17 @@ impl ContinuousScheduler {
             let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
-                if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
-                    if let Ok(p_idx) = peer.periodic_checkpoints.binary_search(&aligned) {
-                        peer.periodic_checkpoints.remove(p_idx);
-                    }
-                    if peer.checkpoint_targets.binary_search(&aligned).is_err() {
-                        peer.checkpoint_targets.push(aligned);
-                        peer.checkpoint_targets.sort_unstable();
-                    }
-                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
-                        peer.split_checkpoints.push(aligned);
-                        peer.split_checkpoints.sort_unstable();
-                    }
+                if has_hybrid
+                    && peer.prompt_processed < aligned
+                    && aligned < peer_prompt.len()
+                    && prompt_skip_target_allowed(
+                        &self.prompt_skip_exact_from,
+                        peer.req.id,
+                        aligned,
+                        "split target",
+                    )
+                {
+                    peer.add_split_target(aligned);
                 }
             }
         }
@@ -762,6 +775,7 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Result<AdmittedPrefixPlan> {
+        self.prompt_skip_forget(seq_id);
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
 
@@ -1105,6 +1119,9 @@ impl ContinuousScheduler {
         {
             return;
         }
+        if !self.prompt_skip_save_allowed(seq_idx, end_len) {
+            return;
+        }
         let tier = if self.running[seq_idx]
             .periodic_checkpoints
             .binary_search(&end_len)
@@ -1143,6 +1160,7 @@ impl ContinuousScheduler {
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
+            super::prompt_skip::log_snapshot_save(seq_id, end_len, dst_prefix_slot);
         }
     }
 
@@ -1202,7 +1220,29 @@ impl ContinuousScheduler {
         if pending.is_empty() || self.hybrid_cache.is_none() {
             return;
         }
+        let think_end = self.answer_snap_think_end;
         for &(seq_id, token_count, dst_prefix_slot, boundary_hash, tier) in pending {
+            // W25 answer snapshot (beyond the prompt): chained to the previous one of the answer.
+            let answer = self
+                .running
+                .iter()
+                .find(|s| {
+                    s.req.id == seq_id
+                        && s.all_tokens.len() >= token_count
+                        && token_count > s.req.prompt_tokens.len()
+                })
+                .map(|s| {
+                    let mut state = s.answer_snap;
+                    let parent = super::answer_snap::chain_answer_snapshot(
+                        &mut state,
+                        &s.all_tokens,
+                        s.req.prompt_tokens.len(),
+                        token_count,
+                        boundary_hash,
+                        think_end,
+                    );
+                    (state, parent)
+                });
             let seq_meta = self
                 .running
                 .iter()
@@ -1223,7 +1263,7 @@ impl ContinuousScheduler {
                     )
                 });
             let resident = seq_meta.is_some() && self.kv_pool.contains_prefix_hash(boundary_hash);
-            let mut attached = false;
+            let (mut attached, mut record_owner) = (false, false);
             if let Some(ref mut hc) = self.hybrid_cache {
                 if resident
                     && let Some((is_fork, rebuild_tokens, parent_hash, session_id)) = seq_meta
@@ -1237,7 +1277,12 @@ impl ContinuousScheduler {
                         rebuild_tokens,
                     );
                     attached = true;
-                    if tier == CheckpointTier::Endpoint && !is_fork {
+                    if let Some((_, parent)) = answer {
+                        if let super::answer_snap::AnswerParent::Demote(ph) = parent {
+                            hc.mark_parent_extended(ph, boundary_hash);
+                        }
+                    } else if tier == CheckpointTier::Endpoint && !is_fork {
+                        record_owner = true;
                         if let Some(ph) = parent_hash {
                             hc.mark_parent_extended(ph, boundary_hash);
                         }
@@ -1251,6 +1296,14 @@ impl ContinuousScheduler {
             }
             if attached {
                 self.kv_pool.attach_state_anchor(boundary_hash);
+                if answer.is_some() || record_owner {
+                    self.answer_snap_record(seq_id, boundary_hash, answer.map(|(_, p)| p));
+                }
+                if let Some((state, _)) = answer
+                    && let Some(seq) = self.running.iter_mut().find(|s| s.req.id == seq_id)
+                {
+                    seq.answer_snap = state;
+                }
             }
         }
         self.sync_state_unit_evictions(true);

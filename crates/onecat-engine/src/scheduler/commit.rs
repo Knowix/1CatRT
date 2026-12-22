@@ -580,6 +580,15 @@ impl ContinuousScheduler {
             let lp = logprobs.and_then(|arr| arr.get(i).cloned().flatten());
             let item = Self::stage_token_for_seq(seq, next_tok, lp, &self.eos_token_ids, max_ctx);
             super::vision_prefix::commit_decode_kv_prefix(&mut self.kv_pool, hybrid_active, seq);
+            if scheduled.input.is_pure_decode && hybrid_active {
+                // W25 answer snapshot in this step: its KV blocks go into the cache with it.
+                super::vision_prefix::commit_prefill_kv_prefix(
+                    &mut self.kv_pool,
+                    hybrid_active,
+                    seq,
+                    &scheduled.pending_gdn_saves,
+                );
+            }
 
             if item.finish_reason.is_some() {
                 finished_ids.push(seq.req.id);
@@ -670,6 +679,15 @@ impl ContinuousScheduler {
         if !scheduled.hicache_prefetch_ops.is_empty() {
             self.kv_pool
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
+        }
+        // CP-46 F-1: this commit never registers a decode step's planned state saves; return their
+        // slots (empty unless answer snapshots are on, which PP mode refuses at start anyway).
+        if scheduled.input.is_pure_decode
+            && let Some(hc) = self.hybrid_cache.as_mut()
+        {
+            for &(_, _, slot, _, _) in &scheduled.pending_gdn_saves {
+                hc.recycle_gdn_slot(slot);
+            }
         }
 
         for (i, meta) in scheduled.seqs.iter().enumerate() {

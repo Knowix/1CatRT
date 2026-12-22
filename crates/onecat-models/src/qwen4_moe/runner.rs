@@ -502,6 +502,10 @@ impl ModelRunner for Qwen4MoeRank {
         self.forward_mtp_sync_prepared_impl(sess, comm, bucket_size, stream)
     }
 
+    fn keeps_draft_prefix_state(&self) -> bool {
+        self.dflash2.as_ref().is_some_and(|df| df.ring.is_some())
+    }
+
     fn draft_prefix_sync(
         &self,
         input: &StepInput,
