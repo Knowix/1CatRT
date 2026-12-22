@@ -387,6 +387,32 @@ fn g_shape_reuses_the_split_in_both_arms() {
     );
 }
 
+/// A dispatcher that wants nothing and says so with the level hint OFF (see `snapshot_lines_name_the_saver_and_the_reader`).
+struct OffHint;
+
+impl tracing::Subscriber for OffHint {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::never()
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::OFF)
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// Records the `seq_id`, `rows` and `slot` fields of the CHECKPOINT-20 snapshot lines.
 #[derive(Default)]
 struct SnapshotLines(std::sync::Mutex<Vec<(String, u64, u64, i64)>>);
@@ -458,9 +484,13 @@ impl tracing::Subscriber for SnapshotLines {
 #[test]
 fn snapshot_lines_name_the_saver_and_the_reader() {
     let sub = std::sync::Arc::new(SnapshotLines::default());
-    // Callsite interest is global and cached at first use; a parallel test can register these two callsites while
-    // only the no-op dispatcher exists. Hitting both once inside this scope (seq_id 0, ignored below) registers them
-    // with this subscriber present, which makes the test independent of the test order.
+    // Callsite interest is global and cached. With one live dispatcher tracing-core (0.1.36, `Rebuilder::JustOne`)
+    // computes the interest of a callsite from the default dispatcher of the thread that registers it, without a
+    // lock: a parallel test's thread could cache `never` for the restore line after this test had rebuilt the cache.
+    // A second dispatcher, registered first and with the level hint OFF, keeps the global level OFF until `sub`
+    // exists and makes every later registration take the locked path over both dispatchers, so it sees `sub`.
+    let _second = tracing::Dispatch::new(OffHint);
+    // Hitting both callsites once inside this scope (seq_id 0, ignored below) and rebuilding is kept as before.
     tracing::subscriber::with_default(sub.clone(), || {
         super::prompt_skip::log_snapshot_save(0, 0, -1);
         super::prompt_skip::log_snapshot_restore(0, 0, Some((-1, 0)));
