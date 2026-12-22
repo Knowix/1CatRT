@@ -1396,3 +1396,7 @@ mod prefill_sim_tests;
 #[cfg(test)]
 #[path = "prefill_order_tests.rs"]
 mod prefill_order_tests;
+
+#[cfg(test)]
+#[path = "prefix_points_tests.rs"]
+mod prefix_points_tests;

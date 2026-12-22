@@ -32,6 +32,44 @@ const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 /// tail chunks and avoiding wasted slots adjacent to existing boundaries).
 const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
 
+/// W28 switch `ONECAT_PREFIX_POINTS_DYNAMIC=1` (unset or `0` = today's rule): the snapshot slots are shared by
+/// the chats that are there, not by `MAX_CONC`. With 32 slots and MAX_CONC 5, today every prompt gets at most
+/// 6 restore points (32 / 5), even when it is the only chat: a 1M prompt then has points 262K apart, and a chat
+/// whose tail is evicted (two long chats above the pool) is read again from up to 262K back. With the switch a
+/// chat that is alone (or with one other) gets up to 16 points; with five chats it is today's 6.
+/// The points are on the same 8,192-token grid either way; only how many there are changes.
+const ENV_DYNAMIC_POINTS: &str = "ONECAT_PREFIX_POINTS_DYNAMIC";
+
+pub(super) fn dynamic_points_from_env() -> bool {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    super::prefill_order::env_switch(&ON, ENV_DYNAMIC_POINTS, |v| {
+        super::prefill_order::parse_on_off(ENV_DYNAMIC_POINTS, v)
+    }) == 1
+}
+
+/// How many chats share the snapshot slots when a prompt's restore points are planned.
+/// `observed_docs`: chats seen now (resident endpoints, running, waiting, this one).
+/// `dynamic` off = the rule of 8dcf42fa4, unchanged. On (and at least 8 slots): the chats seen, at least 1,
+/// at most today's value, so it never plans fewer points than today.
+pub(super) fn checkpoint_docs(
+    cap: usize,
+    max_concurrency: usize,
+    observed_docs: usize,
+    dynamic: bool,
+) -> usize {
+    let floor_docs = max_concurrency.max(4);
+    if dynamic && cap >= 8 {
+        return observed_docs.clamp(1, floor_docs);
+    }
+    if cap >= floor_docs.saturating_mul(2) && max_concurrency <= 8 {
+        floor_docs
+    } else if cap >= 8 {
+        observed_docs.clamp(4, floor_docs)
+    } else {
+        observed_docs.clamp(1, cap.max(1))
+    }
+}
+
 pub(super) struct AdmittedPrefixPlan {
     pub(super) cached_tokens: usize,
     pub(super) needs_gdn_reset: bool,
@@ -1041,14 +1079,12 @@ impl ContinuousScheduler {
             .endpoint_count()
             .saturating_add(usize::from(cached_tokens == 0))
             .max(self.running.len() + self.lane.jobs.len() + self.waiting.len() + 1);
-        let floor_docs = self.max_concurrency.max(4);
-        let effective_conc = if cap >= floor_docs.saturating_mul(2) && self.max_concurrency <= 8 {
-            floor_docs
-        } else if cap >= 8 {
-            observed_docs.clamp(4, floor_docs)
-        } else {
-            observed_docs.clamp(1, cap.max(1))
-        };
+        let effective_conc = checkpoint_docs(
+            cap,
+            self.max_concurrency,
+            observed_docs,
+            dynamic_points_from_env(),
+        );
         plan_multiscale_boundaries_with_roles(
             prompt_len,
             bs,
