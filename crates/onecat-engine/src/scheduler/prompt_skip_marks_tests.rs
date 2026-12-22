@@ -198,6 +198,69 @@ fn turns_waits_for_a_restored_prefix() {
     assert!(t2.saves_exact());
 }
 
+/// CP-54 F-61-1: `turns` frees the marks only of a request that restored a turn end. A new chat that restores a periodic
+/// mark or a shared beginning of another chat (the auditor's A, B, C case) is planned as with the switch unset; a later turn
+/// of that new chat (it restores the new chat's own end) cuts through its marks.
+#[test]
+fn turns_keeps_the_marks_of_a_new_chat_with_a_shared_beginning() {
+    let shared = 9_456;
+    let (a, _ra) = make_req(1, 40_000);
+    let (mut b, _rb) = make_req(2, shared + 50_000);
+    b.prompt_tokens[..shared].copy_from_slice(&a.prompt_tokens[..shared]);
+    let (mut c, _rc) = make_req(3, 39_456 + 5_000);
+    c.prompt_tokens[..39_456].copy_from_slice(&b.prompt_tokens[..39_456]);
+    let (mut b2, _rb2) = make_req(4, shared + 50_000 + 16_385);
+    b2.prompt_tokens[..shared + 50_000].copy_from_slice(&b.prompt_tokens);
+    let clone = |r: &GenerateRequest, id: u64| {
+        let (mut x, rx) = make_req(id, r.prompt_tokens.len());
+        x.prompt_tokens.copy_from_slice(&r.prompt_tokens);
+        (x, rx)
+    };
+    let mut runs = Vec::new();
+    for mode in [Keep, Turns] {
+        let mut s = main_sched(true, true, mode);
+        let (ra, rb, rc, rb2) = (clone(&a, 1), clone(&b, 2), clone(&c, 3), clone(&b2, 4));
+        let out = [
+            run_req(&mut s, ra.0),
+            run_req(&mut s, rb.0),
+            run_req(&mut s, rc.0),
+            run_req(&mut s, rb2.0),
+        ];
+        for r in &out {
+            assert!(r.saves_exact(), "{mode:?}");
+        }
+        runs.push(out);
+    }
+    let (keep, turns) = (&runs[0], &runs[1]);
+    assert_eq!(keep[1].steps[0].0, 8_192, "B restores A's periodic mark");
+    for i in 0..3 {
+        assert_eq!(
+            keep[i], turns[i],
+            "request {i}: no turn end restored, planned as unset"
+        );
+    }
+    assert!(
+        !keep[1].periodic.is_empty() && keep[1].saves.len() > 2,
+        "B keeps and saves its marks"
+    );
+    assert_eq!(
+        keep[3].steps[0].0, 59_440,
+        "B's next turn restores B's own end"
+    );
+    assert!(!keep[3].periodic.is_empty());
+    assert_eq!(keep[3].bounds(), turns[3].bounds());
+    assert!(
+        turns[3].cut_rows() > keep[3].cut_rows(),
+        "the turn cuts through its marks"
+    );
+    for m in &keep[3].periodic {
+        assert!(
+            keep[3].saves.contains(m) && !turns[3].saves.contains(m),
+            "mark {m}"
+        );
+    }
+}
+
 /// Split targets (shared beginnings) and the replay end still guard; only periodic marks are left out.
 #[test]
 fn split_and_replay_targets_still_guard() {

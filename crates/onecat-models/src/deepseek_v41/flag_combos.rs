@@ -59,6 +59,9 @@ fn is_on(v: Option<String>) -> bool {
 
 /// `hicache_gb`: the host RAM budget for parked conversations, 0 = parking off.
 pub(super) fn check(hicache_gb: f32, var: impl Fn(&str) -> Option<String>) -> Result<()> {
+    // CP-54 F-61-3: a value the scheduler does not know stops the load instead of running as unset.
+    super::prompt_skip::parse_prompt_skip_marks(var("ONECAT_DSV41_PROMPT_SKIP_MARKS").as_deref())
+        .map_err(anyhow::Error::msg)?;
     for (a, b, why) in REFUSED {
         if is_on(var(a)) && is_on(var(b)) {
             bail!("{a} and {b} cannot both be on: {why}");
@@ -91,6 +94,23 @@ mod tests {
             assert!(check(0.0, |k| env(&[(a, "1")], k)).is_ok());
         }
         assert!(check(0.0, |_| None).is_ok());
+    }
+
+    #[test]
+    fn refuses_an_unknown_marks_value_and_accepts_the_known_ones() {
+        let marks = |v: &'static str| {
+            move |k: &str| (k == "ONECAT_DSV41_PROMPT_SKIP_MARKS").then(|| v.to_string())
+        };
+        for ok in ["", "0", "keep", "turns", "all", " turns "] {
+            assert!(check(0.0, marks(ok)).is_ok(), "{ok:?}");
+        }
+        for bad in ["1", "on", "Turns", "turn", "all,turns", "restored"] {
+            let err = check(0.0, marks(bad)).unwrap_err().to_string();
+            assert!(
+                err.contains("ONECAT_DSV41_PROMPT_SKIP_MARKS"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[test]

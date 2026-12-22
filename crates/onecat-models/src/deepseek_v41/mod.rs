@@ -134,8 +134,9 @@ pub use localkv_rows::prefill_localkv_rows;
 pub use pd_kv::{PdCompCacheView, PdStageKvView};
 pub use prompt_skip::{
     DSV41_PROMPT_SKIP_CUT_LAYER, DSV41_PROMPT_SKIP_KEEP_ROWS, DSV41_PROMPT_SKIP_TOP_CUT_LAYER,
-    prompt_chunk_cut_layer, prompt_chunk_skippable, prompt_cut_reach, prompt_row_tail,
-    prompt_skip_keep_rows, prompt_skip_layered, prompt_state_end,
+    PromptSkipMarks, parse_prompt_skip_marks, prompt_chunk_cut_layer, prompt_chunk_skippable,
+    prompt_cut_reach, prompt_row_tail, prompt_skip_keep_rows, prompt_skip_layered,
+    prompt_state_end,
 };
 pub use row_owned::splits as row_owned_splits;
 pub use spec_lookup::spec_lookup_requested;
