@@ -106,6 +106,8 @@ mod moe_ar16_tests;
 #[cfg(test)]
 mod prompt_skip_layered_tests;
 #[cfg(test)]
+mod prompt_skip_marks_tests;
+#[cfg(test)]
 mod prompt_skip_tests;
 #[cfg(test)]
 mod tests;
