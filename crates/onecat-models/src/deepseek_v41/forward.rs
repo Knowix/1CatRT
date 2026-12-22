@@ -306,6 +306,7 @@ impl DeepseekV41Rank {
                 num_tokens,
                 hidden_elems,
                 fuse_moe_ar || split.is_some(),
+                self.moe_ar16.on_for_step(max_q_len),
                 stream,
             )?;
             if let Some(split) = split {
