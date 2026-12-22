@@ -138,7 +138,11 @@ impl OnecatEngine {
         }
         plan.print_manifest();
         info!(abi_version = abi, "verified lib1cat_sm70.so ABI");
-        crate::scheduler::answer_snapshot_every_at_start(plan.block_size)?;
+        crate::scheduler::answer_snapshot_every_at_start(
+            plan.block_size,
+            config.pp_size,
+            model_cfg.family.answer_snapshots_checked(),
+        )?;
 
         if let Some(msg) = onecat_weights::detect_stale_gguf_tokenizer_pack(&config.pack_dir) {
             warn!("{msg}");

@@ -680,6 +680,15 @@ impl ContinuousScheduler {
             self.kv_pool
                 .unpin_hicache_prefetch_ops(&scheduled.hicache_prefetch_ops);
         }
+        // CP-46 F-1: this commit never registers a decode step's planned state saves; return their
+        // slots (empty unless answer snapshots are on, which PP mode refuses at start anyway).
+        if scheduled.input.is_pure_decode
+            && let Some(hc) = self.hybrid_cache.as_mut()
+        {
+            for &(_, _, slot, _, _) in &scheduled.pending_gdn_saves {
+                hc.recycle_gdn_slot(slot);
+            }
+        }
 
         for (i, meta) in scheduled.seqs.iter().enumerate() {
             let Some(idx) = self.running.iter().position(|s| s.req.id == meta.seq_id) else {

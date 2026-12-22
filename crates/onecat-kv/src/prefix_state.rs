@@ -458,6 +458,20 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Demotes a live `Endpoint` snapshot to `Superseded` (evicted first) when nothing uses it:
+    /// not a shared fork, not pinned by a restore in flight. Returns whether it was demoted.
+    pub fn demote_unused_endpoint(&mut self, block_hash: u64) -> bool {
+        let clock = self.aging_clock;
+        match self.entries.get_mut(&block_hash) {
+            Some(e) if e.tier == CheckpointTier::Endpoint && !e.is_fork && e.ref_count == 0 => {
+                e.tier = CheckpointTier::Superseded;
+                e.cost_priority = clock;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Records that `child_hash` extended `parent_hash` along a multi-turn continuation
     /// (SGLang `--hybrid-cache-checkpoints-level 2` / Issue #20144 semantics):
     /// - First linear extension of a non-fork unpinned `Endpoint` demotes `parent_hash` to

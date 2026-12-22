@@ -1263,7 +1263,7 @@ impl ContinuousScheduler {
                     )
                 });
             let resident = seq_meta.is_some() && self.kv_pool.contains_prefix_hash(boundary_hash);
-            let mut attached = false;
+            let (mut attached, mut record_owner) = (false, false);
             if let Some(ref mut hc) = self.hybrid_cache {
                 if resident
                     && let Some((is_fork, rebuild_tokens, parent_hash, session_id)) = seq_meta
@@ -1282,6 +1282,7 @@ impl ContinuousScheduler {
                             hc.mark_parent_extended(ph, boundary_hash);
                         }
                     } else if tier == CheckpointTier::Endpoint && !is_fork {
+                        record_owner = true;
                         if let Some(ph) = parent_hash {
                             hc.mark_parent_extended(ph, boundary_hash);
                         }
@@ -1295,6 +1296,9 @@ impl ContinuousScheduler {
             }
             if attached {
                 self.kv_pool.attach_state_anchor(boundary_hash);
+                if answer.is_some() || record_owner {
+                    self.answer_snap_record(seq_id, boundary_hash, answer.map(|(_, p)| p));
+                }
                 if let Some((state, _)) = answer
                     && let Some(seq) = self.running.iter_mut().find(|s| s.req.id == seq_id)
                 {

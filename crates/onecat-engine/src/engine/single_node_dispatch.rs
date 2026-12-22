@@ -635,3 +635,7 @@ impl WorkerCmdPacer {
 #[cfg(test)]
 #[path = "single_node_dispatch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "answer_snap_guard_tests.rs"]
+mod answer_snap_guard_tests;

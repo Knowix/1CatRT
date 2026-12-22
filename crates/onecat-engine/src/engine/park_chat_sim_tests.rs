@@ -312,6 +312,7 @@ impl Sim {
             vec![63],
         )
         .with_model_family(ModelFamily::DeepseekV41)
+        .with_answer_snapshots(0, None) // CP-46 F-6: the tests set it, never the environment
         .with_hybrid_prefix_cache(FIRST_SNAPSHOT as i32, p.snapshots)
         .with_sparse_checkpoint_policy(
             SparseCheckpointPolicy::sparse_default()

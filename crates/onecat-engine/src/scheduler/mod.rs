@@ -306,6 +306,8 @@ pub struct ContinuousScheduler {
     pub(super) answer_snap_every: usize,
     /// `</think>` token id (think point of answer snapshots), if the model has one.
     pub(super) answer_snap_think_end: Option<i32>,
+    /// CP-46 ON-1: live snapshots per saving request, while answer snapshots are on.
+    pub(super) answer_owners: answer_snap::AnswerOwners,
     pub(super) vocab_size: usize,
     pub(super) lpm_max_wait_steps: u64,
     pub(super) enqueue_seq: u64,
@@ -395,6 +397,7 @@ impl ContinuousScheduler {
             eos_token_ids,
             answer_snap_every,
             answer_snap_think_end: answer_snap::think_end_token(),
+            answer_owners: Default::default(),
             vocab_size: i32::MAX as usize,
             lpm_max_wait_steps: DEFAULT_LPM_MAX_WAIT_STEPS,
             enqueue_seq: 0,
@@ -1188,6 +1191,7 @@ impl ContinuousScheduler {
             let initial_uncached_tokens =
                 req.prompt_tokens.len().saturating_sub(plan.cached_tokens);
             let restored_prefix_hash = plan.pending_gdn_restore.map(|(_, h)| h);
+            self.answer_snap_on_restore(restored_prefix_hash);
             let place = self.admission_place(seq_id, entry.enqueued_at);
             let seq = ActiveSequence {
                 req,

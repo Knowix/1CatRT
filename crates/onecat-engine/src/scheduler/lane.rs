@@ -463,6 +463,7 @@ impl ContinuousScheduler {
             });
             let target_lane_tokens = self.target_lane_tokens_for(prompt_len, pfx.cached_tokens);
             let restored_prefix_hash = pfx.pending_gdn_restore.map(|(_, h)| h);
+            self.answer_snap_on_restore(restored_prefix_hash);
             self.lane.jobs.push(LaneJob {
                 req: entry.req,
                 gdn_slot,

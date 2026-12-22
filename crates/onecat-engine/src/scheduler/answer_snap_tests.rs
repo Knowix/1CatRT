@@ -13,7 +13,11 @@ use super::super::{ContinuousScheduler, ScheduledWork};
 use super::{
     ANSWER_SNAPSHOT_EVERY_ENV, AnswerParent, SeqAnswerSnap, answer_snapshot_every_at_start,
     chain_answer_snapshot, check_answer_snapshot_drafter, drafter_refusal, parse_every,
+    setup_refusal,
 };
+
+#[path = "answer_snap_cp46_tests.rs"]
+mod cp46;
 use crate::request::{CancellationToken, GenerateRequest, SamplingParams, TokenOutput};
 
 const BS: usize = 16;
@@ -212,13 +216,32 @@ fn drafter_with_its_own_snapshot_copy_is_refused_only_when_the_switch_is_on() {
     assert!(err.contains("DFlash-2") && err.contains("stale"), "{err}");
 }
 
+#[test]
+fn pp_mode_and_unchecked_families_are_refused_only_when_the_switch_is_on() {
+    assert_eq!(setup_refusal(0, 4, false), Ok(()), "off: any setup");
+    assert_eq!(
+        setup_refusal(64, 1, true),
+        Ok(()),
+        "DeepSeek-V4.1, single node"
+    );
+    let pp = setup_refusal(64, 2, true).unwrap_err();
+    assert!(
+        pp.contains("pipeline-parallel") && pp.contains("pp_size=2"),
+        "{pp}"
+    );
+    let fam = setup_refusal(64, 1, false).unwrap_err();
+    assert!(fam.contains("DeepSeek-V4.1 only"), "{fam}");
+    assert!(onecat_plan::ModelFamily::DeepseekV41.answer_snapshots_checked());
+    assert!(!onecat_plan::ModelFamily::Qwen35Dense.answer_snapshots_checked());
+}
+
 /// The start checks read the real environment, so they agree with the pure rules for whatever
 /// the test run sets: unset -> off, `64` -> on, a wrong value -> refused by both checks.
 #[test]
 fn start_checks_follow_the_strict_parse_of_the_environment() {
     let raw = std::env::var(ANSWER_SNAPSHOT_EVERY_ENV).ok();
     let expect = parse_every(raw.as_deref(), BS);
-    let got = answer_snapshot_every_at_start(BS).map_err(|e| e.to_string());
+    let got = answer_snapshot_every_at_start(BS, 1, true).map_err(|e| e.to_string());
     assert_eq!(got, expect);
     let keeps = check_answer_snapshot_drafter(BS, true).map_err(|e| e.to_string());
     let free = check_answer_snapshot_drafter(BS, false).map_err(|e| e.to_string());

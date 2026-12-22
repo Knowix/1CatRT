@@ -150,6 +150,13 @@ impl ModelFamily {
         self.capabilities().uses_physical_kv_positions
     }
 
+    /// W25 answer snapshots (`ONECAT_ANSWER_SNAPSHOT_EVERY`) were checked for this family. Only
+    /// DeepSeek-V4.1 so far (CP-46 ON-3); every other family refuses the switch at start.
+    #[inline]
+    pub const fn answer_snapshots_checked(self) -> bool {
+        matches!(self, ModelFamily::DeepseekV41)
+    }
+
     /// `--hicache-gb` uses the exact park layout: fixed slabs, snapshots kept apart from KV blocks.
     #[inline]
     pub const fn uses_host_park_layout(self) -> bool {

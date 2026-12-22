@@ -20,6 +20,7 @@
 //! answer to `Superseded`, except the last one before the first `</think>` (the think point),
 //! which stays an `Endpoint` because a client may send the thinking back but not the rest.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use onecat_kv::CheckpointTier;
@@ -84,13 +85,51 @@ pub(super) fn every_from_env(block_size: usize) -> usize {
     every_from_env_checked(block_size).unwrap_or(0)
 }
 
-/// Engine start: refuses a wrong value (the engine does not start) and logs the state once.
-pub fn answer_snapshot_every_at_start(block_size: usize) -> anyhow::Result<usize> {
+/// Where the switch may not be used although its value parses (CP-46 ON-2, ON-3). Pure.
+pub(super) fn setup_refusal(
+    every: usize,
+    pp_size: usize,
+    family_checked: bool,
+) -> Result<(), String> {
+    if every == 0 {
+        return Ok(());
+    }
+    if pp_size > 1 {
+        return Err(format!(
+            "{ANSWER_SNAPSHOT_EVERY_ENV}={every}: answer snapshots are not supported in pipeline-parallel mode (pp_size={pp_size}); its drafting commit does not register them. Unset {ANSWER_SNAPSHOT_EVERY_ENV}."
+        ));
+    }
+    if !family_checked {
+        return Err(format!(
+            "{ANSWER_SNAPSHOT_EVERY_ENV}={every}: answer snapshots are checked for DeepSeek-V4.1 only; this model family is refused. Unset {ANSWER_SNAPSHOT_EVERY_ENV}."
+        ));
+    }
+    Ok(())
+}
+
+/// What the restored state is, said in the start line when the switch is on (CP-46 ON-6).
+pub(crate) const EXACTNESS_NOTE: &str = "a restored answer snapshot is the same state as was written while that chat was decoding; it is not bit-equal to reading the same tokens again, and the KV rows under it can come from another request with the same tokens";
+
+/// Engine start: refuses a wrong value or a setup the switch is not checked for (the engine does
+/// not start), and logs the state once.
+pub fn answer_snapshot_every_at_start(
+    block_size: usize,
+    pp_size: usize,
+    family_checked: bool,
+) -> anyhow::Result<usize> {
     let every = every_from_env_checked(block_size).map_err(anyhow::Error::msg)?;
-    tracing::info!(
-        answer_snapshot_every = every,
-        "answer snapshots inside the answer ({ANSWER_SNAPSHOT_EVERY_ENV}, 0 = off)"
-    );
+    setup_refusal(every, pp_size, family_checked).map_err(anyhow::Error::msg)?;
+    if every == 0 {
+        tracing::info!(
+            answer_snapshot_every = every,
+            "answer snapshots inside the answer: off ({ANSWER_SNAPSHOT_EVERY_ENV})"
+        );
+    } else {
+        tracing::info!(
+            answer_snapshot_every = every,
+            "answer snapshots inside the answer: on ({ANSWER_SNAPSHOT_EVERY_ENV}); {EXACTNESS_NOTE}"
+        );
+    }
     Ok(every)
 }
 
@@ -163,6 +202,71 @@ pub(super) fn chain_answer_snapshot(
     }
 }
 
+/// Most requests whose live snapshots are remembered; older records are dropped (the entries stay).
+const MAX_OWNER_RECORDS: usize = 1024;
+
+/// CP-46 ON-1: the live (`Endpoint`) snapshots each request left behind while answer snapshots are on:
+/// its prompt snapshot, its think point and its last answer save. When a later request restores one
+/// of them, that request's chat has continued past the rest, so they are demoted to `Superseded`.
+/// Ownership is by saving request, so another chat's snapshots are never touched.
+#[derive(Debug, Default)]
+pub(crate) struct AnswerOwners {
+    owner_of: HashMap<u64, u64>,
+    owned: BTreeMap<u64, Vec<u64>>,
+}
+
+impl AnswerOwners {
+    /// `owner` saved a live snapshot under `hash`.
+    pub(super) fn record(&mut self, owner: u64, hash: u64) {
+        if let Some(prev) = self.owner_of.insert(hash, owner)
+            && prev != owner
+            && let Some(v) = self.owned.get_mut(&prev)
+        {
+            v.retain(|&h| h != hash);
+        }
+        let v = self.owned.entry(owner).or_default();
+        if !v.contains(&hash) {
+            v.push(hash);
+        }
+        while self.owned.len() > MAX_OWNER_RECORDS {
+            let Some((_, gone)) = self.owned.pop_first() else {
+                break;
+            };
+            for h in gone {
+                self.owner_of.remove(&h);
+            }
+        }
+    }
+
+    /// `hash` is no longer live (an earlier answer save of the same answer, demoted by the chain).
+    pub(super) fn forget(&mut self, hash: u64) {
+        if let Some(owner) = self.owner_of.remove(&hash)
+            && let Some(v) = self.owned.get_mut(&owner)
+        {
+            v.retain(|&h| h != hash);
+        }
+    }
+
+    /// A new request restores `restored`: the other live snapshots of the request that saved it.
+    /// The record of that request is consumed.
+    pub(super) fn take_siblings(&mut self, restored: u64) -> Vec<u64> {
+        let Some(owner) = self.owner_of.get(&restored).copied() else {
+            return Vec::new();
+        };
+        let all = self.owned.remove(&owner).unwrap_or_default();
+        for h in &all {
+            self.owner_of.remove(h);
+        }
+        all.into_iter().filter(|&h| h != restored).collect()
+    }
+
+    /// Number of requests with a record (tests).
+    #[cfg(test)]
+    pub(super) fn records(&self) -> usize {
+        self.owned.len()
+    }
+}
+
 impl ContinuousScheduler {
     /// Turns answer snapshots on (`every` = 0 keeps them off) with the model's `</think>` token.
     pub fn with_answer_snapshots(mut self, every: usize, think_end: Option<i32>) -> Self {
@@ -206,6 +310,43 @@ impl ContinuousScheduler {
             tracing::warn!(dropped = n, "state snapshot of a step run ahead dropped");
         }
         n
+    }
+
+    /// CP-46 ON-1: a new request restores `restored`. The other live snapshots of the request that
+    /// saved it (prompt snapshot, think point, last answer save) lie behind or beside the restore
+    /// point of the same chat: demote them so they are evicted first. No effect when off.
+    pub(super) fn answer_snap_on_restore(&mut self, restored: Option<u64>) {
+        if self.answer_snap_every == 0 {
+            return;
+        }
+        let (Some(h), Some(hc)) = (restored, self.hybrid_cache.as_mut()) else {
+            return;
+        };
+        for s in self.answer_owners.take_siblings(h) {
+            let demoted = hc.demote_unused_endpoint(s);
+            tracing::debug!(
+                target: "onecat_engine::answer_snapshot",
+                hash = s,
+                demoted,
+                "earlier snapshot of a continued chat"
+            );
+        }
+    }
+
+    /// Records a committed live snapshot of `seq_id` (`answer`: an answer save and how it chains).
+    pub(super) fn answer_snap_record(
+        &mut self,
+        seq_id: u64,
+        hash: u64,
+        answer: Option<AnswerParent>,
+    ) {
+        if self.answer_snap_every == 0 {
+            return;
+        }
+        if let Some(AnswerParent::Demote(ph)) = answer {
+            self.answer_owners.forget(ph);
+        }
+        self.answer_owners.record(seq_id, hash);
     }
 
     /// Snapshot interval in tokens, `0` = off.
@@ -286,12 +427,12 @@ impl ContinuousScheduler {
                 hash,
                 CheckpointTier::Endpoint,
             ));
-            tracing::debug!(
-                target: "onecat_engine::answer_snapshot",
+            // CP-46 ON-5: same form as `W16 snapshot save planned`; restores log `W16 snapshot restore`.
+            tracing::info!(
                 seq_id,
-                end_len,
-                dst_prefix_slot,
-                "planned answer snapshot"
+                rows = end_len,
+                slot = dst_prefix_slot,
+                "W25 answer snapshot save planned"
             );
         }
     }
