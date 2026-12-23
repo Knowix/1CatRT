@@ -956,6 +956,7 @@ impl ContinuousScheduler {
             }
         }
 
+        self.multi_round_done(b, k, drafts, stats.mtp_draft_accepted); // CP-89 P-2 spec_multi.rs
         self.free_finished_seqs(&finished_ids);
         if tracing::enabled!(target: "onecat_engine::step_batch", tracing::Level::DEBUG) {
             tracing::debug!(
@@ -1147,6 +1148,7 @@ impl ContinuousScheduler {
             }
         }
 
+        self.multi_round_done(b, k, drafts, stats.mtp_draft_accepted); // CP-89 P-2 spec_multi.rs
         self.free_finished_seqs(&finished_ids);
         if tracing::enabled!(target: "onecat_engine::step_batch", tracing::Level::DEBUG) {
             tracing::debug!(

@@ -24,7 +24,7 @@
 use anyhow::{Result, bail, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::blocks::step_io_ragged::balanced_rows;
 use crate::{GraphCaptureDims, MtpRoundInput, StepInput, ragged_verify_graph_key};
@@ -64,6 +64,23 @@ fn round_ms(b: usize, rows: usize) -> Option<f32> {
         _ => return None,
     };
     t.get(rows).copied().filter(|&ms| ms > 0.0)
+}
+
+/// Plain decode step ms of `b` writers. MEASURED H3M (CP-87, pin18): 2 writers 24.4, 3 writers 28.6.
+const PLAIN_MS: [f32; 4] = [0.0, 0.0, 24.4, 28.6];
+/// Ms per verify row past the tables (their own slope).
+const ROW_MS_PAST: f32 = 4.175;
+
+/// CP-89 P-2 (the scheduler's floor, onecat-engine scheduler/spec_multi.rs): tokens per ms of a shared round of `b`
+/// chats that verified `rows` rows and accepted `accepted` drafts in all, over the plain step's of `b` writers, by
+/// the tables above (1.0 = the round paid as much as `1 + accepted / b` plain steps would have). Rows past the
+/// tables (a round that left the per-chat path verifies K + 1 rows per chat) cost `ROW_MS_PAST` each. `None` for
+/// other chat counts.
+pub fn round_pay(b: usize, rows: usize, accepted: usize) -> Option<f32> {
+    let plain = PLAIN_MS.get(b).copied().filter(|&ms| ms > 0.0)?;
+    let last = MULTI_MAX_ROWS.min(rows).max(b + 1);
+    let ms = round_ms(b, last)? + ROW_MS_PAST * rows.saturating_sub(last) as f32;
+    Some(((b + accepted) as f32 / ms) / (b as f32 / plain))
 }
 
 /// Expected accepted drafts of a chat verifying `w` drafts with drafter probabilities `conf` (its own `k`).
@@ -223,15 +240,33 @@ pub enum CutRows {
     PerChat(Vec<usize>),
 }
 
-/// Sets a sync's ctx-commit layout from its round's cut (none: `k1` rows per chat).
-pub fn apply_cut(commit: &mut SpecCommit, cut: Option<CutRows>) {
+/// Sets a sync's ctx-commit layout from its round's cut (none: `k1` rows per chat). CP-89 P-1: a per-chat layout
+/// of another round size, or one with a chat of 0 or more than `k1` rows, stops the sync (it would commit rows of
+/// the wrong chat to the drafter context); every rank sees the same round and sync, so every rank stops.
+pub fn apply_cut(commit: &mut SpecCommit, cut: Option<CutRows>) -> Result<()> {
     commit.row_stride = commit.k1;
     commit.chat_rows.clear();
     match cut {
-        Some(CutRows::Stride(w1)) => commit.row_stride = w1,
-        Some(CutRows::PerChat(rows)) if rows.len() == commit.phys.len() => commit.chat_rows = rows,
-        _ => {}
+        Some(CutRows::Stride(w1)) => {
+            ensure!(
+                (1..=commit.k1).contains(&w1),
+                "spec sync: row stride {w1} of a cut round with K + 1 = {}",
+                commit.k1
+            );
+            commit.row_stride = w1;
+        }
+        Some(CutRows::PerChat(rows)) => {
+            ensure!(
+                rows.len() == commit.phys.len() && rows.iter().all(|r| (1..=commit.k1).contains(r)),
+                "spec sync: per-chat rows {rows:?} of another round ({} chats, K + 1 = {})",
+                commit.phys.len(),
+                commit.k1
+            );
+            commit.chat_rows = rows;
+        }
+        None => {}
     }
+    Ok(())
 }
 
 /// Width encoding of a ragged verify capture in `ModelRunner::set_mtp_capture_width`: `RAGGED_CAPTURE_WIDTH_BASE +
@@ -250,6 +285,9 @@ pub struct WidthStats {
     pub rows_hist: [u64; MULTI_MAX_ROWS + 1],
     /// `chat_hist[w]`: chats that verified `w` drafts.
     pub chat_hist: [u64; MAX_ROUND_K + 1],
+    /// CP-89 P-1: greedy rounds of 2..=3 chats that left the per-chat path with the switch on (they verified
+    /// K + 1 rows per chat on the full-K graph). 0 in a healthy load.
+    pub fallback: u64,
 }
 
 impl WidthStats {
@@ -262,12 +300,12 @@ impl WidthStats {
     }
 
     pub fn summary(&self) -> String {
-        if self.rounds == 0 {
+        if self.rounds == 0 && self.fallback == 0 {
             return String::new();
         }
         format!(
-            " widths_rounds={} widths_rows={:?} widths_chat={:?}",
-            self.rounds, self.rows_hist, self.chat_hist
+            " widths_rounds={} widths_rows={:?} widths_chat={:?} widths_fallback={}",
+            self.rounds, self.rows_hist, self.chat_hist, self.fallback
         )
     }
 }
@@ -402,17 +440,35 @@ impl DeepseekV41Rank {
         let b = round.num_seqs.max(0) as usize;
         let k = round.mtp_steps.max(0) as usize;
         let on = self.spec.as_ref().is_some_and(|s| s.multi.widths);
-        if !on
-            || !(2..=MULTI_MAX_WRITERS).contains(&b)
-            || bucket != b
-            || round.materialize_logits
-            || conf.len() != b * k
-            || drafts.len() != b * k
-        {
+        if !on || !(2..=MULTI_MAX_WRITERS).contains(&b) || round.materialize_logits {
             return Ok(None);
         }
         let has = |rows| graph_cache.has(tier_key(tier, ragged_verify_graph_key(bucket, rows)));
-        let Some(ws) = chat_widths(conf, b, k, has) else {
+        let ws = if bucket == b && conf.len() == b * k && drafts.len() == b * k {
+            chat_widths(conf, b, k, has)
+        } else {
+            None
+        };
+        let Some(ws) = ws else {
+            // CP-89 P-1: not silent. The round goes on to the common-width path, where no narrow graph of 2+ chats
+            // exists with this switch: it verifies K + 1 rows per chat.
+            let rank0 = self.rank == 0;
+            let n = self.spec_mut()?.graphs.as_mut().map_or(0, |g| {
+                g.widths.fallback += 1;
+                g.widths.fallback
+            });
+            if rank0 && (n == 1 || n.is_multiple_of(256)) {
+                warn!(
+                    chats = b,
+                    bucket,
+                    k,
+                    probabilities = conf.len(),
+                    tier = ?tier,
+                    count = n,
+                    "DSV41 spec widths: round left the per-chat path (no per-chat verify graph fits); it verifies \
+                     K + 1 rows per chat"
+                );
+            }
             return Ok(None);
         };
         let rows_per_chat: Vec<usize> = ws.iter().map(|w| w + 1).collect();

@@ -261,15 +261,42 @@ fn cut_sets_the_sync_layout() {
         row_stride: 9,
         chat_rows: vec![9],
     };
-    apply_cut(&mut c, None);
+    apply_cut(&mut c, None).unwrap();
     assert_eq!((c.row_stride, c.chat_rows.clone()), (5, vec![]));
-    apply_cut(&mut c, Some(CutRows::Stride(3)));
+    apply_cut(&mut c, Some(CutRows::Stride(3))).unwrap();
     assert_eq!((c.row_stride, c.chat_rows.clone()), (3, vec![]));
-    apply_cut(&mut c, Some(CutRows::PerChat(vec![1, 4])));
+    apply_cut(&mut c, Some(CutRows::PerChat(vec![1, 4]))).unwrap();
     assert_eq!((c.row_stride, c.chat_rows.clone()), (5, vec![1, 4]));
-    // A layout of another round size is ignored (uniform K + 1 rows).
-    apply_cut(&mut c, Some(CutRows::PerChat(vec![1, 4, 2])));
-    assert_eq!((c.row_stride, c.chat_rows.clone()), (5, vec![]));
+    // CP-89 P-1: a layout of another round size, or with an impossible row count, stops the sync.
+    let e = apply_cut(&mut c, Some(CutRows::PerChat(vec![1, 4, 2]))).unwrap_err();
+    assert!(e.to_string().contains("of another round"), "{e}");
+    assert!(apply_cut(&mut c, Some(CutRows::PerChat(vec![0, 4]))).is_err());
+    assert!(apply_cut(&mut c, Some(CutRows::PerChat(vec![6, 4]))).is_err());
+    assert!(apply_cut(&mut c, Some(CutRows::Stride(0))).is_err());
+    assert!(apply_cut(&mut c, Some(CutRows::Stride(6))).is_err());
+}
+
+#[test]
+fn round_pay_is_the_table_s_rate_over_the_plain_step_s() {
+    // CP-89 P-2: 3 chats, 8 rows, 5 drafts right: 8 tokens in 54.6 ms against 3 in 28.6 ms.
+    let p = round_pay(3, 8, 5).unwrap();
+    assert!((p - (8.0 / 54.6) / (3.0 / 28.6)).abs() < 1e-6, "{p}");
+    // Break-even needs more right drafts the wider the round is.
+    assert!(round_pay(3, 4, 0).unwrap() < 1.0 && round_pay(3, 4, 1).unwrap() > 1.0);
+    assert!(round_pay(3, 8, 2).unwrap() < 1.0 && round_pay(3, 8, 3).unwrap() > 1.0);
+    assert!(round_pay(2, 3, 0).unwrap() < 1.0 && round_pay(2, 3, 1).unwrap() > 1.0);
+    assert!(round_pay(2, 8, 2).unwrap() < 1.0 && round_pay(2, 8, 3).unwrap() > 1.0);
+    // Past the tables (a round that left the per-chat path): 15 rows of 3 chats cost 7 more rows.
+    let wide = round_pay(3, 15, 0).unwrap();
+    assert!(
+        (wide - (3.0 / (54.6 + 7.0 * 4.175)) / (3.0 / 28.6)).abs() < 1e-6,
+        "{wide}"
+    );
+    assert!(
+        round_pay(3, 3, 0).is_some()
+            && round_pay(1, 2, 1).is_none()
+            && round_pay(4, 8, 1).is_none()
+    );
 }
 
 #[test]
@@ -359,4 +386,11 @@ fn stats_count_rows_and_chat_widths() {
     assert_eq!((s.rows_hist[8], s.rows_hist[4]), (1, 1));
     assert_eq!(&s.chat_hist[..4], &[1, 2, 1, 1]);
     assert!(s.summary().contains("widths_rounds=2"));
+    assert!(s.summary().contains("widths_fallback=0"));
+    // CP-89 P-1: fall-backs show even when no per-chat round ran.
+    let f = WidthStats {
+        fallback: 3,
+        ..WidthStats::default()
+    };
+    assert!(f.summary().contains("widths_rounds=0") && f.summary().contains("widths_fallback=3"));
 }
