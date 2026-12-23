@@ -159,6 +159,8 @@ pub struct SpecCommit {
     pub k1: usize,
     /// Verify rows per sequence: `k1`, or `w + 1` after a cut round of 2+ chats (W30 spec_multi.rs).
     pub row_stride: usize,
+    /// W30 B1 (spec_widths.rs): each chat's own verify rows after a per-chat-widths round; empty = `row_stride`.
+    pub chat_rows: Vec<usize>,
 }
 
 impl SpecSlots {
@@ -333,6 +335,7 @@ impl SpecSlots {
             base_pos: p.base_pos,
             k1: p.k1,
             row_stride: p.k1,
+            chat_rows: Vec::new(),
         }))
     }
 
@@ -441,7 +444,7 @@ pub struct Dsv41Spec {
     /// W30 `ONECAT_DSV41_SPEC_MULTI` (spec_multi.rs); `writers` 1 = off (default).
     pub multi: SpecMulti,
     /// Verify rows per sequence of the last graph round when it cut 2+ chats (taken by its sync).
-    pub(super) cut_w1: Option<usize>,
+    pub(super) cut_w1: Option<super::spec_widths::CutRows>,
 }
 
 impl Dsv41Spec {
@@ -753,7 +756,7 @@ impl DeepseekV41Rank {
         let Some(mut commit) = s.sync(sync)? else {
             return Ok(());
         };
-        commit.row_stride = cut_w1.unwrap_or(commit.k1);
+        super::spec_widths::apply_cut(&mut commit, cut_w1);
         self.commit_verify_accept(&commit.phys, &commit.accept_idx, commit.k1 as i32, stream)?;
         if self.spec_graph_sync(graph_cache, &commit, stream)? {
             return Ok(());

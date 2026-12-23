@@ -15,6 +15,8 @@ pub struct SpecSolo {
     pub max_kv: usize,
     /// W30 `ONECAT_DSV41_SPEC_MULTI`: up to this many writing chats draft in one round (1 = off: one chat only).
     pub multi: usize,
+    /// W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS`: shared rounds verify per-chat widths on ragged verify graphs.
+    pub widths: bool,
 }
 
 impl SpecSolo {
@@ -27,17 +29,29 @@ impl SpecSolo {
     }
 
     /// Whether the engine captures verify width `w` of MTP bucket `bucket`: always when W30 is off; with it, for
-    /// 2+ chats only the full `max_k` (the round's graph set needs it) and widths of at most 8 rows.
+    /// 2+ chats only the full `max_k` (the round's graph set needs it) and widths of at most 8 rows; with per-chat
+    /// widths (B1) only `max_k` (the ragged graphs of `ragged_verify_rows` replace the narrower ones).
     pub fn keeps_verify_width(
         solo: Option<SpecSolo>,
         bucket: usize,
         w: usize,
         max_k: usize,
     ) -> bool {
+        let widths = solo.is_some_and(|s| s.widths);
         Self::multi_of(solo) < 2
             || bucket < 2
             || w == max_k
-            || bucket * (w + 1) <= Self::MULTI_MAX_ROWS
+            || (!widths && bucket * (w + 1) <= Self::MULTI_MAX_ROWS)
+    }
+
+    /// W30 B1: total verify rows of the ragged verify graphs the engine captures for MTP bucket `bucket` (each at
+    /// every verify length, keyed `ragged_verify_graph_key`): `bucket + 1 ..= 8` rows for buckets of 2 or 3 chats
+    /// (at most `max_k + 1` rows per chat), none when off.
+    pub fn ragged_verify_rows(solo: Option<SpecSolo>, bucket: usize, max_k: usize) -> Vec<usize> {
+        if !solo.is_some_and(|s| s.widths) || !(2..=Self::multi_of(solo).min(3)).contains(&bucket) {
+            return Vec::new();
+        }
+        (bucket + 1..=Self::MULTI_MAX_ROWS.min(bucket * (max_k + 1))).collect()
     }
 
     /// Draft rows per round: one with solo drafting (the engine captures spec graphs for bucket 1 only), `multi`

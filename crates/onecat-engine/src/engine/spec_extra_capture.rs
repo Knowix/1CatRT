@@ -13,8 +13,8 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Result, anyhow, bail};
 use onecat_models::{
-    LONG_VERIFY_MAX_TIERS, MTP_VERIFY_GRAPH_BASE, ModelRunner, long_verify_graph_key,
-    spec_graph_key,
+    LONG_VERIFY_MAX_TIERS, MTP_VERIFY_GRAPH_BASE, ModelRunner, RAGGED_CAPTURE_WIDTH_BASE,
+    long_verify_graph_key, ragged_verify_graph_key, spec_graph_key,
 };
 use onecat_ops::{GraphCache, OnecatStream, stream_sync};
 
@@ -88,7 +88,8 @@ pub(super) fn capture_extra_verify_widths(
         )
         .map_err(|e| anyhow!("extra verify graph B={bucket} w={w} (max K {max_k}): {e}"))?;
     }
-    for (t, len, w) in long_verify_captures(&runner.spec_long_verify_kv_lens(), max_k, &widths) {
+    let long_lens = runner.spec_long_verify_kv_lens();
+    for (t, len, w) in long_verify_captures(&long_lens, max_k, &widths) {
         let key = long_verify_graph_key(t, spec_graph_key(MTP_VERIFY_GRAPH_BASE, bucket, w, max_k));
         capture_verify(
             ctx,
@@ -106,6 +107,48 @@ pub(super) fn capture_extra_verify_widths(
                 "long verify graph B={bucket} w={w} (max K {max_k}) at kv {len} (tier {t}): {e}"
             )
         })?;
+    }
+    capture_ragged_verify(ctx, runner, graph_cache, bucket, max_k, &long_lens, stream)
+}
+
+/// W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS`: the ragged verify graphs of `bucket` (`SpecSolo::ragged_verify_rows`, none
+/// when off), at the runner's own length and then at each long length, keyed `ragged_verify_graph_key` (and its long
+/// twin). Any failure stops the start, on every rank.
+fn capture_ragged_verify(
+    ctx: &RankCtx,
+    runner: &mut dyn ModelRunner,
+    graph_cache: &GraphCache,
+    bucket: usize,
+    max_k: usize,
+    long_lens: &[i32],
+    stream: OnecatStream,
+) -> Result<()> {
+    let rows = onecat_models::SpecSolo::ragged_verify_rows(runner.spec_solo(), bucket, max_k);
+    let tiers = std::iter::once(None).chain(
+        long_lens
+            .iter()
+            .take(LONG_VERIFY_MAX_TIERS)
+            .enumerate()
+            .map(|(t, &len)| Some((t, len))),
+    );
+    for tier in tiers {
+        for &r in &rows {
+            let key = ragged_verify_graph_key(bucket, r);
+            let key = tier.map_or(key, |(t, _)| long_verify_graph_key(t, key));
+            let w = RAGGED_CAPTURE_WIDTH_BASE + r;
+            capture_verify(
+                ctx,
+                runner,
+                graph_cache,
+                bucket,
+                w,
+                max_k,
+                key,
+                tier.map(|(_, len)| len),
+                stream,
+            )
+            .map_err(|e| anyhow!("ragged verify graph B={bucket} rows={r} (tier {tier:?}): {e}"))?;
+        }
     }
     Ok(())
 }

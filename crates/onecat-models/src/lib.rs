@@ -46,7 +46,8 @@ pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 pub use spec_graph_keys::{
-    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, spec_graph_key,
+    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, RAGGED_CAPTURE_WIDTH_BASE,
+    ragged_verify_graph_key, spec_graph_key,
 };
 pub use spec_solo::SpecSolo;
 

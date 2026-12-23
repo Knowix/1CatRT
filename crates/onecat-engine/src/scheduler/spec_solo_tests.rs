@@ -83,6 +83,7 @@ pub(super) fn lean(max_kv: usize) -> Option<SpecSolo> {
         lean: true,
         max_kv,
         multi: 1,
+        widths: false,
     })
 }
 

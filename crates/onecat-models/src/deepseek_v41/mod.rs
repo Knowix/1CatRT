@@ -72,6 +72,7 @@ mod spec_phase;
 mod spec_prefetch;
 pub mod spec_solo;
 mod spec_stats;
+pub mod spec_widths;
 mod spec_window;
 mod stage_graph;
 mod topk_dump; // W24 diagnostic: indexer top-512 per decode step, off unless ONECAT_DSV41_TOPK_DUMP_DIR
