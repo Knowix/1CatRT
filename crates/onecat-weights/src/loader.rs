@@ -19,9 +19,10 @@ use onecat_ops::{
 use tracing::info;
 
 use crate::format::{ONECW_FLAG_REPLICATED_OMITTED, OnecwHeader, OnecwManifest};
+use crate::loader_host::{HostTensor, read_chunk};
 use crate::loader_io::{
-    advise_dontneed, advise_sequential, infer_wna16_group_sizes, pread_parallel,
-    repack_nvfp4_in_arena, repack_wna16_in_arena, should_evict_page_cache,
+    advise_dontneed, advise_sequential, infer_wna16_group_sizes, repack_nvfp4_in_arena,
+    repack_wna16_in_arena, should_evict_page_cache,
 };
 use crate::onecw_writer::OnecwFile;
 
@@ -85,6 +86,8 @@ impl Default for LoadOptions {
 /// Owns the single contiguous 256B-aligned VRAM Weight Arena for one GPU rank.
 pub struct WeightArena {
     arena: DeviceBuffer,
+    /// Tensor kept in host-mapped memory (`loader_host.rs`); `get` returns its mapped pointer.
+    host: Option<HostTensor>,
     pack_dir: PathBuf,
     pub header: OnecwHeader,
     pub manifest: OnecwManifest,
@@ -144,7 +147,7 @@ impl WeightArena {
         let path = Self::rank_file_path(pack_dir, rank);
 
         let t_hdr = Instant::now();
-        let (file, header, manifest) = OnecwFile::read_metadata(&path)?;
+        let (file, header, mut manifest) = OnecwFile::read_metadata(&path)?;
         if header.rank as usize != rank {
             bail!(
                 "{} has header.rank={}, expected rank={rank}",
@@ -161,6 +164,7 @@ impl WeightArena {
         }
         let header_s = t_hdr.elapsed().as_secs_f64();
 
+        let host = HostTensor::from_env(&mut manifest)?;
         let arena_bytes = manifest.arena_bytes as usize;
         let arena = sess.alloc_buffer(arena_bytes).with_context(|| {
             format!(
@@ -203,12 +207,12 @@ impl WeightArena {
 
             let mut done = 0usize;
             while done < file_data_bytes {
-                let this_len = (file_data_bytes - done).min(chunk_bytes);
+                let want = (file_data_bytes - done).min(chunk_bytes);
                 let file_off = header.data_offset + done as u64;
-                let (slot_idx, host_ptr) = ring.acquire()?;
-
-                // Balanced pread directly into the acquired pinned host buffer.
-                pread_parallel(&file, host_ptr, file_off, this_len, n_threads)?;
+                let at = arena_dst_base_offset + done;
+                // Balanced pread into a pinned ring slot, or into the host tensor.
+                let (this_len, slot) =
+                    read_chunk(&file, &ring, host.as_ref(), at, file_off, want, n_threads)?;
 
                 if low_ram_evict {
                     // Low-RAM host/container (<32 GiB): drop each chunk immediately to avoid OOM pressure.
@@ -225,8 +229,10 @@ impl WeightArena {
                     );
                 }
 
-                let dst_dev = DeviceMutPtr::from_buf_offset(&arena, arena_dst_base_offset + done);
-                ops_mem::pinned_ring_submit_h2d(&ring, slot_idx, dst_dev, this_len, copy_stream)?;
+                if let Some((slot, o)) = slot {
+                    let dst = DeviceMutPtr::from_buf_offset(&arena, o);
+                    ops_mem::pinned_ring_submit_h2d(&ring, slot, dst, this_len, copy_stream)?;
+                }
                 done += this_len;
             }
             ring.sync_all()?;
@@ -274,7 +280,7 @@ impl WeightArena {
 
         // 3. Build tensor lookup table
         let mut tensors = HashMap::with_capacity(manifest.tensors.len());
-        for tm in &manifest.tensors {
+        for tm in manifest.tensors.iter().chain(host.iter().map(|h| &h.meta)) {
             let lt = LoadedTensor {
                 name: tm.name.clone(),
                 offset: tm.offset,
@@ -338,11 +344,13 @@ impl WeightArena {
                 "{:.2}",
                 timings.file_bytes_read.saturating_sub(actual_evict_bytes) as f64 / 1e9
             ),
+            host_mib = host.as_ref().map_or(0, |h| h.mem.len() >> 20),
             "loaded .1cw weight arena"
         );
 
         Ok(Self {
             arena,
+            host,
             pack_dir: pack_dir.to_path_buf(),
             header,
             manifest,
@@ -360,14 +368,19 @@ impl WeightArena {
             .tensors
             .get(name)
             .ok_or_else(|| anyhow::anyhow!("missing tensor '{name}' in .1cw WeightArena"))?;
-        let ptr = self.arena.offset_ptr(meta.offset as usize);
-        Ok((meta, ptr))
+        Ok((meta, self.ptr_of(meta)))
+    }
+
+    /// VRAM pointer, or the mapped pointer of the tensor kept in host memory.
+    fn ptr_of(&self, meta: &LoadedTensor) -> *const c_void {
+        match &self.host {
+            Some(h) if h.meta.name == meta.name => h.mem.dev_ptr().cast(),
+            _ => self.arena.offset_ptr(meta.offset as usize),
+        }
     }
 
     pub fn get_opt(&self, name: &str) -> Option<(&LoadedTensor, *const c_void)> {
-        self.tensors
-            .get(name)
-            .map(|meta| (meta, self.arena.offset_ptr(meta.offset as usize)))
+        self.tensors.get(name).map(|meta| (meta, self.ptr_of(meta)))
     }
 
     pub fn has(&self, name: &str) -> bool {
