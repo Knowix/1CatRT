@@ -3,6 +3,7 @@
 
 pub mod ffi;
 pub mod os;
+pub mod vmm;
 
 use std::ffi::{CStr, CString, c_void};
 use std::ptr;
@@ -13,20 +14,21 @@ pub use ffi::{
     OnecatCommMoeRouteSumRmsNormDesc, OnecatCommRmsNormDesc, OnecatCommWideResDesc,
     OnecatConcat5WayDesc, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc, OnecatDcpPagedLseDesc,
     OnecatDcpSlotMapDesc, OnecatDcpTokenSparseMqaDesc, OnecatDecodeRingAdvanceDesc,
-    OnecatDenseLinearExDesc, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc, OnecatDeviceInfo,
-    OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc, OnecatGdnStepDesc,
+    OnecatDenseLinearExDesc, OnecatDequantExl3Desc, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc,
+    OnecatDeviceInfo, OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc, OnecatGdnStepDesc,
     OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
-    OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
+    OnecatGemmFp8M8xDesc, OnecatGemmFp16Desc, OnecatGemmFp16HmmaDesc, OnecatGemmFp16M8PackedDesc,
     OnecatGemmFp16MultiDesc, OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc,
     OnecatGemmWna16Desc, OnecatGgmlType, OnecatHc1HopDesc, OnecatHcCollapseExpandDesc,
     OnecatHcCombineDesc, OnecatHcMixesDesc, OnecatHcNormDesc, OnecatHcPack1HopDesc,
     OnecatHcPeerReduceDesc, OnecatHcPeerUpMixDesc, OnecatHcTransitionDesc,
-    OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatLayerNormDesc, OnecatLmHeadQpnDesc,
-    OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc, OnecatLoraBgmvDesc,
-    OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc, OnecatMlaIndexInt8Desc,
-    OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc, OnecatMlaRingCommitDesc,
-    OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc, OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc,
-    OnecatMoeActivation, OnecatMoeDenseDesc, OnecatMoeDenseSoftcapDesc, OnecatMoeFusedDesc,
+    OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatKvQuantEmulDesc, OnecatLayerNormDesc,
+    OnecatLmHeadQpnDesc, OnecatLocalTopkDesc, OnecatLogitSoftcapDesc, OnecatLoopControllerDesc,
+    OnecatLoraBgmvDesc, OnecatMlaAttnDesc, OnecatMlaDcpCombineDesc, OnecatMlaDcpInt8AttnDesc,
+    OnecatMlaIndexInt8Desc, OnecatMlaIndexPartialDesc, OnecatMlaIndexerDesc, OnecatMlaPrepDesc,
+    OnecatMlaRingCommitDesc, OnecatMlaRingPrepDesc, OnecatMlaTopkCausalDesc,
+    OnecatMlaTopkLocalDesc, OnecatMlaTopkMergeDesc, OnecatMoeActivation, OnecatMoeDenseDesc,
+    OnecatMoeDenseSoftcapDesc, OnecatMoeExl3Desc, OnecatMoeExl3GemvDesc, OnecatMoeFusedDesc,
     OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4LatentDesc,
     OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
     OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc,
@@ -284,6 +286,66 @@ pub struct DeviceBuffer {
     sess_raw: ffi::OnecatSession,
     ptr: *mut c_void,
     nbytes: usize,
+    device_id: i32,
+    /// Set for a part of another allocation (`carve`): the memory is freed with the last holder of it.
+    parent: Option<std::sync::Arc<DeviceBuffer>>,
+    /// Set for a view of a virtual range (`vmm_view`, `vmm::SubAlloc`): the range's owner maps and frees the
+    /// memory (a sub-allocation gives its bytes back to its `SubAlloc` on drop).
+    vmm: Option<vmm::VmmHold>,
+}
+
+/// Bytes currently held by live `DeviceBuffer`s, per CUDA device (diagnostics only: lets a
+/// VRAM trace split `cudaMemGetInfo` usage into "requested by us" and "everything else"
+/// (CUDA context, cuBLAS handles, allocation rounding, foreign allocators)).
+static LIVE_DEVICE_BUFFER_BYTES: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// Highest value of `LIVE_DEVICE_BUFFER_BYTES` since the last `reset_peak_device_buffer_bytes`: shows
+/// buffers that live inside one step only, which a sample between two steps cannot see.
+static PEAK_DEVICE_BUFFER_BYTES: [std::sync::atomic::AtomicU64; 16] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+fn bytes_slot(
+    table: &'static [std::sync::atomic::AtomicU64; 16],
+    device_id: i32,
+) -> Option<&'static std::sync::atomic::AtomicU64> {
+    usize::try_from(device_id).ok().and_then(|d| table.get(d))
+}
+
+fn live_bytes_slot(device_id: i32) -> Option<&'static std::sync::atomic::AtomicU64> {
+    bytes_slot(&LIVE_DEVICE_BUFFER_BYTES, device_id)
+}
+
+fn note_device_buffer_alloc(device_id: i32, nbytes: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(live) = live_bytes_slot(device_id) else {
+        return;
+    };
+    let now = live.fetch_add(nbytes, Relaxed) + nbytes;
+    if let Some(peak) = bytes_slot(&PEAK_DEVICE_BUFFER_BYTES, device_id) {
+        peak.fetch_max(now, Relaxed);
+    }
+}
+
+/// Highest sum of live `DeviceBuffer` sizes on `device_id` since the last reset (requested bytes).
+pub fn peak_device_buffer_bytes(device_id: i32) -> u64 {
+    bytes_slot(&PEAK_DEVICE_BUFFER_BYTES, device_id)
+        .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Starts a new peak at what is live now.
+pub fn reset_peak_device_buffer_bytes(device_id: i32) {
+    if let Some(peak) = bytes_slot(&PEAK_DEVICE_BUFFER_BYTES, device_id) {
+        peak.store(
+            live_device_buffer_bytes(device_id),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+/// Sum of the sizes of all live `DeviceBuffer`s on `device_id` (requested bytes, not rounded).
+pub fn live_device_buffer_bytes(device_id: i32) -> u64 {
+    live_bytes_slot(device_id).map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 unsafe impl Send for DeviceBuffer {}
@@ -300,14 +362,56 @@ impl DeviceBuffer {
                 sess_raw: sess.raw(),
                 ptr: ptr::null_mut(),
                 nbytes: 0,
+                device_id: -1,
+                parent: None,
+                vmm: None,
             });
+        }
+        // `vmm::with_alloc_redirect` (W29 drafter loan, off unless a caller sets it on this thread).
+        if let Some(buf) = vmm::redirect_alloc(sess, nbytes)? {
+            return Ok(buf);
         }
         let mut ptr: *mut c_void = ptr::null_mut();
         check(unsafe { ffi::onecat_vram_alloc(sess.raw(), nbytes, &mut ptr) })?;
+        let device_id = sess.device_id();
+        note_device_buffer_alloc(device_id, nbytes as u64);
         Ok(Self {
             sess_raw: sess.raw(),
             ptr,
             nbytes,
+            device_id,
+            parent: None,
+            vmm: None,
+        })
+    }
+
+    /// `nbytes` of `parent` from `offset` on, used like a buffer of its own. It keeps `parent` alive, frees
+    /// nothing itself, and is not counted in the live bytes (`parent` is, as a whole).
+    pub fn carve(
+        parent: &std::sync::Arc<DeviceBuffer>,
+        offset: usize,
+        nbytes: usize,
+    ) -> Result<Self> {
+        if offset
+            .checked_add(nbytes)
+            .is_none_or(|end| end > parent.nbytes)
+        {
+            return Err(OnecatError::InvalidArg(format!(
+                "carve: {nbytes} bytes at {offset} exceed a DeviceBuffer of {}",
+                parent.nbytes
+            )));
+        }
+        let ptr = match nbytes {
+            0 => ptr::null_mut(),
+            _ => parent.offset_mut_ptr(offset),
+        };
+        Ok(Self {
+            sess_raw: parent.sess_raw,
+            ptr,
+            nbytes,
+            device_id: parent.device_id,
+            parent: Some(std::sync::Arc::clone(parent)),
+            vmm: None,
         })
     }
 
@@ -393,9 +497,12 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if !self.ptr.is_null() {
+        if !self.ptr.is_null() && self.parent.is_none() && self.vmm.is_none() {
             unsafe { ffi::onecat_vram_free(self.sess_raw, self.ptr) };
             self.ptr = ptr::null_mut();
+            if let Some(a) = live_bytes_slot(self.device_id) {
+                a.fetch_sub(self.nbytes as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 }
@@ -933,6 +1040,39 @@ impl Comm {
     #[inline]
     pub fn has_nvlink_p2p(&self) -> bool {
         unsafe { ffi::onecat_comm_has_nvlink_p2p(self.raw) }
+    }
+
+    /// Switch-aware pair-first TP4 all_gather / all_to_all status:
+    /// `(mode, position, aborted)`; mode 0 = off (flat path), 1 = cross hop via
+    /// pinned host RAM, 2 = cross hop via direct cross-switch P2P.
+    pub fn hier_gather_status(&self) -> Result<(i32, i32, bool)> {
+        let (mut mode, mut pos, mut aborted) = (0i32, -1i32, 0u32);
+        check(unsafe {
+            ffi::onecat_comm_hier_gather_status(self.raw, &mut mode, &mut pos, &mut aborted)
+        })?;
+        Ok((mode, pos, aborted != 0))
+    }
+
+    /// Pipelined pair-first TP4 prefill collectives status:
+    /// `(mode, piece_bytes, aborted)`; mode 0 = off (flat path), 1 = host (all
+    /// hops via pinned host RAM), 2 = pair (in-pair P2P push, cross via host RAM).
+    pub fn prefill_comm_status(&self) -> Result<(i32, i32, bool)> {
+        let (mut mode, mut piece, mut aborted) = (0i32, 0i32, 0u32);
+        check(unsafe {
+            ffi::onecat_comm_prefill_comm_status(self.raw, &mut mode, &mut piece, &mut aborted)
+        })?;
+        Ok((mode, piece, aborted != 0))
+    }
+
+    /// Switch-aware hierarchical TP4 AllReduce status:
+    /// `(mode, exact, position, aborted)`; mode 0 = off (flat path),
+    /// 1 = level 2 via pinned host RAM, 2 = level 2 via cross-switch P2P.
+    pub fn hier_status(&self) -> Result<(i32, bool, i32, bool)> {
+        let (mut mode, mut exact, mut pos, mut aborted) = (0i32, 0i32, -1i32, 0u32);
+        check(unsafe {
+            ffi::onecat_comm_hier_status(self.raw, &mut mode, &mut exact, &mut pos, &mut aborted)
+        })?;
+        Ok((mode, exact != 0, pos, aborted != 0))
     }
 
     /// # Safety

@@ -525,6 +525,38 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Marks every live restore point on `resident` (up to and including its last block) as just used, for a
+    /// request that waits for a row (W29 `ONECAT_PREFIX_PROTECT_WAITING`); returns the points marked.
+    pub fn touch_chain(&mut self, resident: &[u64], block_size: usize) -> usize {
+        if self.entries.is_empty() || block_size == 0 || resident.is_empty() {
+            return 0;
+        }
+        // Shallowest first, one tick each: among points of equal priority the deepest goes last, and the
+        // order does not depend on the hash map (one tick for all left the choice to its iteration order).
+        let mut on_chain: Vec<(usize, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.tier != CheckpointTier::Superseded
+                    && e.token_count != 0
+                    && e.token_count.is_multiple_of(block_size)
+            })
+            .map(|(&hash, e)| (e.token_count / block_size, hash))
+            .filter(|&(blk, hash)| blk <= resident.len() && resident[blk - 1] == hash)
+            .collect();
+        on_chain.sort_unstable();
+        let clock = self.aging_clock;
+        for &(_, hash) in &on_chain {
+            let t = self.next_tick();
+            if let Some(entry) = self.entries.get_mut(&hash) {
+                entry.lru_tick = t;
+                entry.cost_priority = clock
+                    + prefill_cost_units(entry.rebuild_tokens, entry.is_fork, entry.hit_count);
+            }
+        }
+        on_chain.len()
+    }
+
     /// Finds the longest prefix in `block_hashes` (contiguous resident KV hashes, e.g. from
     /// [`PagedKvPool::peek_prefix_hashes`]) that has a matching hybrid state checkpoint.
     pub fn lookup_longest_prefix(
