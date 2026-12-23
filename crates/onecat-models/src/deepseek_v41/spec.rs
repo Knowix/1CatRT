@@ -536,6 +536,7 @@ impl Dsv41Spec {
                 multi = multi.writers,
                 "DSV41 speculative decoding ON (greedy verify)"
             );
+            super::spec_widths::log_start(&multi);
         }
         Ok(Some(Self {
             cfg,

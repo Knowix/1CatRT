@@ -58,6 +58,10 @@ pub(crate) struct MultiGate {
     pay: [Option<f32>; 4],
     /// The round in flight is a probe (its ratio replaces `pay`).
     probing: bool,
+    /// W30 B1 TEST ONLY pin: the round in flight was opened under the pin (it does not feed `pay`).
+    pinned: bool,
+    /// W30 B1: the floor of `b` writers is closed (plain steps); its changes and probes are logged.
+    floor_closed: [bool; 4],
 }
 
 impl MultiGate {
@@ -98,6 +102,25 @@ impl MultiGate {
     /// CP-89 P-2: whether a shared round of `b` writers with per-chat widths runs; counts a plain step when not.
     pub(super) fn open_widths(&mut self, b: usize) -> bool {
         let pays = self.pay_of(b) >= WIDTHS_FLOOR;
+        // W30 B1: one line when the floor of `b` writers closes or opens again, and one per probe.
+        if let Some(closed) = self.floor_closed.get_mut(b)
+            && *closed == pays
+        {
+            *closed = !pays;
+            let pay = self.pay.get(b).copied().flatten().unwrap_or(WIDTHS_START);
+            if pays {
+                tracing::info!(
+                    writers = b,
+                    pay,
+                    "spec widths floor open: shared rounds again"
+                );
+            } else {
+                tracing::info!(writers = b, pay, "spec widths floor closed: plain steps");
+            }
+        }
+        if !pays && self.since >= MULTI_PROBE {
+            tracing::info!(writers = b, pay = self.pay_of(b), "spec widths floor probe");
+        }
         if pays || self.since >= MULTI_PROBE {
             self.since = 0;
             self.rounds += 1;
@@ -154,7 +177,24 @@ impl ContinuousScheduler {
         let ids: Vec<u64> = draft.iter().map(|&i| self.running[i].req.id).collect();
         // W30 B1 per-chat widths: no EWMA gate, the runner gives a weak chat width 0 (its EWMA is still kept).
         // CP-89 P-2: the floor back to plain steps.
-        if self.spec_solo.is_some_and(|s| s.widths) {
+        if let Some(solo) = self.spec_solo.filter(|s| s.widths) {
+            // W30 B1 TEST ONLY pin (`ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN=today:N`): the first N shared rounds are
+            // opened by today's EWMA gate, as a load without per-chat widths opens them (the runner gives them
+            // today's common width); they stay out of the floor's pay, so the floor starts afterwards as in a load
+            // without the pin.
+            let pin = u64::from(solo.widths_pin);
+            if self.multi_gate.rounds < pin {
+                let open = self.multi_gate.open(&ids);
+                self.multi_gate.pinned = open;
+                if open && self.multi_gate.rounds == pin {
+                    tracing::warn!(
+                        pin,
+                        gated = self.multi_gate.gated,
+                        "spec widths TEST PIN: last pinned shared round opened; the floor decides from the next one"
+                    );
+                }
+                return open;
+            }
             return self.multi_gate.open_widths(ids.len());
         }
         self.multi_gate.open(&ids)
@@ -163,6 +203,9 @@ impl ContinuousScheduler {
     /// CP-89 P-2: a committed round of 2+ chats with per-chat widths feeds the floor. `drafts` is the runner's
     /// `[b, k]` answer: a chat's drafts past its width are pads (negative), so its verify rows are its drafts + 1.
     pub(super) fn multi_round_done(&mut self, b: usize, k: usize, drafts: &[i32], accepted: usize) {
+        if std::mem::take(&mut self.multi_gate.pinned) {
+            return;
+        }
         if b < 2 || k == 0 || drafts.len() != b * k || !self.spec_solo.is_some_and(|s| s.widths) {
             return;
         }

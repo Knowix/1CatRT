@@ -61,7 +61,8 @@ fn switch_needs_and_refusals() {
         spec_multi_for(&d, lean, &WIN, true, 3, &on).unwrap(),
         SpecMulti {
             writers: 3,
-            widths: false
+            widths: false,
+            pin: 0,
         }
     );
     assert_eq!(
@@ -324,6 +325,7 @@ fn engine_side_helpers() {
             max_kv: 16_384,
             multi,
             widths: false,
+            widths_pin: 0,
         })
     };
     assert_eq!(crate::SpecSolo::draft_batch(None, 5), 5);

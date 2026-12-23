@@ -6,9 +6,16 @@
 //   `1`                  each chat of a shared round verifies its own number of drafts `w_i` in `0..=K`, chosen from
 //                        the drafter's probabilities so that the round gives the most expected tokens per ms, with
 //                        `b < sum(w_i + 1) <= 8` verify rows. A chat with `w_i = 0` verifies only its last token (one
-//                        row, as in a plain step); the others still draft. The scheduler then runs a shared round for
-//                        every 2..=MULTI greedy writers (no EWMA gate: a weak chat simply gets width 0).
+//                        row, as in a plain step); the others still draft. The scheduler runs a shared round for
+//                        2..=MULTI greedy writers while its floor says rounds pay (CP-89 P-2, scheduler/spec_multi.rs:
+//                        the EWMA of each round's tokens per ms over the plain step's, by the time tables below;
+//                        below 1.0 plain steps, one probe after 32 of them); the scheduler logs its changes and probes.
 //   anything else        the load stops.
+// `ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN` (TEST ONLY, needs the switch above): `today:N` runs the first N shared rounds
+//   as today's load would (today's EWMA gate, today's common width on the per-chat graph of the same rows), then
+//   frees them. One load can so compare the new graphs at equal widths with today's, then run per-chat widths.
+//   A warn line at start and at the end of the pin; the graph-rounds line gains widths_pin / widths_pinned.
+// A round that leaves the per-chat path is counted (widths_fallback=, CP-89 P-1) and warned about.
 //
 // How a round runs (spec_graph.rs calls `spec_widths_round` after the draft graph): the verify step holds chat `s` at
 // rows `q_start[s] .. q_start[s] + w_s + 1` (`build_verify_step_ragged`) and replays the verify graph captured for
@@ -21,7 +28,7 @@
 // Tokens: as any round, greedy verify. A row's last bits can differ from a plain step or another round size at a
 // near-tie (rule (c') of CP-20), as drafting does today.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 use tracing::{info, warn};
@@ -40,6 +47,10 @@ use super::types::{
 };
 
 pub const ENV_SPEC_MULTI_WIDTHS: &str = "ONECAT_DSV41_SPEC_MULTI_WIDTHS";
+/// TEST ONLY (W30 B1 card test, CP-89 section 8.3): pins the first shared rounds of a load to today's common width.
+pub const ENV_SPEC_MULTI_WIDTHS_PIN: &str = "ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN";
+/// Most rounds the test pin may cover.
+pub const WIDTHS_PIN_MAX: u32 = 100_000;
 
 /// `ONECAT_DSV41_SPEC_MULTI_WIDTHS`: unset / `0` / `off` = off, `1` = on.
 pub fn parse_spec_widths(v: Option<&str>) -> Result<bool> {
@@ -47,6 +58,56 @@ pub fn parse_spec_widths(v: Option<&str>) -> Result<bool> {
         None | Some("" | "0" | "off") => Ok(false),
         Some("1") => Ok(true),
         Some(x) => bail!("{ENV_SPEC_MULTI_WIDTHS}={x}: expected off or 1"),
+    }
+}
+
+/// TEST ONLY `ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN` (needs `ONECAT_DSV41_SPEC_MULTI_WIDTHS=1`; the load stops otherwise):
+///   unset / empty / `0` / `off`  off (0).
+///   `today:N`                    the first `N` (1..=100000, plain digits) greedy shared rounds of 2..=3 chats run as
+///                                today's common-width rounds would: the scheduler opens them by today's EWMA gate
+///                                (not the floor), and every chat verifies today's common width (the window's pick
+///                                among the widths today's load captures), on the per-chat graph of that row count.
+///                                After round `N` the load runs per-chat widths and the floor as without the pin.
+///   anything else                the load stops (no spaces, signs, leading zeros or other words).
+/// It lets one load compare per-chat graphs at equal widths with today's graphs (a saved run of the same requests),
+/// then run the free per-chat rounds. Loud: a warn line at start and at the end of the pin; never for daily use.
+pub fn parse_widths_pin(v: Option<&str>) -> Result<u32> {
+    let Some(v) = v else {
+        return Ok(0);
+    };
+    if matches!(v, "" | "0" | "off") {
+        return Ok(0);
+    }
+    v.strip_prefix("today:")
+        .filter(|n| {
+            (1..=6).contains(&n.len())
+                && n.bytes().all(|c| c.is_ascii_digit())
+                && !n.starts_with('0')
+        })
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| (1..=WIDTHS_PIN_MAX).contains(n))
+        .ok_or_else(|| {
+            anyhow!(
+                "{ENV_SPEC_MULTI_WIDTHS_PIN}={v}: expected off or today:N with N in 1..={WIDTHS_PIN_MAX} (test only)"
+            )
+        })
+}
+
+/// Rank 0's start lines of the switch and of the test pin (`Dsv41Spec::build_with`).
+pub fn log_start(multi: &super::spec_multi::SpecMulti) {
+    if multi.widths {
+        info!(
+            writers = multi.writers,
+            "DSV41 spec widths ON: per-chat widths in shared rounds of 2..=writers chats, floor back to plain steps \
+             in the scheduler"
+        );
+    }
+    if multi.pin > 0 {
+        warn!(
+            pin = multi.pin,
+            "DSV41 spec widths TEST PIN ON (test only, never for daily use): the first pin shared rounds run at \
+             today's common width under today's gate; free per-chat widths after them"
+        );
     }
 }
 
@@ -138,6 +199,27 @@ pub fn chat_widths(
         }
     }
     best.map(|(_, ws)| ws)
+}
+
+/// TEST ONLY pin: today's common width of a round of `b` chats, or `None` when today's round is the full K one. Today's
+/// load captures for 2+ chats the full K and the window's narrower widths `today` of at most 8 rows; the per-chat
+/// graph of `b * (w + 1)` rows stands in for today's graph of width `w` (`has_rows`).
+pub fn pinned_today_width(
+    conf: &[f32],
+    b: usize,
+    k: usize,
+    min_w: usize,
+    today: &[usize],
+    has_rows: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let has_today = |w: usize| {
+        w == k
+            || ((1..k).contains(&w)
+                && today.contains(&w)
+                && b * (w + 1) <= MULTI_MAX_ROWS
+                && has_rows(b * (w + 1)))
+    };
+    super::spec_multi::common_width(conf, b, k, min_w, has_today)
 }
 
 /// Verify step of a round with `ws[s]` drafts for chat `s`: chat `s` holds rows `[last, d_0..d_{w_s - 1}]` at
@@ -288,6 +370,15 @@ pub struct WidthStats {
     /// CP-89 P-1: greedy rounds of 2..=3 chats that left the per-chat path with the switch on (they verified
     /// K + 1 rows per chat on the full-K graph). 0 in a healthy load.
     pub fallback: u64,
+    /// TEST ONLY pin (`ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN=today:N`): `pin` = N (0 = off); `shared` = greedy rounds of
+    /// 2..=3 chats this load started with the switch on (graph or eager, counted as the scheduler counts the rounds
+    /// it opens); `pinned` = pinned rounds on a per-chat graph at today's common width; `pin_full` = pinned rounds
+    /// where today's width is the full K (they ran today's full-K round); `pin_ended` = the end line was written.
+    pub pin: u64,
+    pub shared: u64,
+    pub pinned: u64,
+    pub pin_full: u64,
+    pub pin_ended: bool,
 }
 
 impl WidthStats {
@@ -300,11 +391,19 @@ impl WidthStats {
     }
 
     pub fn summary(&self) -> String {
-        if self.rounds == 0 && self.fallback == 0 {
+        if self.rounds == 0 && self.fallback == 0 && self.pin == 0 {
             return String::new();
         }
+        let pin = if self.pin == 0 {
+            String::new()
+        } else {
+            format!(
+                " widths_pin={} widths_pinned={} widths_pin_full={}",
+                self.pin, self.pinned, self.pin_full
+            )
+        };
         format!(
-            " widths_rounds={} widths_rows={:?} widths_chat={:?} widths_fallback={}",
+            " widths_rounds={} widths_rows={:?} widths_chat={:?} widths_fallback={}{pin}",
             self.rounds, self.rows_hist, self.chat_hist, self.fallback
         )
     }
@@ -421,6 +520,80 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
+    /// TEST ONLY pin: counts a greedy shared round of 2..=3 chats with the switch on (called by `spec_graph_round`
+    /// for every round, before it may go eager). Returns whether this round is pinned (`shared <= pin`) and writes
+    /// the end line (rank 0) at the first round past the pin.
+    pub(super) fn spec_widths_count_round(&mut self, round: &MtpRoundInput) -> bool {
+        let b = round.num_seqs.max(0) as usize;
+        let rank0 = self.rank == 0;
+        let Some(spec) = self.spec.as_mut() else {
+            return false;
+        };
+        let pin = u64::from(spec.multi.pin);
+        if !spec.multi.widths || !(2..=MULTI_MAX_WRITERS).contains(&b) || round.materialize_logits {
+            return false;
+        }
+        let Some(g) = spec.graphs.as_mut() else {
+            return false;
+        };
+        let w = &mut g.widths;
+        w.pin = pin;
+        w.shared += 1;
+        if w.shared <= pin {
+            return true;
+        }
+        if pin > 0 && !w.pin_ended {
+            w.pin_ended = true;
+            if rank0 {
+                warn!(
+                    pin,
+                    pinned = w.pinned,
+                    pin_full = w.pin_full,
+                    fallback = w.fallback,
+                    "DSV41 spec widths TEST PIN ended: free per-chat widths from this round"
+                );
+            }
+        }
+        false
+    }
+
+    /// TEST ONLY pin: today's common width of a pinned round (the window's pick among the widths today's load
+    /// captures for this bucket: the full K, and the window's narrower widths of at most 8 rows), as equal per-chat
+    /// widths. `None` when today's round is the full K one (the caller then runs today's common path, which picks K
+    /// again: with the switch on only the full-K graph of 2+ chats exists).
+    fn spec_widths_pinned(
+        &mut self,
+        graph_cache: &GraphCache,
+        conf: &[f32],
+        b: usize,
+        k: usize,
+        bucket: usize,
+        tier: Option<usize>,
+    ) -> Result<Option<Vec<usize>>> {
+        let today = self.spec_graph_widths();
+        let has_rows =
+            |rows| graph_cache.has(tier_key(tier, ragged_verify_graph_key(bucket, rows)));
+        let s = self.spec_mut()?;
+        let Some(want) = pinned_today_width(conf, b, k, s.window.cfg.min_w, &today, has_rows)
+        else {
+            if let Some(g) = s.graphs.as_mut() {
+                g.widths.pin_full += 1;
+            }
+            return Ok(None);
+        };
+        // The window's own pick (its counters as today's), with the widths today's load has.
+        let has_today = |w: usize| w == k || (w == want);
+        let w = s.window.pick(conf, b, k, true, has_today);
+        ensure!(
+            w == want,
+            "DSV41 spec widths pin: the window picked width {w} of {b} chats, today's width is {want} (K = {k})"
+        );
+        if let Some(g) = s.graphs.as_mut() {
+            g.widths.pinned += 1;
+        }
+        Ok(Some(vec![w; b]))
+    }
+
     /// The verify part of a shared graph round with per-chat widths, after the draft graph. `None` (nothing done) when
     /// the switch is off, the round is not a greedy round of 2..=3 chats at its exact bucket, or no ragged graph fits.
     #[allow(clippy::too_many_arguments)]
@@ -435,6 +608,7 @@ impl DeepseekV41Rank {
         conf: &[f32],
         bucket: usize,
         tier: Option<usize>,
+        pinned: bool,
         stream: OnecatStream,
     ) -> Result<Option<(Vec<i32>, Vec<i32>)>> {
         let b = round.num_seqs.max(0) as usize;
@@ -444,7 +618,15 @@ impl DeepseekV41Rank {
             return Ok(None);
         }
         let has = |rows| graph_cache.has(tier_key(tier, ragged_verify_graph_key(bucket, rows)));
-        let ws = if bucket == b && conf.len() == b * k && drafts.len() == b * k {
+        let shapes = bucket == b && conf.len() == b * k && drafts.len() == b * k;
+        let pinned = pinned && shapes;
+        let ws = if pinned {
+            match self.spec_widths_pinned(graph_cache, conf, b, k, bucket, tier)? {
+                Some(ws) => Some(ws),
+                // Today's full-K round: the common path runs it as today does (not a fall-back).
+                None => return Ok(None),
+            }
+        } else if shapes {
             chat_widths(conf, b, k, has)
         } else {
             None
@@ -495,10 +677,12 @@ impl DeepseekV41Rank {
         let out = widen_outputs_ragged(drafts, &verify, &ws, k)?;
         let rank0 = self.rank == 0;
         let spec = self.spec_mut()?;
-        if let Some(g) = spec.graphs.as_mut() {
+        if !pinned && let Some(g) = spec.graphs.as_mut() {
             g.widths.note(&ws, total);
         }
-        if rank0 {
+        if rank0 && pinned {
+            info!(round = spec.stats.rounds + 1, widths = ?ws, rows = total, "DSV41 spec widths pinned");
+        } else if rank0 {
             info!(round = spec.stats.rounds + 1, widths = ?ws, rows = total, "DSV41 spec widths");
         }
         Ok(Some(out))

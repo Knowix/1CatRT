@@ -44,12 +44,16 @@ pub struct SpecMulti {
     pub writers: usize,
     /// W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS` (spec_widths.rs): per-chat widths instead of one common width.
     pub widths: bool,
+    /// TEST ONLY `ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN=today:N` (spec_widths.rs): the first `pin` shared rounds run at
+    /// today's common width under today's gate; 0 = off (always without `widths`).
+    pub pin: u32,
 }
 
 impl SpecMulti {
     pub const OFF: Self = Self {
         writers: 1,
         widths: false,
+        pin: 0,
     };
 
     pub fn on(&self) -> bool {
@@ -93,7 +97,7 @@ pub fn spec_multi_for(
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<SpecMulti> {
     let writers = parse_spec_multi(get(ENV_SPEC_MULTI).as_deref())?;
-    let widths = widths_need_multi(writers, &get)?;
+    let (widths, pin) = widths_need_multi(writers, &get)?;
     if writers == 1 {
         return Ok(SpecMulti::OFF);
     }
@@ -140,18 +144,30 @@ pub fn spec_multi_for(
         "{ENV_SPEC_MULTI} is refused with {} (the loan lends back only while one chat runs)",
         super::spec_lend::ENV_SPEC_LEND
     );
-    Ok(SpecMulti { writers, widths })
+    Ok(SpecMulti {
+        writers,
+        widths,
+        pin,
+    })
 }
 
-/// W30 B1: `ONECAT_DSV41_SPEC_MULTI_WIDTHS` parsed; set (1) without shared rounds (`writers` 1) stops the load.
-fn widths_need_multi(writers: usize, get: impl Fn(&str) -> Option<String>) -> Result<bool> {
-    use super::spec_widths::{ENV_SPEC_MULTI_WIDTHS, parse_spec_widths};
+/// W30 B1: `ONECAT_DSV41_SPEC_MULTI_WIDTHS` parsed; set (1) without shared rounds (`writers` 1) stops the load. The
+/// test-only pin (`ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN`) parsed too; set without the widths switch it stops the load.
+fn widths_need_multi(writers: usize, get: impl Fn(&str) -> Option<String>) -> Result<(bool, u32)> {
+    use super::spec_widths::{
+        ENV_SPEC_MULTI_WIDTHS, ENV_SPEC_MULTI_WIDTHS_PIN, parse_spec_widths, parse_widths_pin,
+    };
     let widths = parse_spec_widths(get(ENV_SPEC_MULTI_WIDTHS).as_deref())?;
     ensure!(
         !widths || writers >= 2,
         "{ENV_SPEC_MULTI_WIDTHS}=1 needs {ENV_SPEC_MULTI} 2 or 3"
     );
-    Ok(widths)
+    let pin = parse_widths_pin(get(ENV_SPEC_MULTI_WIDTHS_PIN).as_deref())?;
+    ensure!(
+        pin == 0 || widths,
+        "{ENV_SPEC_MULTI_WIDTHS_PIN} (test only) needs {ENV_SPEC_MULTI_WIDTHS}=1"
+    );
+    Ok((widths, pin))
 }
 
 /// Drafter confidence bins (top-1 probability) and the share of drafts that were right in each, MEASURED on the
