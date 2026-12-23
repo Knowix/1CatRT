@@ -376,6 +376,8 @@ impl DeepseekV41Rank {
             "DSV41 spec graph round: {b} seqs (max {max_b}), {} kv lengths",
             round.base_kv_lens.len()
         );
+        // W30 B1 test pin: every greedy shared round counts, graph or eager (spec_widths.rs).
+        let pinned = self.spec_widths_count_round(round);
         let round_kv = round
             .base_kv_lens
             .iter()
@@ -442,6 +444,7 @@ impl DeepseekV41Rank {
             &conf,
             bucket,
             tier,
+            pinned,
             stream,
         )? {
             return self

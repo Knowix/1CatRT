@@ -536,6 +536,7 @@ impl Dsv41Spec {
                 multi = multi.writers,
                 "DSV41 speculative decoding ON (greedy verify)"
             );
+            super::spec_widths::log_start(&multi);
         }
         Ok(Some(Self {
             cfg,
@@ -756,7 +757,7 @@ impl DeepseekV41Rank {
         let Some(mut commit) = s.sync(sync)? else {
             return Ok(());
         };
-        super::spec_widths::apply_cut(&mut commit, cut_w1);
+        super::spec_widths::apply_cut(&mut commit, cut_w1)?;
         self.commit_verify_accept(&commit.phys, &commit.accept_idx, commit.k1 as i32, stream)?;
         if self.spec_graph_sync(graph_cache, &commit, stream)? {
             return Ok(());

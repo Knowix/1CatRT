@@ -11,8 +11,13 @@
 //   - the gate: the writers' mean recent accepted drafts per round (EWMA 0.3 per chat, start 1.5) is at least
 //     `MULTI_THETA` (0.6 for 2 writers, 0.75 for 3), or `MULTI_PROBE` plain steps have passed since the last shared
 //     round (one round then probes again). The thresholds come from W30's replay (multi-draft/tools/md_gate.py).
-// With `SpecSolo::widths` (W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS`) the gate is open for every such round: the runner
-// picks each chat's width, 0 for a weak one, which replaces the gate (W30 b1calc).
+// With `SpecSolo::widths` (W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS`) the runner picks each chat's width, 0 for a weak
+// one, and the EWMA gate above is not used. CP-89 P-2 keeps a floor instead (`open_widths`): a round verifies at least
+// one draft row whatever the text is, so on text the drafter cannot follow every round costs more than the plain step
+// (3 writers: 37.9 ms for 3 tokens against 28.6 ms). The floor keeps `pay`, the EWMA (0.1) of each shared round's
+// tokens per ms over the plain step's by the runner's own time tables (`round_pay`), per number of writers, from
+// 1.2; below `WIDTHS_FLOOR` (1.0) plain steps run, and every `MULTI_PROBE` plain steps one shared round probes, whose
+// own ratio replaces `pay` (one paying probe reopens the rounds).
 // Chats that are reading a prompt are not writers (as with W27). A round's own width is chosen on the GPU side from
 // the drafter's probabilities (onecat-models spec_multi.rs); every token is the target's greedy token.
 
@@ -34,6 +39,13 @@ pub(super) fn multi_theta(writers: usize) -> f32 {
     if writers <= 2 { 0.6 } else { 0.75 }
 }
 
+/// CP-89 P-2: EWMA weight of the newest round in `pay`.
+pub(super) const WIDTHS_ALPHA: f32 = 0.1;
+/// `pay` before the first round of a writer count.
+pub(super) const WIDTHS_START: f32 = 1.2;
+/// Shared rounds with per-chat widths run while `pay` is at least this (1.0 = as many tokens per ms as plain steps).
+pub(super) const WIDTHS_FLOOR: f32 = 1.0;
+
 /// Per-chat accepted drafts per round (fed by both round commits in commit.rs), and plain steps since the last
 /// shared round.
 #[derive(Debug, Default)]
@@ -42,6 +54,14 @@ pub(crate) struct MultiGate {
     since: u32,
     pub(super) rounds: u64,
     pub(super) gated: u64,
+    /// CP-89 P-2: `pay[b]` of rounds of `b` writers with per-chat widths (`None` = no round yet).
+    pay: [Option<f32>; 4],
+    /// The round in flight is a probe (its ratio replaces `pay`).
+    probing: bool,
+    /// W30 B1 TEST ONLY pin: the round in flight was opened under the pin (it does not feed `pay`).
+    pinned: bool,
+    /// W30 B1: the floor of `b` writers is closed (plain steps); its changes and probes are logged.
+    floor_closed: [bool; 4],
 }
 
 impl MultiGate {
@@ -73,6 +93,62 @@ impl MultiGate {
     pub(super) fn retain(&mut self, live: impl Fn(u64) -> bool) {
         self.ewma.retain(|&id, _| live(id));
     }
+
+    /// CP-89 P-2: `pay` of rounds of `b` writers.
+    pub(super) fn pay_of(&self, b: usize) -> f32 {
+        self.pay.get(b).copied().flatten().unwrap_or(WIDTHS_START)
+    }
+
+    /// CP-89 P-2: whether a shared round of `b` writers with per-chat widths runs; counts a plain step when not.
+    pub(super) fn open_widths(&mut self, b: usize) -> bool {
+        let pays = self.pay_of(b) >= WIDTHS_FLOOR;
+        // W30 B1: one line when the floor of `b` writers closes or opens again, and one per probe.
+        if let Some(closed) = self.floor_closed.get_mut(b)
+            && *closed == pays
+        {
+            *closed = !pays;
+            let pay = self.pay.get(b).copied().flatten().unwrap_or(WIDTHS_START);
+            if pays {
+                tracing::info!(
+                    writers = b,
+                    pay,
+                    "spec widths floor open: shared rounds again"
+                );
+            } else {
+                tracing::info!(writers = b, pay, "spec widths floor closed: plain steps");
+            }
+        }
+        if !pays && self.since >= MULTI_PROBE {
+            tracing::info!(writers = b, pay = self.pay_of(b), "spec widths floor probe");
+        }
+        if pays || self.since >= MULTI_PROBE {
+            self.since = 0;
+            self.rounds += 1;
+            self.probing = !pays;
+            true
+        } else {
+            self.since += 1;
+            self.gated += 1;
+            false
+        }
+    }
+
+    /// CP-89 P-2: a shared round of `b` writers verified `rows` rows and accepted `accepted` drafts in all.
+    pub(super) fn observe_round(&mut self, b: usize, rows: usize, accepted: usize) {
+        let probing = std::mem::take(&mut self.probing);
+        let Some(ratio) = onecat_models::deepseek_v41::spec_widths::round_pay(b, rows, accepted)
+        else {
+            return;
+        };
+        let old = self.pay_of(b);
+        if let Some(p) = self.pay.get_mut(b) {
+            *p = Some(if probing {
+                ratio
+            } else {
+                (1.0 - WIDTHS_ALPHA) * old + WIDTHS_ALPHA * ratio
+            });
+        }
+    }
 }
 
 impl ContinuousScheduler {
@@ -99,11 +175,44 @@ impl ContinuousScheduler {
             self.multi_gate.retain(|id| live.contains(&id));
         }
         let ids: Vec<u64> = draft.iter().map(|&i| self.running[i].req.id).collect();
-        // W30 B1 per-chat widths: no gate, the runner gives a weak chat width 0 (its EWMA is still kept).
-        if self.spec_solo.is_some_and(|s| s.widths) {
-            self.multi_gate.rounds += 1;
-            return true;
+        // W30 B1 per-chat widths: no EWMA gate, the runner gives a weak chat width 0 (its EWMA is still kept).
+        // CP-89 P-2: the floor back to plain steps.
+        if let Some(solo) = self.spec_solo.filter(|s| s.widths) {
+            // W30 B1 TEST ONLY pin (`ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN=today:N`): the first N shared rounds are
+            // opened by today's EWMA gate, as a load without per-chat widths opens them (the runner gives them
+            // today's common width); they stay out of the floor's pay, so the floor starts afterwards as in a load
+            // without the pin.
+            let pin = u64::from(solo.widths_pin);
+            if self.multi_gate.rounds < pin {
+                let open = self.multi_gate.open(&ids);
+                self.multi_gate.pinned = open;
+                if open && self.multi_gate.rounds == pin {
+                    tracing::warn!(
+                        pin,
+                        gated = self.multi_gate.gated,
+                        "spec widths TEST PIN: last pinned shared round opened; the floor decides from the next one"
+                    );
+                }
+                return open;
+            }
+            return self.multi_gate.open_widths(ids.len());
         }
         self.multi_gate.open(&ids)
+    }
+
+    /// CP-89 P-2: a committed round of 2+ chats with per-chat widths feeds the floor. `drafts` is the runner's
+    /// `[b, k]` answer: a chat's drafts past its width are pads (negative), so its verify rows are its drafts + 1.
+    pub(super) fn multi_round_done(&mut self, b: usize, k: usize, drafts: &[i32], accepted: usize) {
+        if std::mem::take(&mut self.multi_gate.pinned) {
+            return;
+        }
+        if b < 2 || k == 0 || drafts.len() != b * k || !self.spec_solo.is_some_and(|s| s.widths) {
+            return;
+        }
+        let rows: usize = drafts
+            .chunks(k)
+            .map(|c| 1 + c.iter().take_while(|&&d| d >= 0).count())
+            .sum();
+        self.multi_gate.observe_round(b, rows, accepted);
     }
 }

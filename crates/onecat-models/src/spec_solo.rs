@@ -17,6 +17,9 @@ pub struct SpecSolo {
     pub multi: usize,
     /// W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS`: shared rounds verify per-chat widths on ragged verify graphs.
     pub widths: bool,
+    /// W30 B1 TEST ONLY `ONECAT_DSV41_SPEC_MULTI_WIDTHS_PIN=today:N`: the scheduler opens the first `widths_pin`
+    /// shared rounds by today's EWMA gate (not the floor) and leaves them out of the floor's pay; 0 = off.
+    pub widths_pin: u32,
 }
 
 impl SpecSolo {

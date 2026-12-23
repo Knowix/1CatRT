@@ -25,6 +25,7 @@ const LEAN: Option<SpecSolo> = Some(SpecSolo {
     max_kv: 262_144,
     multi: 1,
     widths: false,
+    widths_pin: 0,
 });
 
 fn loan(pool: usize, lent: usize, epoch: u64, to: LoanTo) -> DrafterLoan {

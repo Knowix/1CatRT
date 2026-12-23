@@ -435,6 +435,7 @@ fn join_and_leave_cases_give_the_plain_tokens() {
             max_kv,
             multi: 1,
             widths: false,
+            widths_pin: 0,
         });
         let name = format!(
             "case {case} max_kv {max_kv} small {} prefix {} cancel {:?}",

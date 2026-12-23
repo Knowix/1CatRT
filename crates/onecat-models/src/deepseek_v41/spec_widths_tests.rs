@@ -83,7 +83,8 @@ fn switch_needs_shared_rounds() {
         spec_multi_for(&cfg, lean, &win, true, 3, &on).unwrap(),
         SpecMulti {
             writers: 3,
-            widths: true
+            widths: true,
+            pin: 0,
         }
     );
     let common = env(&[(ENV_SPEC_MULTI, "2")]);
@@ -261,15 +262,42 @@ fn cut_sets_the_sync_layout() {
         row_stride: 9,
         chat_rows: vec![9],
     };
-    apply_cut(&mut c, None);
+    apply_cut(&mut c, None).unwrap();
     assert_eq!((c.row_stride, c.chat_rows.clone()), (5, vec![]));
-    apply_cut(&mut c, Some(CutRows::Stride(3)));
+    apply_cut(&mut c, Some(CutRows::Stride(3))).unwrap();
     assert_eq!((c.row_stride, c.chat_rows.clone()), (3, vec![]));
-    apply_cut(&mut c, Some(CutRows::PerChat(vec![1, 4])));
+    apply_cut(&mut c, Some(CutRows::PerChat(vec![1, 4]))).unwrap();
     assert_eq!((c.row_stride, c.chat_rows.clone()), (5, vec![1, 4]));
-    // A layout of another round size is ignored (uniform K + 1 rows).
-    apply_cut(&mut c, Some(CutRows::PerChat(vec![1, 4, 2])));
-    assert_eq!((c.row_stride, c.chat_rows.clone()), (5, vec![]));
+    // CP-89 P-1: a layout of another round size, or with an impossible row count, stops the sync.
+    let e = apply_cut(&mut c, Some(CutRows::PerChat(vec![1, 4, 2]))).unwrap_err();
+    assert!(e.to_string().contains("of another round"), "{e}");
+    assert!(apply_cut(&mut c, Some(CutRows::PerChat(vec![0, 4]))).is_err());
+    assert!(apply_cut(&mut c, Some(CutRows::PerChat(vec![6, 4]))).is_err());
+    assert!(apply_cut(&mut c, Some(CutRows::Stride(0))).is_err());
+    assert!(apply_cut(&mut c, Some(CutRows::Stride(6))).is_err());
+}
+
+#[test]
+fn round_pay_is_the_table_s_rate_over_the_plain_step_s() {
+    // CP-89 P-2: 3 chats, 8 rows, 5 drafts right: 8 tokens in 54.6 ms against 3 in 28.6 ms.
+    let p = round_pay(3, 8, 5).unwrap();
+    assert!((p - (8.0 / 54.6) / (3.0 / 28.6)).abs() < 1e-6, "{p}");
+    // Break-even needs more right drafts the wider the round is.
+    assert!(round_pay(3, 4, 0).unwrap() < 1.0 && round_pay(3, 4, 1).unwrap() > 1.0);
+    assert!(round_pay(3, 8, 2).unwrap() < 1.0 && round_pay(3, 8, 3).unwrap() > 1.0);
+    assert!(round_pay(2, 3, 0).unwrap() < 1.0 && round_pay(2, 3, 1).unwrap() > 1.0);
+    assert!(round_pay(2, 8, 2).unwrap() < 1.0 && round_pay(2, 8, 3).unwrap() > 1.0);
+    // Past the tables (a round that left the per-chat path): 15 rows of 3 chats cost 7 more rows.
+    let wide = round_pay(3, 15, 0).unwrap();
+    assert!(
+        (wide - (3.0 / (54.6 + 7.0 * 4.175)) / (3.0 / 28.6)).abs() < 1e-6,
+        "{wide}"
+    );
+    assert!(
+        round_pay(3, 3, 0).is_some()
+            && round_pay(1, 2, 1).is_none()
+            && round_pay(4, 8, 1).is_none()
+    );
 }
 
 #[test]
@@ -320,6 +348,7 @@ fn engine_capture_lists_follow_the_switch() {
             max_kv: 16_384,
             multi,
             widths,
+            widths_pin: 0,
         })
     };
     assert!(SpecSolo::ragged_verify_rows(None, 2, 4).is_empty());
@@ -359,4 +388,190 @@ fn stats_count_rows_and_chat_widths() {
     assert_eq!((s.rows_hist[8], s.rows_hist[4]), (1, 1));
     assert_eq!(&s.chat_hist[..4], &[1, 2, 1, 1]);
     assert!(s.summary().contains("widths_rounds=2"));
+    assert!(s.summary().contains("widths_fallback=0"));
+    // CP-89 P-1: fall-backs show even when no per-chat round ran.
+    let f = WidthStats {
+        fallback: 3,
+        ..WidthStats::default()
+    };
+    assert!(f.summary().contains("widths_rounds=0") && f.summary().contains("widths_fallback=3"));
+}
+
+fn dspark_cfg() -> (SpecConfig, WindowConfig) {
+    let cfg = SpecConfig::parse(|k| match k {
+        "ONECAT_DSV41_SPEC" => Some("dspark".to_string()),
+        "ONECAT_DSV41_SPEC_K" => Some("4".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    let win = WindowConfig {
+        conf: true,
+        policy: WindowPolicy::Prob(0.8),
+        min_w: 1,
+    };
+    (cfg, win)
+}
+
+#[test]
+fn test_pin_parses_strictly_and_needs_the_widths_switch() {
+    for v in [None, Some(""), Some("0"), Some("off")] {
+        assert_eq!(parse_widths_pin(v).unwrap(), 0, "{v:?}");
+    }
+    assert_eq!(parse_widths_pin(Some("today:1")).unwrap(), 1);
+    assert_eq!(parse_widths_pin(Some("today:250")).unwrap(), 250);
+    assert_eq!(
+        parse_widths_pin(Some("today:100000")).unwrap(),
+        WIDTHS_PIN_MAX
+    );
+    for v in [
+        "1",
+        "on",
+        "today",
+        "today:",
+        "today:0",
+        "today:00",
+        "today:07",
+        "today:100001",
+        "today:1000000",
+        "today: 5",
+        " today:5",
+        "today:5 ",
+        "today:+5",
+        "today:-5",
+        "today:5x",
+        "Today:5",
+        "today=5",
+        "today:5:5",
+        "today:\u{ff11}",
+        "pin:5",
+    ] {
+        let e = parse_widths_pin(Some(v)).unwrap_err();
+        assert!(e.to_string().contains("test only"), "{v:?}: {e}");
+    }
+    let (cfg, win) = dspark_cfg();
+    let lean = Some(SoloMode::Lean);
+    // Without the widths switch the load stops, also with shared rounds off or drafting off.
+    let alone = env(&[
+        (ENV_SPEC_MULTI, "3"),
+        (ENV_SPEC_MULTI_WIDTHS_PIN, "today:40"),
+    ]);
+    let e = spec_multi_for(&cfg, lean, &win, true, 3, &alone).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("needs ONECAT_DSV41_SPEC_MULTI_WIDTHS=1"),
+        "{e}"
+    );
+    assert!(multi_set_without_spec(&cfg, &alone).is_err());
+    let only = env(&[(ENV_SPEC_MULTI_WIDTHS_PIN, "today:40")]);
+    let off = SpecConfig::parse(|_| None).unwrap();
+    assert!(multi_set_without_spec(&off, &only).is_err());
+    assert!(spec_multi_for(&cfg, lean, &win, true, 3, &only).is_err());
+    let bad = env(&[
+        (ENV_SPEC_MULTI, "3"),
+        (ENV_SPEC_MULTI_WIDTHS, "1"),
+        (ENV_SPEC_MULTI_WIDTHS_PIN, "today:0"),
+    ]);
+    assert!(spec_multi_for(&cfg, lean, &win, true, 3, &bad).is_err());
+    let on = env(&[
+        (ENV_SPEC_MULTI, "3"),
+        (ENV_SPEC_MULTI_WIDTHS, "1"),
+        (ENV_SPEC_MULTI_WIDTHS_PIN, "today:40"),
+    ]);
+    assert_eq!(
+        spec_multi_for(&cfg, lean, &win, true, 3, &on).unwrap(),
+        SpecMulti {
+            writers: 3,
+            widths: true,
+            pin: 40,
+        }
+    );
+    // Unset: 0, as before.
+    let free = env(&[(ENV_SPEC_MULTI, "3"), (ENV_SPEC_MULTI_WIDTHS, "1")]);
+    assert_eq!(
+        spec_multi_for(&cfg, lean, &win, true, 3, &free)
+            .unwrap()
+            .pin,
+        0
+    );
+    const { assert!(SpecMulti::OFF.pin == 0) };
+}
+
+#[test]
+fn pinned_width_is_today_s_common_width() {
+    // Today's load (widths unset) has, for 2+ chats, the full K and the window's narrower widths of at most 8 rows;
+    // the pin must pick what today's common width picks, from the per-chat graphs of the same row counts.
+    let k = 4;
+    let today = [1usize, 2, 3];
+    let solo = |widths| {
+        Some(SpecSolo {
+            lean: true,
+            max_kv: 16_384,
+            multi: 3,
+            widths,
+            widths_pin: 0,
+        })
+    };
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut seen = [[0u32; 5]; 4];
+    for case in 0..20_000 {
+        let b = 2 + case % 2;
+        let conf: Vec<f32> = (0..b * k).map(|_| next()).collect();
+        for missing in [None, Some(8usize), Some(6)] {
+            let rows: Vec<usize> = SpecSolo::ragged_verify_rows(solo(true), b, k)
+                .into_iter()
+                .filter(|&r| Some(r) != missing)
+                .collect();
+            let uniform = |w: usize| {
+                w == k
+                    || (today.contains(&w)
+                        && SpecSolo::keeps_verify_width(solo(false), b, w, k)
+                        && Some(b * (w + 1)) != missing)
+            };
+            let want = crate::deepseek_v41::spec_multi::common_width(&conf, b, k, 1, uniform);
+            let got = pinned_today_width(&conf, b, k, 1, &today, |r| rows.contains(&r));
+            assert_eq!(got, want, "b {b} conf {conf:?} missing {missing:?}");
+            if let Some(w) = got {
+                assert!(b * (w + 1) <= 8 && rows.contains(&(b * (w + 1))));
+                seen[b][w] += 1;
+            }
+        }
+    }
+    // Both chat counts and every narrow width of 2 chats were reached.
+    assert!(
+        seen[2][1] > 0 && seen[2][2] > 0 && seen[2][3] > 0 && seen[3][1] > 0,
+        "{seen:?}"
+    );
+    // No narrower width today: today's round is the full K one.
+    assert_eq!(pinned_today_width(&[0.9; 12], 3, 4, 1, &[], |_| true), None);
+    assert_eq!(
+        pinned_today_width(&[0.9; 8], 2, 4, 1, &[1, 2, 3], |_| false),
+        None
+    );
+}
+
+#[test]
+fn stats_show_the_test_pin() {
+    let mut s = WidthStats {
+        pin: 40,
+        pinned: 37,
+        pin_full: 1,
+        ..WidthStats::default()
+    };
+    let t = s.summary();
+    assert!(
+        t.contains("widths_rounds=0")
+            && t.contains("widths_fallback=0")
+            && t.ends_with(" widths_pin=40 widths_pinned=37 widths_pin_full=1"),
+        "{t}"
+    );
+    s.pin = 0;
+    s.pinned = 0;
+    s.pin_full = 0;
+    assert_eq!(s.summary(), "");
 }
