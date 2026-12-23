@@ -337,6 +337,28 @@ fn traces() -> Vec<(&'static str, Vec<ChatPlan>)> {
     ];
     t4.extend(subs(&mut rng, 300.0, 60.0, 30, 1, 20_000, 4));
     out.push(("T4 main 250K + two 100K + a sub-agent every minute", t4));
+    // T5, the card test in ~6 min (W29_SIM_CONC=3, W29_SIM_POOL 9,000-11,250 blocks = 144K-180K tokens): three
+    // chats of 32K; a first burst of 4 sub-agents (12K, 2 turns) leaves idle history; the chats come back at
+    // ~235 s while a second burst (8K, 3 turns) holds the rows. Off: the chats' history is the oldest and goes;
+    // on: the idle sub-agents' goes.
+    let mut t5: Vec<ChatPlan> = (0..3)
+        .map(|c| ChatPlan {
+            start_s: c as f64 * 2.0,
+            turns: vec![(32_000, 256, 105.0), (1_000, 256, 30.0), (1_000, 256, 0.0)],
+        })
+        .collect();
+    let burst = |at: f64, len: usize, turns: usize| ChatPlan {
+        start_s: at,
+        turns: (0..turns)
+            .map(|t| (if t == 0 { len } else { 1_500 }, 300, 3.0))
+            .collect(),
+    };
+    t5.extend((0..4).map(|i| burst(130.0 + i as f64, 12_000, 2)));
+    t5.extend((0..4).map(|i| burst(230.0 + i as f64, 8_000, 3)));
+    out.push((
+        "T5 card test: three 32K chats + two bursts of 4 sub-agents",
+        t5,
+    ));
     out
 }
 

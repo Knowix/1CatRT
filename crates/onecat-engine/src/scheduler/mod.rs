@@ -304,9 +304,8 @@ pub struct ContinuousScheduler {
     pub(super) multi_gate: spec_multi::MultiGate,
     /// W29 drafter loan (drafter_loan.rs); `None` = off.
     pub(super) drafter_loan: Option<drafter_loan::LoanPolicy>,
-    /// W29 `ONECAT_PREFIX_PROTECT_WAITING` (protect_waiting.rs); its pass count and the newest waiting id seen.
-    pub(super) protect_waiting: bool,
-    protect_passes: (u64, Option<u64>),
+    /// W29 `ONECAT_PREFIX_PROTECT_WAITING` (protect_waiting.rs).
+    protect: protect_waiting::ProtectWaiting,
     pub(super) adaptive_spec: AdaptiveSpecController,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
@@ -397,8 +396,7 @@ impl ContinuousScheduler {
             spec_solo: None,
             multi_gate: spec_multi::MultiGate::default(),
             drafter_loan: None,
-            protect_waiting: protect_waiting::protect_waiting_from_env(),
-            protect_passes: (0, None),
+            protect: protect_waiting::ProtectWaiting::from_env(),
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
