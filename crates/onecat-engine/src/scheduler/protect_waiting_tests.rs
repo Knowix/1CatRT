@@ -134,3 +134,39 @@ fn the_request_admitted_next_is_the_last_to_lose_its_history() {
     assert!(x_off < y_off, "off: front {x_off} back {y_off}");
     assert!(x_on > y_on && x_on >= 250, "on: front {x_on} back {y_on}");
 }
+
+#[test]
+fn the_start_value_is_on_off_or_a_warning() {
+    use super::protect_switch;
+    assert!(protect_switch(Some("1")) && protect_switch(Some(" 1 ")));
+    assert!(!protect_switch(None) && !protect_switch(Some("0")) && !protect_switch(Some("")));
+    // Not 0/1: a warning, and off.
+    assert!(!protect_switch(Some("on")) && !protect_switch(Some("2")));
+}
+
+/// CP-84 F-3: every walk is counted with its marked blocks; a pass without a walk counts nothing.
+#[test]
+fn walks_and_marked_blocks_are_counted() {
+    let mut s = sched(768, true);
+    let (a, mut ra) = req(1, 4_000, 8);
+    let mut p = a.prompt_tokens.clone();
+    s.enqueue(a);
+    p.extend(run(&mut s, &mut ra).0);
+    p.extend((0..64).map(|i| i % 50 + 1));
+    let (mut q, _) = req(2, 0, 4);
+    q.prompt_tokens = p;
+    s.enqueue(q);
+    // Chat A's own pass in the queue was a walk already (nothing cached then).
+    let (walks, blocks) = (s.protect.walks, s.protect.blocks);
+    let first = s.protect_waiting_prefixes();
+    assert!(first >= 250, "the history is marked ({first} blocks)");
+    assert_eq!(
+        (s.protect.walks, s.protect.blocks),
+        (walks + 1, blocks + first as u64)
+    );
+    // Same newest request, not a 20th pass: no walk.
+    assert_eq!(s.protect_waiting_prefixes(), 0);
+    assert_eq!(s.protect.walks, walks + 1);
+    // No restore-point cache in this scheduler.
+    assert_eq!(s.protect.points, 0);
+}

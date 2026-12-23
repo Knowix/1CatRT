@@ -531,25 +531,30 @@ impl HybridPrefixCache {
         if self.entries.is_empty() || block_size == 0 || resident.is_empty() {
             return 0;
         }
-        let t = self.next_tick();
+        // Shallowest first, one tick each: among points of equal priority the deepest goes last, and the
+        // order does not depend on the hash map (one tick for all left the choice to its iteration order).
+        let mut on_chain: Vec<(usize, u64)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.tier != CheckpointTier::Superseded
+                    && e.token_count != 0
+                    && e.token_count.is_multiple_of(block_size)
+            })
+            .map(|(&hash, e)| (e.token_count / block_size, hash))
+            .filter(|&(blk, hash)| blk <= resident.len() && resident[blk - 1] == hash)
+            .collect();
+        on_chain.sort_unstable();
         let clock = self.aging_clock;
-        let mut n = 0;
-        for (&hash, entry) in &mut self.entries {
-            if entry.tier == CheckpointTier::Superseded || entry.token_count == 0 {
-                continue;
-            }
-            if !entry.token_count.is_multiple_of(block_size) {
-                continue;
-            }
-            let blk = entry.token_count / block_size;
-            if blk >= 1 && blk <= resident.len() && resident[blk - 1] == hash {
+        for &(_, hash) in &on_chain {
+            let t = self.next_tick();
+            if let Some(entry) = self.entries.get_mut(&hash) {
                 entry.lru_tick = t;
                 entry.cost_priority = clock
                     + prefill_cost_units(entry.rebuild_tokens, entry.is_fork, entry.hit_count);
-                n += 1;
             }
         }
-        n
+        on_chain.len()
     }
 
     /// Finds the longest prefix in `block_hashes` (contiguous resident KV hashes, e.g. from

@@ -614,3 +614,28 @@ fn touch_chain_keeps_the_restore_points_of_a_waiting_chat() {
             .is_empty()
     );
 }
+
+#[test]
+fn touch_chain_loses_the_deepest_restore_point_last() {
+    // CP-84 F-1: under the LRU policy the points of one marked chain differ only in their tick. They must go
+    // shallowest first, in every fresh cache (each has its own hash-map order).
+    let chain = [0xA1u64, 0xA2, 0xA3];
+    for _ in 0..64 {
+        let mut cache = HybridPrefixCache::new_gdn(16, 3);
+        cache.set_eviction_policy(RadixEvictionPolicy::Lru);
+        for (blk, &hash) in chain.iter().enumerate() {
+            let slot = cache.alloc_checkpoint_slot().unwrap();
+            let kind = HybridStateKind::GdnSlot(slot);
+            assert!(
+                cache
+                    .insert_checkpoint(hash, (blk + 1) * 16, kind)
+                    .is_empty()
+            );
+        }
+        assert_eq!(cache.touch_chain(&chain, 16), 3);
+        cache.alloc_checkpoint_slot().unwrap();
+        assert!(!cache.contains(0xA1) && cache.contains(0xA2) && cache.contains(0xA3));
+        cache.alloc_checkpoint_slot().unwrap();
+        assert!(!cache.contains(0xA2) && cache.contains(0xA3));
+    }
+}
