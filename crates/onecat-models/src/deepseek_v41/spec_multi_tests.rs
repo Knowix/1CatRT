@@ -59,7 +59,10 @@ fn switch_needs_and_refusals() {
     );
     assert_eq!(
         spec_multi_for(&d, lean, &WIN, true, 3, &on).unwrap(),
-        SpecMulti { writers: 3 }
+        SpecMulti {
+            writers: 3,
+            widths: false
+        }
     );
     assert_eq!(
         spec_multi_for(&d, Some(SoloMode::Ring), &WIN, true, 5, &on)
@@ -163,7 +166,7 @@ fn spec_state_carries_the_switch() {
     };
     let off = build("off", 3).unwrap();
     assert_eq!(
-        (off.multi, off.window.multi, off.cut_w1),
+        (off.multi, off.window.multi, off.cut_w1.clone()),
         (SpecMulti::OFF, 1, None)
     );
     let on = build("3", 3).unwrap();
@@ -320,6 +323,7 @@ fn engine_side_helpers() {
             lean: true,
             max_kv: 16_384,
             multi,
+            widths: false,
         })
     };
     assert_eq!(crate::SpecSolo::draft_batch(None, 5), 5);

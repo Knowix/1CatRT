@@ -13,6 +13,7 @@ const LEAN: Option<SpecSolo> = Some(SpecSolo {
     lean: true,
     max_kv: 16_384,
     multi: 1,
+    widths: false,
 });
 
 fn report(rank: usize, spec_solo: Option<SpecSolo>, mtp_max_batch: usize) -> RankInitReport {
@@ -62,12 +63,14 @@ fn ranks_must_agree_or_the_start_stops() {
         lean: true,
         max_kv: 8_192,
         multi: 1,
+        widths: false,
     });
     let mut other_mode = ranks(LEAN, 1);
     other_mode[0].spec_solo = Some(SpecSolo {
         lean: false,
         max_kv: 16_384,
         multi: 1,
+        widths: false,
     });
     for (name, r) in [
         ("one off", one_off),
@@ -145,6 +148,7 @@ fn w30_multi_lets_the_draft_batch_reach_the_switch() {
         lean: true,
         max_kv: 16_384,
         multi: 3,
+        widths: false,
     });
     assert_eq!(agree_spec_solo(&ranks(m3, 3), 4).unwrap(), m3);
     assert_eq!(agree_spec_solo(&ranks(m3, 2), 4).unwrap(), m3);

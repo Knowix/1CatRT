@@ -434,6 +434,7 @@ fn join_and_leave_cases_give_the_plain_tokens() {
             lean: case % 2 == 0,
             max_kv,
             multi: 1,
+            widths: false,
         });
         let name = format!(
             "case {case} max_kv {max_kv} small {} prefix {} cancel {:?}",

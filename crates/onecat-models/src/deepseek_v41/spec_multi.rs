@@ -42,10 +42,15 @@ pub const MULTI_MAX_WRITERS: usize = 3;
 pub struct SpecMulti {
     /// Most chats in one round; 1 = off.
     pub writers: usize,
+    /// W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS` (spec_widths.rs): per-chat widths instead of one common width.
+    pub widths: bool,
 }
 
 impl SpecMulti {
-    pub const OFF: Self = Self { writers: 1 };
+    pub const OFF: Self = Self {
+        writers: 1,
+        widths: false,
+    };
 
     pub fn on(&self) -> bool {
         self.writers >= 2
@@ -72,6 +77,7 @@ pub fn multi_set_without_spec(
         writers == 1 || cfg.mode != SpecMode::Off,
         "{ENV_SPEC_MULTI} needs ONECAT_DSV41_SPEC=dspark"
     );
+    widths_need_multi(writers, &get)?;
     Ok(())
 }
 
@@ -87,6 +93,7 @@ pub fn spec_multi_for(
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<SpecMulti> {
     let writers = parse_spec_multi(get(ENV_SPEC_MULTI).as_deref())?;
+    let widths = widths_need_multi(writers, &get)?;
     if writers == 1 {
         return Ok(SpecMulti::OFF);
     }
@@ -133,7 +140,18 @@ pub fn spec_multi_for(
         "{ENV_SPEC_MULTI} is refused with {} (the loan lends back only while one chat runs)",
         super::spec_lend::ENV_SPEC_LEND
     );
-    Ok(SpecMulti { writers })
+    Ok(SpecMulti { writers, widths })
+}
+
+/// W30 B1: `ONECAT_DSV41_SPEC_MULTI_WIDTHS` parsed; set (1) without shared rounds (`writers` 1) stops the load.
+fn widths_need_multi(writers: usize, get: impl Fn(&str) -> Option<String>) -> Result<bool> {
+    use super::spec_widths::{ENV_SPEC_MULTI_WIDTHS, parse_spec_widths};
+    let widths = parse_spec_widths(get(ENV_SPEC_MULTI_WIDTHS).as_deref())?;
+    ensure!(
+        !widths || writers >= 2,
+        "{ENV_SPEC_MULTI_WIDTHS}=1 needs {ENV_SPEC_MULTI} 2 or 3"
+    );
+    Ok(widths)
 }
 
 /// Drafter confidence bins (top-1 probability) and the share of drafts that were right in each, MEASURED on the

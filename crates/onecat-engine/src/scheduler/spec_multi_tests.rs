@@ -18,6 +18,7 @@ fn multi(n: usize, max_kv: usize) -> Option<SpecSolo> {
         lean: true,
         max_kv,
         multi: n,
+        widths: false,
     })
 }
 
@@ -240,6 +241,28 @@ fn gate_closes_on_rejected_drafts_and_probes() {
         MULTI_PROBE
     );
     assert!(s.multi_gate.gated >= 2 * MULTI_PROBE as u64, "{t:?}");
+}
+
+#[test]
+fn per_chat_widths_keep_the_gate_open() {
+    // W30 B1: with `SpecSolo::widths` every shared round runs, even when nothing is accepted (the runner gives weak
+    // chats width 0 instead).
+    let tok = dummy_tokenizer();
+    let solo = Some(SpecSolo {
+        lean: true,
+        max_kv: 4_096,
+        multi: 2,
+        widths: true,
+    });
+    let mut s = sched(2, 2, 4_096, solo);
+    let (a, _ra) = req(1, 8, 2_000);
+    let (b, _rb) = req(2, 8, 2_000);
+    s.enqueue(a);
+    s.enqueue(b);
+    let t = run(&mut s, &tok, 3 + 3 + 40, false);
+    let first = t.iter().position(|x| x == "R 1,2").expect("a shared round");
+    assert!(t[first..].iter().all(|x| x == "R 1,2"), "{t:?}");
+    assert_eq!(s.multi_gate.gated, 0);
 }
 
 #[test]

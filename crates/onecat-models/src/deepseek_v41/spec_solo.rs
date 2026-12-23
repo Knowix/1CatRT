@@ -119,6 +119,7 @@ pub fn runner_spec_solo(
         lean: s.solo?.lean(),
         max_kv,
         multi: s.multi.writers,
+        widths: s.multi.widths,
     })
 }
 
@@ -257,6 +258,7 @@ mod tests {
                 lean: true,
                 max_kv,
                 multi: 1,
+                widths: false,
             })
         };
         assert_eq!(runner_spec_solo(Some(&lean), 262_144), want(16_384));
@@ -275,6 +277,7 @@ mod tests {
             lean: true,
             max_kv: 16_384,
             multi: 1,
+            widths: false,
         });
         assert_eq!(crate::SpecSolo::draft_batch(None, 5), 5);
         assert_eq!(crate::SpecSolo::draft_batch(on, 5), 1);

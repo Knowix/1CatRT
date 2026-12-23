@@ -114,7 +114,11 @@ pub(super) fn dspark_expected_names() -> (BTreeSet<String>, BTreeSet<String>) {
 /// `j <= accept_idx[i]` (the anchor plus the accepted drafts), else -1; positions `base_pos[i] + j`. The stride is
 /// `k1`, or the verify's `w + 1` after a cut round of 2+ chats (W30): the aux rows sit at the verify's rows.
 pub(super) fn dspark_commit_rows(c: &SpecCommit) -> (Vec<i32>, Vec<i32>) {
-    super::spec_multi::commit_rows(&c.phys, &c.accept_idx, &c.base_pos, c.row_stride)
+    if c.chat_rows.is_empty() {
+        super::spec_multi::commit_rows(&c.phys, &c.accept_idx, &c.base_pos, c.row_stride)
+    } else {
+        super::spec_widths::commit_rows_ragged(&c.phys, &c.accept_idx, &c.base_pos, &c.chat_rows)
+    }
 }
 
 /// Byte offset in `d_block_in` of rank `r`'s `cols` outputs of row `row` after the per-row

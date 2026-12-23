@@ -11,6 +11,8 @@
 //   - the gate: the writers' mean recent accepted drafts per round (EWMA 0.3 per chat, start 1.5) is at least
 //     `MULTI_THETA` (0.6 for 2 writers, 0.75 for 3), or `MULTI_PROBE` plain steps have passed since the last shared
 //     round (one round then probes again). The thresholds come from W30's replay (multi-draft/tools/md_gate.py).
+// With `SpecSolo::widths` (W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS`) the gate is open for every such round: the runner
+// picks each chat's width, 0 for a weak one, which replaces the gate (W30 b1calc).
 // Chats that are reading a prompt are not writers (as with W27). A round's own width is chosen on the GPU side from
 // the drafter's probabilities (onecat-models spec_multi.rs); every token is the target's greedy token.
 
@@ -97,6 +99,11 @@ impl ContinuousScheduler {
             self.multi_gate.retain(|id| live.contains(&id));
         }
         let ids: Vec<u64> = draft.iter().map(|&i| self.running[i].req.id).collect();
+        // W30 B1 per-chat widths: no gate, the runner gives a weak chat width 0 (its EWMA is still kept).
+        if self.spec_solo.is_some_and(|s| s.widths) {
+            self.multi_gate.rounds += 1;
+            return true;
+        }
         self.multi_gate.open(&ids)
     }
 }

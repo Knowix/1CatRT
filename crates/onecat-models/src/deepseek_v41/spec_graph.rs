@@ -37,6 +37,7 @@ use super::dspark_exl3::dspark_commit_rows;
 use super::spec::{MAX_ROUND_K, SpecCommit, SpecMode, build_verify_step};
 use super::spec_long::{tier_key, verify_tier};
 use super::spec_phase::Phase;
+use super::spec_widths::CutRows;
 use super::spec_window::{cut_drafts, cut_round, widen_outputs};
 use super::types::{DSPARK_AUX_MAX_TOKS, DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH};
 
@@ -164,6 +165,8 @@ pub struct SpecGraphState {
     pub long_lens: Vec<i32>,
     pub capture_kv: Option<i32>,
     pub long_rounds: u64,
+    /// W30 B1 `ONECAT_DSV41_SPEC_MULTI_WIDTHS` (spec_widths.rs): rounds with per-chat widths.
+    pub widths: super::spec_widths::WidthStats,
 }
 
 impl SpecGraphState {
@@ -175,7 +178,7 @@ impl SpecGraphState {
             String::new()
         } else {
             format!(" long_rounds={}", self.long_rounds)
-        }
+        } + &self.widths.summary()
     }
 }
 
@@ -280,11 +283,21 @@ impl DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.spec_graph_clear_flags();
-        let (_, k1) = self.spec_graph_tier(bucket)?;
+        // W30 B1: a width of `RAGGED_CAPTURE_WIDTH_BASE + rows` captures a ragged verify graph (spec_widths.rs).
+        let ragged = self
+            .spec_graphs()
+            .and_then(|g| super::spec_widths::ragged_capture_rows(g.capture_k));
+        let k1 = match ragged {
+            Some(_) => 0,
+            None => self.spec_graph_tier(bucket)?.1,
+        };
         let full = self.graph_max_kv_len;
         let long = self.spec_graphs().and_then(|g| g.capture_kv);
         self.graph_max_kv_len = long.unwrap_or_else(|| spec_graph_kv_cap(full));
-        let dims = self.prepare_verify_capture(sess, bucket, k1, stream);
+        let dims = match ragged {
+            Some(rows) => self.prepare_verify_capture_rows(bucket, rows, stream),
+            None => self.prepare_verify_capture(sess, bucket, k1, stream),
+        };
         self.graph_max_kv_len = full;
         let dims = dims?;
         if let Some(g) = self.spec_graphs_mut() {
@@ -418,6 +431,24 @@ impl DeepseekV41Rank {
         ops_mem::stream_sync(stream)?;
         self.spec_phase(Phase::Draft, true);
 
+        // W30 B1 ONECAT_DSV41_SPEC_MULTI_WIDTHS: each chat of a shared round verifies its own number of drafts.
+        if let Some(out) = self.spec_widths_round(
+            sess,
+            comm,
+            graph_cache,
+            round,
+            &phys,
+            &drafts,
+            &conf,
+            bucket,
+            tier,
+            stream,
+        )? {
+            return self
+                .spec_graph_round_done(bucket, k, tier, t0, out)
+                .map(Some);
+        }
+
         // ONECAT_DSV41_SPEC_WINDOW: verify only the first `w` drafts (`spec_window.rs`).
         let w = {
             let s = self.spec_mut()?;
@@ -437,7 +468,7 @@ impl DeepseekV41Rank {
             let round_no = s.stats.rounds + 1;
             s.window.note_round(round_no, &conf, w, k);
             // W30: the sync commits a cut round of 2+ chats at the verify's own row stride.
-            s.cut_w1 = (b >= 2 && w < k).then_some(w + 1);
+            s.cut_w1 = (b >= 2 && w < k).then_some(CutRows::Stride(w + 1));
         }
         let cut = if w < k {
             Some((cut_round(round, w)?, cut_drafts(&drafts, b, k, w)))
@@ -468,12 +499,24 @@ impl DeepseekV41Rank {
         self.spec_phase(Phase::Finish, true);
         self.spec_phase_end(true);
         // Back to K drafts / K + 1 rows: pads never match, so the engine accepts at most `w`.
-        let (drafts, verify) = if cut.is_some() {
+        let out = if cut.is_some() {
             widen_outputs(&drafts, &verify, b, w, k)?
         } else {
             (drafts, verify)
         };
+        self.spec_graph_round_done(bucket, k, tier, t0, out)
+            .map(Some)
+    }
 
+    /// Bookkeeping of a replayed round (its sync replays the sync graph of `(bucket, k)`).
+    fn spec_graph_round_done(
+        &mut self,
+        bucket: usize,
+        k: usize,
+        tier: Option<usize>,
+        t0: std::time::Instant,
+        out: (Vec<i32>, Vec<i32>),
+    ) -> Result<(Vec<i32>, Vec<i32>)> {
         let spec = self.spec_mut()?;
         spec.stats.rounds += 1;
         spec.stats.round_ms_sum += t0.elapsed().as_secs_f64() * 1e3;
@@ -482,7 +525,7 @@ impl DeepseekV41Rank {
             g.graph_rounds += 1;
             g.long_rounds += u64::from(tier.is_some());
         }
-        Ok(Some((drafts, verify)))
+        Ok(out)
     }
 
     /// Ctx commit of a sync from the sync graph when its round replayed; `false` = run it eager.
