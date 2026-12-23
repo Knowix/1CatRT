@@ -3,6 +3,7 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python. Zero env lookups. lmem == 0.
 
 #include "fp16_gemm_common.cuh"
+#include "fp16_rows_route.h"
 
 namespace {
 
@@ -1182,8 +1183,8 @@ OnecatStatus try_launch_fp16_decode(OnecatSession sess,
   }
 
   const bool use_skinny =
-      desc->m <= 8 &&
-      (desc->m <= 4 || desc->n < 256 || desc->n > 4096 || desc->k < 1024);
+      fp16_use_skinny_gemv(desc->m, desc->n, desc->k, desc->out_fp32 != 0,
+                           onecat::detail::is_dsv41_comp_rows8_by_env());
   if (use_skinny && (desc->k & 7) == 0 && aligned16) {
     if (desc->out_fp32) {
       launch_skinny_gemv<true>(desc, cu_stream);
