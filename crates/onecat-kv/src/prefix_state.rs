@@ -933,16 +933,17 @@ impl HybridPrefixCache {
                 .entries
                 .iter()
                 .filter(|&(&k, e)| e.ref_count == 0 && pred(k, e))
-                .min_by_key(|(_, e)| e.lru_tick)
+                .min_by_key(|&(&k, e)| (e.lru_tick, k))
                 .map(|(&k, e)| (k, e.cost_priority))?,
             RadixEvictionPolicy::StateCost => self
                 .entries
                 .iter()
                 .filter(|&(&k, e)| e.ref_count == 0 && pred(k, e))
-                .min_by(|(_, a), (_, b)| {
+                .min_by(|(ka, a), (kb, b)| {
                     a.cost_priority
                         .total_cmp(&b.cost_priority)
                         .then_with(|| a.lru_tick.cmp(&b.lru_tick))
+                        .then_with(|| ka.cmp(kb))
                 })
                 .map(|(&k, e)| (k, e.cost_priority))?,
         };
