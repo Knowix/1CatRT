@@ -16,8 +16,8 @@ use tracing::{info, warn};
 
 use super::pd_xfer::PdStageXferPool;
 use super::wire::{
-    WireReader, WireWriter, bind_addr, connect_with_retry, master_bind_host, parse_master_port,
-    read_frame, write_frame,
+    WireReader, WireWriter, connect_with_retry, master_bind_addr, parse_master_port, read_frame,
+    write_frame,
 };
 
 const TAG_PD_HELLO: u8 = 20;
@@ -67,8 +67,8 @@ impl PdClusterTransport {
     /// Binds Stage 0's sideband PD control listener on `pp_master_port + 1` before workers boot.
     pub(crate) fn bind_listener(pp_master: Option<&str>) -> Result<TcpListener> {
         let port = pd_ctrl_port(pp_master)?;
-        let addr = bind_addr(master_bind_host(pp_master), port);
-        let listener = TcpListener::bind(&addr)
+        let addr = master_bind_addr(pp_master, port);
+        let listener = TcpListener::bind(addr)
             .with_context(|| format!("Stage 0 failed to bind PD sideband TCP socket {addr}"))?;
         info!(bind_addr = %addr, "PD sideband control listener ready");
         Ok(listener)
