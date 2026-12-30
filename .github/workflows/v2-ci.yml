@@ -90,6 +90,9 @@ jobs:
       - name: Run C++ CTest ABI layout verification (test_abi_layout)
         run: ctest --test-dir /build/cpp -R test_abi_layout --output-on-failure
 
+      - name: Run CPU-only EXL3 layout, compaction and decode reference tests
+        run: ctest --test-dir /build/cpp -R '^(test_exl3_layout|test_exl3_decode3_ref)$' --no-tests=error --output-on-failure
+
       - name: Check C++/CUDA ELF hygiene (0 libtorch, 0 libpython)
         run: bash tools/v2/check_v2_hygiene.sh --check-elf /build/cpp
 

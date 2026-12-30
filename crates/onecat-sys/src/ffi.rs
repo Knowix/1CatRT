@@ -5565,6 +5565,8 @@ pub const ONECAT_MLA_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 
 /// `onecat_moe_exl3_forward2` / `_gemv2` flags: decode each expert once for up to 8 of its slots.
 pub const ONECAT_MOE_EXL3_F2_GROUP: i32 = 1;
+/// `onecat_moe_exl3_forward3` flags: `n << SHIFT` forces n = 1, 2 or 4 k-slices (0 = automatic).
+pub const ONECAT_MOE_EXL3_F3_SLICES_SHIFT: i32 = 8;
 
 impl Default for OnecatMlaTopkLocalDesc {
     fn default() -> Self {
@@ -7864,6 +7866,17 @@ unsafe extern "C" {
     pub fn onecat_moe_exl3_gemv2(
         sess: OnecatSession,
         desc: *const OnecatMoeExl3GemvDesc,
+        expert_map: *const i32,
+        flags: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_workspace_size3(
+        desc: *const OnecatMoeExl3Desc,
+        out_bytes: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward3(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
         expert_map: *const i32,
         flags: i32,
         stream: OnecatStream,

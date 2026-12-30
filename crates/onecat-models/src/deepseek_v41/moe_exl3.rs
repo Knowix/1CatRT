@@ -21,6 +21,7 @@
 // the rank's local slots, so the same workspace holds ~4x the tokens.
 
 use std::collections::BTreeMap;
+use std::sync::Once;
 
 use anyhow::{Context, Result, bail, ensure};
 use onecat_exl3::exl3::Exl3Linear;
@@ -69,6 +70,19 @@ fn exl3_decode2() -> i32 {
         .unwrap_or(0)
 }
 
+/// `ONECAT_EXL3_DECODE3=1` (default off; any other value = off): steps of at most 256 slots (decode
+/// and verify) go through `onecat_moe_exl3_forward3` (compact groups on the device, one tile read per
+/// expert for all column classes, same output bits as decode2). Larger steps, shapes decode3 does
+/// not take and workspaces too small for it keep the path `ONECAT_EXL3_DECODE2` selects.
+fn decode3_switch(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
+/// decode3 reads trellis tiles 16 bytes at a time: every expert must start at a multiple of 4 words.
+fn offsets_fit_decode3(offs13_words: &[i64], offs2_words: &[i64]) -> bool {
+    offs13_words.iter().chain(offs2_words).all(|o| o % 4 == 0)
+}
+
 /// `ONECAT_EXL3_MOE_TOKEN_CHUNK` (default 256): max tokens per routed MoE launch.
 fn exl3_token_chunk() -> i32 {
     std::env::var("ONECAT_EXL3_MOE_TOKEN_CHUNK")
@@ -106,6 +120,8 @@ pub(super) struct Exl3MoeExperts {
     pub(super) ksplit: i32,
     /// `ONECAT_EXL3_DECODE2` bits (0 = m2 kernels).
     pub(super) decode2: i32,
+    /// `ONECAT_EXL3_DECODE3`, and this layer's tables and buffers fit it.
+    pub(super) decode3: bool,
     /// Grouped prefill path from this many tokens per step (0 = off; read once at load).
     pub(super) prefill_min_tokens: i32,
     /// EP only: `[num_experts] i32` global -> local id (-1 = owned by another rank).
@@ -376,6 +392,19 @@ fn upload_exl3_experts(
     } else {
         None
     };
+    let decode3 = decode3_switch(std::env::var("ONECAT_EXL3_DECODE3").ok().as_deref()) && {
+        let fits = offsets_fit_decode3(&tables.offs13_words, &tables.offs2_words)
+            && [PackPart::W1, PackPart::W3, PackPart::W2]
+                .iter()
+                .all(|p| (DevicePtr::from_buf(&parts[p]).as_ptr() as usize).is_multiple_of(16));
+        if !fits {
+            tracing::warn!(
+                layer,
+                "ONECAT_EXL3_DECODE3=1: trellis not 16-byte aligned, layer stays on decode2"
+            );
+        }
+        fits
+    };
     let ex = Exl3MoeExperts {
         g2l,
         offs13: upload(sess, &tables.offs13_words, stream)?,
@@ -386,9 +415,20 @@ fn upload_exl3_experts(
         tables,
         ksplit: exl3_ksplit(),
         decode2: exl3_decode2(),
+        decode3,
         prefill_min_tokens: exl3_prefill_min_tokens(),
     };
     ops_mem::stream_sync(stream)?;
+    if ex.decode3 {
+        static ACTIVE: Once = Once::new();
+        ACTIVE.call_once(|| {
+            tracing::info!(
+                ksplit = ex.ksplit,
+                decode2_fallback = ex.decode2,
+                "ONECAT_EXL3_DECODE3=1: EXL3 decode3 active for steps of up to 256 slots"
+            );
+        });
+    }
     tracing::info!(
         layer,
         rank = slice.rank,
@@ -432,6 +472,43 @@ impl DeepseekV41Rank {
     }
 }
 
+/// decode3 for the whole step (global ids, mapped in-kernel). `false` = not launched: the step has
+/// more than 256 slots, a shape decode3 does not take, or needs more workspace than there is. The
+/// choice depends on shapes only, so a captured graph and its replays agree.
+fn try_forward3(
+    sess: &Session,
+    ex: &Exl3MoeExperts,
+    desc: &OnecatMoeExl3Desc,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let Some(need) = ops_moe::moe_exl3_workspace_size3(desc)? else {
+        return Ok(false);
+    };
+    if need > desc.workspace_bytes {
+        static SMALL: Once = Once::new();
+        SMALL.call_once(|| {
+            tracing::warn!(
+                need,
+                have = desc.workspace_bytes,
+                tokens = desc.num_tokens,
+                "EXL3 decode3: workspace too small for this step, using decode2"
+            );
+        });
+        return Ok(false);
+    }
+    let map = ex.g2l.as_ref().map(DevicePtr::from_buf);
+    ops_moe::moe_exl3_forward3(sess, desc, map, 0, stream)?;
+    static RAN: Once = Once::new();
+    RAN.call_once(|| {
+        tracing::info!(
+            tokens = desc.num_tokens,
+            workspace = need,
+            "EXL3 decode3: first onecat_moe_exl3_forward3 launch"
+        );
+    });
+    Ok(true)
+}
+
 /// The routed EXL3 MoE of one layer: `hidden` FP16 `[T, H]`, router `ids` (global, `[T, top_k]`
 /// i32) and `weights` (`[T, top_k]` f32) -> `out` FP32 `[T, H]` (overwritten; partial over the
 /// rank's experts). EP: the ids are copied into the head of `ws` and remapped to local ids there.
@@ -459,6 +536,19 @@ pub(super) fn exl3_routed_forward(
     };
     // Grouped prefill (W6) takes the whole step and reads local ids only.
     let grouped = ex.prefill_min_tokens > 0 && num_tokens >= ex.prefill_min_tokens;
+    if ex.decode3
+        && !grouped
+        && try_forward3(
+            sess,
+            ex,
+            &ex.desc(
+                hidden, ids, weights, out, ws, ws_bytes, 0, num_tokens, top_k,
+            ),
+            stream,
+        )?
+    {
+        return Ok(());
+    }
     // decode2 bit 4: the kernels map the router's global ids themselves (not on the grouped path,
     // which keeps the D2D copy + remap below).
     let map = match &ex.g2l {
@@ -517,4 +607,37 @@ pub(super) fn exl3_routed_forward(
         t0 += nt;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode3_is_off_unless_one() {
+        assert!(decode3_switch(Some("1")));
+        for v in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("2"),
+            Some("true"),
+            Some(" 1"),
+        ] {
+            assert!(!decode3_switch(v), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn decode3_needs_16_byte_offsets() {
+        // One expert is (k / 16) (n / 16) tiles of 4 * K2 words: dense packing always fits.
+        let words = |k2: i64| (5120 / 16) * (2304 / 16) * 4 * k2;
+        let mut offs = vec![0i64];
+        for k2 in [2, 3, 4, 5, 3] {
+            offs.push(offs[offs.len() - 1] + words(k2));
+        }
+        assert!(offsets_fit_decode3(&offs, &offs));
+        assert!(!offsets_fit_decode3(&offs, &[0, 6]));
+        assert!(!offsets_fit_decode3(&[2], &offs));
+    }
 }

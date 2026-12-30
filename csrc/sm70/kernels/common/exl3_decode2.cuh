@@ -56,9 +56,9 @@ __host__ __device__ __forceinline__ constexpr int floor_div32(int v) {
 template <int K2, int CLS>
 struct LaneRole2 {
   int q, j, tile, c, g, word0;  // word0 = first word index in the tile (may be -1)
-  __device__ __forceinline__ LaneRole2() {
+  __device__ __forceinline__ LaneRole2() : LaneRole2(static_cast<int>(threadIdx.x & 31)) {}
+  __host__ __device__ __forceinline__ explicit LaneRole2(int lane) {
     using C = ClassGeo<K2, CLS>;
-    const int lane = threadIdx.x & 31;
     q = (lane >> 2) & 3;
     j = (lane >> 4) * 4 + (lane & 3);
     if constexpr (C::kOdd) {
@@ -73,11 +73,28 @@ struct LaneRole2 {
   }
 };
 
+// Host builds of the window extraction (CPU tests) need plain C++ forms of the
+// two intrinsics; device code is the intrinsic itself.
+__host__ __device__ __forceinline__ uint32_t funnel_l(uint32_t lo, uint32_t hi, int r) {
+#ifdef __CUDA_ARCH__
+  return __funnelshift_l(lo, hi, r);
+#else
+  return r == 0 ? hi : (hi << r) | (lo >> (32 - r));
+#endif
+}
+__host__ __device__ __forceinline__ uint32_t mid_bytes(uint32_t t) {  // bytes 1..2 of t
+#ifdef __CUDA_ARCH__
+  return __byte_perm(t, 0u, 0x4421);
+#else
+  return (t >> 8) & 0xffffu;
+#endif
+}
+
 // Window (16-bit state) starting at bit P of the lane's word stream w[0..].
 // Offsets 0 / 8 / 16 cost one instruction; others share a funnel shift with
 // the window 16 bits away when there is one (same expression -> CSE).
 template <int P, int NW>
-__device__ __forceinline__ uint32_t win16(const uint32_t (&w)[NW]) {
+__host__ __device__ __forceinline__ uint32_t win16(const uint32_t (&w)[NW]) {
   constexpr int i = P >> 5, r = P & 31;
   static_assert(P >= 0 && P + 16 <= NW * 32, "window outside the lane's words");
   if constexpr (r == 0) {
@@ -85,15 +102,15 @@ __device__ __forceinline__ uint32_t win16(const uint32_t (&w)[NW]) {
   } else if constexpr (r == 16) {
     return w[i] & 0xffffu;
   } else if constexpr (r == 8) {
-    return __byte_perm(w[i], 0u, 0x4421);
+    return mid_bytes(w[i]);
   } else if constexpr (r < 16) {
     if constexpr (i >= 1) {
-      return __funnelshift_l(w[i], w[i - 1], r + 16) & 0xffffu;
+      return funnel_l(w[i], w[i - 1], r + 16) & 0xffffu;
     } else {
       return (w[i] >> (16 - r)) & 0xffffu;
     }
   } else {
-    return __funnelshift_l(w[i + 1], w[i], r) >> 16;
+    return funnel_l(w[i + 1], w[i], r) >> 16;
   }
 }
 
@@ -152,19 +169,19 @@ struct WinPlan {
 // Bits [A, A + 32) of the lane's stream (zeros past the last word; a partner
 // window never reaches there: see the plan).
 template <int A, int NW>
-__device__ __forceinline__ uint32_t anchor32(const uint32_t (&w)[NW]) {
+__host__ __device__ __forceinline__ uint32_t anchor32(const uint32_t (&w)[NW]) {
   constexpr int i = A >> 5, r = A & 31;
   if constexpr (r == 0) {
     return w[i];
   } else if constexpr (i + 1 < NW) {
-    return __funnelshift_l(w[i + 1], w[i], r);
+    return funnel_l(w[i + 1], w[i], r);
   } else {
     return w[i] << r;
   }
 }
 
 template <int K2, int CLS, int IDX, int NW>
-__device__ __forceinline__ uint32_t plan_win(const uint32_t (&w)[NW]) {
+__host__ __device__ __forceinline__ uint32_t plan_win(const uint32_t (&w)[NW]) {
   using Pl = WinPlan<K2, CLS>;
   constexpr int P = Pl::kD.pos[IDX], A = Pl::kD.anchor[IDX], M = Pl::kD.mode[IDX];
   if constexpr (M == 3) {
@@ -173,7 +190,7 @@ __device__ __forceinline__ uint32_t plan_win(const uint32_t (&w)[NW]) {
     const uint32_t t = anchor32<A, NW>(w);
     if constexpr (M == 0) return t >> 16;
     else if constexpr (M == 1) return t & 0xffffu;
-    else return __byte_perm(t, 0u, 0x4421);
+    else return mid_bytes(t);
   }
 }
 

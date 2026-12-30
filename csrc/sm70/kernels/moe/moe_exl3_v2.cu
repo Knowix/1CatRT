@@ -29,23 +29,20 @@
 #include "../common/sm70_common.cuh"
 #include "../common/exl3_trellis.cuh"
 #include "../common/exl3_decode2.cuh"
+#include "moe_exl3_shared.cuh"
 
 namespace {
 
+using namespace onecat::sm70::exl3_moe;  // helpers shared with moe_exl3_v3.cu
 using onecat::sm70::exl3::ClassGeo;
-using onecat::sm70::exl3::decode_column2;
 using onecat::sm70::exl3::fwht128;
 using onecat::sm70::exl3::Geo;
-using onecat::sm70::exl3::H2U32;
 using onecat::sm70::exl3::kCbMul1;
 using onecat::sm70::exl3::LaneRole2;
-using onecat::sm70::exl3::mma884;
-using onecat::sm70::exl3::perm_elem;
 
 constexpr int kWarps = 4;       // gemv: warps per block, each a k-slice (as moe_exl3.cu)
 constexpr int kMinBlocks = 6;   // gemv: blocks per SM (regs <= 80; no spill)
 constexpr int kRows = 8;        // m8n8k4 A rows = slots per group
-constexpr int kGlueWarps = 4;
 constexpr int kMaxKSplit = 8;
 constexpr int kMaxGridY = 65535;
 constexpr int kMinK2 = 2;
@@ -69,12 +66,6 @@ struct Gemv2Args {
   int32_t k, n, ksplit, uniform_k2, group;
   int64_t split_stride;
 };
-
-__device__ __forceinline__ int slot_expert(const int32_t* __restrict__ ids,
-                                           const int32_t* __restrict__ map, int s) {
-  const int g = ids[s];
-  return (map == nullptr || g < 0) ? g : map[g];
-}
 
 // Identical to moe_exl3.cu (the k partition decides the fp32 summation order).
 __device__ __forceinline__ void warp_range(int lo, int hi, int warp, int& a, int& b) {
@@ -125,14 +116,6 @@ __device__ void group_rows(const Gemv2Args& g, int s, int e, int* rows, int* nro
 
 // Words of k-tile `ko` (word offset from tile a): word 0 (ring wrap for g = 0
 // lanes) and words 1 .. NW-1, consecutive.
-// Keeps a pointer in registers (stops nvcc re-deriving it from kernel
-// parameters with 64-bit LEA chains at every load).
-template <typename T>
-__device__ __forceinline__ const T* pin_ptr(const T* p) {
-  asm volatile("" : "+l"(p));
-  return p;
-}
-
 template <int NW>
 __device__ __forceinline__ void load_words(uint32_t (&w)[NW], const uint32_t* __restrict__ p0,
                                            const uint32_t* __restrict__ p1, uint32_t ko) {
@@ -140,30 +123,6 @@ __device__ __forceinline__ void load_words(uint32_t (&w)[NW], const uint32_t* __
   const uint32_t* q = p1 + ko;
 #pragma unroll
   for (int m = 1; m < NW; ++m) w[m] = __ldg(q + (m - 1));
-}
-
-__device__ __forceinline__ void load_x(uint4& lo, uint4& hi, const half* __restrict__ px,
-                                       uint32_t xo, bool on) {
-  if (on) {
-    const uint4* q = reinterpret_cast<const uint4*>(px + xo);
-    lo = __ldg(q);
-    hi = __ldg(q + 1);
-  }
-}
-
-// One k-tile: decode the lane's column (4 runs) and 4 m8n8k4, in the order
-// of moe_exl3.cu's mma_ktiles (u = 0..3).
-template <int K2, int CLS, int NW>
-__device__ __forceinline__ void tile_mma(float (&d)[8], const uint32_t (&w)[NW],
-                                         const uint4& lo, const uint4& hi) {
-  uint32_t bb[4][2];
-  decode_column2<K2, CLS, kCbMul1, NW>(w, bb);
-  const uint32_t a0[2] = {lo.x, lo.y}, a1[2] = {lo.z, lo.w};
-  const uint32_t a2[2] = {hi.x, hi.y}, a3[2] = {hi.z, hi.w};
-  mma884(d, a0, bb[0]);
-  mma884(d, a1, bb[1]);
-  mma884(d, a2, bb[2]);
-  mma884(d, a3, bb[3]);
 }
 
 // One block's share: columns of class CLS in column group `grp`, rows
@@ -308,32 +267,9 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
 // ---- glue: moe_exl3.cu's pre / mid / post with expert_map and the
 // pair-permuted x' / h storage; arithmetic unchanged, op for op ----
 
-__device__ __forceinline__ void load4h(const half* p, float (&v)[4]) {
-  const uint2 r = *reinterpret_cast<const uint2*>(p);
-  H2U32 a, b;
-  a.u = r.x;
-  b.u = r.y;
-  const float2 f0 = __half22float2(a.h), f1 = __half22float2(b.h);
-  v[0] = f0.x;
-  v[1] = f0.y;
-  v[2] = f1.x;
-  v[3] = f1.y;
-}
-
-// Elements o .. o + 3 (o % 4 == 0) of a pair-permuted row: two half2 stores.
-__device__ __forceinline__ void store4h_perm(half* row, int o, const float (&v)[4]) {
-  H2U32 a, b;
-  a.h = __floats2half2_rn(v[0], v[1]);
-  b.h = __floats2half2_rn(v[2], v[3]);
-  *reinterpret_cast<uint32_t*>(row + perm_elem(o)) = a.u;
-  *reinterpret_cast<uint32_t*>(row + perm_elem(o + 2)) = b.u;
-}
-
 __device__ __forceinline__ int glue_offset() {
   return (blockIdx.x * kGlueWarps + (threadIdx.x >> 5)) * 128 + (threadIdx.x & 31) * 4;
 }
-
-int glue_blocks(int width) { return (width / 128 + kGlueWarps - 1) / kGlueWarps; }
 
 __global__ void __launch_bounds__(kGlueWarps * 32)
     exl3_moe_pre2_kernel(const half* __restrict__ x, const int32_t* __restrict__ ids,
