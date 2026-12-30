@@ -33,6 +33,8 @@ mod verify;
 mod weights;
 
 #[cfg(test)]
+mod init_tests;
+#[cfg(test)]
 mod tests;
 
 use std::sync::{Arc, Mutex};

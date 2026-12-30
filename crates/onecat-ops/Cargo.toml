@@ -8,3 +8,7 @@ license.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 onecat-sys.workspace = true
+
+[features]
+# Test-only constructors; enabled through dev-dependencies, never in a release build.
+test-support = ["onecat-sys/test-support"]

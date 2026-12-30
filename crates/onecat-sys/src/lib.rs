@@ -221,6 +221,16 @@ impl Session {
         Ok(Self { raw })
     }
 
+    /// A session with no GPU behind it, for CPU-only tests of code that takes a `&Session`.
+    /// Its streams are null, and binding a thread or allocating VRAM fails with
+    /// `ONECAT_ERR_INVALID_ARG`.
+    #[cfg(feature = "test-support")]
+    pub fn detached() -> Self {
+        Self {
+            raw: ptr::null_mut(),
+        }
+    }
+
     #[inline]
     pub fn raw(&self) -> ffi::OnecatSession {
         self.raw
