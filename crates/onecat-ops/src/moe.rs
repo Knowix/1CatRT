@@ -129,9 +129,8 @@ pub fn moe_exl3_workspace_size3(desc: &OnecatMoeExl3Desc) -> Result<Option<usize
 }
 
 /// EXL3 decode3 routed MoE (`onecat_moe_exl3_forward3`): meant to give the same output bits as
-/// [`moe_exl3_forward2`] at the same ksplit. `expert_map` as there; `flags` = forced k-slices
-/// (`ONECAT_MOE_EXL3_F3_SLICES_SHIFT`, benchmarks only), 0 = automatic. Trellis buffers must be
-/// 16-byte aligned and the expert offsets multiples of 4 words.
+/// [`moe_exl3_forward2`] at the same ksplit. `expert_map` as there; `flags` is reserved, must be 0.
+/// Trellis buffers must be 16-byte aligned and the expert offsets multiples of 4 words.
 #[inline]
 pub fn moe_exl3_forward3(
     sess: &Session,

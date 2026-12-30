@@ -151,7 +151,7 @@ void test_fwd3_size() {
                         L.tok_off >= L.active + S * sizeof(lay::ActiveSlot) &&
                         L.rows >= L.tok_off + (static_cast<size_t>(T) + 1) * 4 &&
                         L.total == L.rows + L.r.total &&
-                        L.r.total == lay::rows_layout(S, sh.H, sh.I, sh.Z == 1 ? 4 : sh.Z).total;
+                        L.r.total == lay::rows_layout(S, sh.H, sh.I, sh.Z).total;
       const bool ok = st == ONECAT_OK && bytes == L.total && ends && L.rows % 256 == 0;
       bad += !ok;
       EXPECT(ok, "decode3 size H=%d I=%d Z=%d T=%d: %zu, layout %zu", sh.H, sh.I, sh.Z, T, bytes, L.total);
@@ -268,20 +268,17 @@ void test_work_items() {
   for (const int Z : {1, 2, 4}) {
     for (const int nproj : {1, 2}) {
       for (int G = 0; G <= 48; ++G) {
-        for (const int force : {0, 1, 2, 4}) {
-          const int slices = lay::pick_slices(G, Z, force), ncol = nproj == 2 ? 18 : 40;
-          const int planes = lay::planes3(Z), Q = lay::kQuarters * Z;
-          const bool apart = lay::quarters_apart(slices, Z);
-          bool ok = slices >= 1 && slices <= planes && Q % slices == 0 && (Z == 1 || slices == Z);
-          std::vector<int> hits(static_cast<size_t>(G) * nproj * Q * ncol, 0);
+        // Production: slice = split-K part (its 4 quarters are the block's warps),
+        // n / 32 column blocks. Benchmark variants: slice = quarter, n / 128.
+        for (const bool variant : {false, true}) {
+          const int slices = variant ? lay::kQuarters * Z : Z;
+          const int ncol = (nproj == 2 ? 2304 : 5120) / (variant ? 128 : 32);
+          bool ok = true;
+          std::vector<int> hits(static_cast<size_t>(G) * nproj * slices * ncol, 0);
           for (int it = 0; ok && it < G * nproj * slices * ncol; ++it) {
             const lay::WorkItem w = lay::work_item(it, nproj, slices, ncol);
             ok = w.group < G && w.proj < nproj && w.slice < slices && w.col < ncol;
-            for (int q = w.slice * (Q / slices); ok && q < (w.slice + 1) * (Q / slices); ++q) {
-              // Not apart: a slice is one split-K part (its 4 quarters share plane z).
-              ok = (apart ? q : w.slice) < planes && (apart || q / lay::kQuarters == w.slice);
-              if (ok) ++hits[((static_cast<size_t>(w.group) * nproj + w.proj) * Q + q) * ncol + w.col];
-            }
+            if (ok) ++hits[((static_cast<size_t>(w.group) * nproj + w.proj) * slices + w.slice) * ncol + w.col];
           }
           for (const int h : hits) ok = ok && h == 1;
           bad += !ok;
@@ -290,7 +287,7 @@ void test_work_items() {
       }
     }
   }
-  std::printf("[%s] decode3 work items cover every quarter once, within the planes: %ld wrong\n",
+  std::printf("[%s] decode3 work items cover every (group, projection, slice, column block) once: %ld wrong\n",
               bad ? "FAIL" : "PASS", bad);
 }
 

@@ -2,23 +2,24 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // SPDX-FileCopyrightText: Copyright (c) 2025 Turboderp (ExLlamaV3, MIT; see NOTICE)
 //
-// 1CatRT V2 — EXL3 "decode3" block geometry (host + device): 4 warps share the
-// 8 n-tiles (128 columns) of one k-tile, read from global memory once.
+// 1CatRT V2 — block geometry of the benchmark-only gemv3 variants
+// (exl3_gemv3_variants.cuh; host + device), not used by the library: 4 warps
+// share the 8 n-tiles (128 columns) of one k-tile.
 //
 // One k-tile group is 8 tiles x 4 K2 words = 32 K2 contiguous words = 8 K2
 // uint4 (256 / 384 / 512 / 640 B for K2 = 2 / 3 / 4 / 5). Lane l loads chunk l
 // and, for K2 = 5, chunk 32 + l: every byte is requested once.
-// The warps then decode from shared memory with decode2's class-uniform lanes:
+// The warps decode with decode2's class-uniform lanes:
 //   odd K2 : warp w = class w (4 classes of 8 tiles x 4 columns);
 //   even K2: warp w = class w & 1 of tiles 4 (w >> 1) .. + 3 (2 classes of
 //            4 tiles x 8 columns, twice).
 // Consecutive columns of a class start K2 (odd) or K2 / 2 (even) words apart,
 // so a warp's word m has bank conflicts only at K2 = 4 and at the ring wrap.
-// All functions here are pure, so tests/test_exl3_decode3_ref.cu runs the
+// All functions here are pure, so test_exl3_decode3_ref.cu runs the
 // kernel's own index maths on the CPU.
 #pragma once
 
-#include "exl3_decode2.cuh"
+#include "kernels/common/exl3_decode2.cuh"
 
 namespace onecat {
 namespace sm70 {

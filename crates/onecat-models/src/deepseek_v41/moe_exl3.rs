@@ -71,14 +71,15 @@ fn exl3_decode2() -> i32 {
 }
 
 /// `ONECAT_EXL3_DECODE3=1` (default off; any other value = off): steps of at most 256 slots (decode
-/// and verify) go through `onecat_moe_exl3_forward3` (compact groups on the device, one tile read per
-/// expert for all column classes, same output bits as decode2). Larger steps, shapes decode3 does
-/// not take and workspaces too small for it keep the path `ONECAT_EXL3_DECODE2` selects.
+/// and verify) go through `onecat_moe_exl3_forward3` (compact groups on the device, same output bits
+/// as decode2). Larger steps, shapes decode3 does not take and workspaces too small for it keep the
+/// path `ONECAT_EXL3_DECODE2` selects.
 fn decode3_switch(v: Option<&str>) -> bool {
     v == Some("1")
 }
 
-/// decode3 reads trellis tiles 16 bytes at a time: every expert must start at a multiple of 4 words.
+/// decode3 reads word pairs (8 bytes) at K2 = 4 and its interface asks for whole 4-word units, as
+/// ExLlamaV3 tiles are: every expert must start at a multiple of 4 words.
 fn offsets_fit_decode3(offs13_words: &[i64], offs2_words: &[i64]) -> bool {
     offs13_words.iter().chain(offs2_words).all(|o| o % 4 == 0)
 }

@@ -6,7 +6,7 @@
 // and tests/test_exl3_layout.cpp, so the size the query returns and the rows
 // the forward accepts cannot drift apart. Every array is padded to 256 B.
 // The decode3 path (moe_exl3_v3.cu) adds its control block, its compact group
-// list and its slice rule here, as plain functions the CPU tests run too.
+// list and its work items here, as plain functions the CPU tests run too.
 
 #pragma once
 
@@ -90,7 +90,6 @@ inline size_t grouped_workspace_bytes(size_t S, size_t E, size_t H, size_t I, si
 constexpr int kGroupRows = 8;       // m8n8k4 A rows = slots per group
 constexpr int kMaxSlots3 = 256;     // slots the in-kernel compaction handles
 constexpr int kQuarters = 4;        // fp32 sub-chains per split-K part (decode2's 4 warps)
-constexpr int kFillGroupSlices = 12;  // slice while groups * slices stays <= this
 
 // One expert decode serving up to 8 slots. Unused rows are -1.
 struct GroupDesc {
@@ -105,26 +104,12 @@ struct ActiveSlot {
 };
 
 struct Ctl3 {
-  int32_t num_groups, num_active, slices;
+  int32_t num_groups, num_active;
 };
 
-// fp32 partial planes the workspace holds per slot. ksplit 1: one per quarter,
-// so any slice count can store its quarters apart; ksplit > 1: one per part.
-ONECAT_EXL3_HD int planes3(int ksplit) { return ksplit == 1 ? kQuarters : ksplit; }
-
-// k-slices per (group, projection, column group). ksplit 1: 4 / 2 / 1, the most
-// that keep groups * slices <= kFillGroupSlices (about one work item per
-// resident block for the 5120 x 2304 experts; an unmeasured default). `force`
-// (1, 2 or 4) overrides it. ksplit > 1: the parts themselves.
-ONECAT_EXL3_HD int pick_slices(int groups, int ksplit, int force) {
-  if (ksplit != 1) return ksplit;
-  if (force == 1 || force == 2 || force == 4) return force;
-  if (groups * 4 <= kFillGroupSlices) return 4;
-  return groups * 2 <= kFillGroupSlices ? 2 : 1;
-}
-
 // gemv3 work items: item = ((group * nproj + proj) * slices + slice) * ncol + col
-// (col = one of the n / 128 column groups).
+// (slice = split-K part, col = one of the n / 32 blocks of columns; the benchmark
+// variants take slice = k-quarter and n / 128 blocks).
 struct WorkItem {
   int32_t group, proj, slice, col;
 };
@@ -132,9 +117,6 @@ ONECAT_EXL3_HD WorkItem work_item(int item, int nproj, int slices, int ncol) {
   const int zc = item / ncol, gp = zc / slices;
   return WorkItem{gp / nproj, gp % nproj, zc % slices, item % ncol};
 }
-// slices > ksplit: a slice's quarters are stored apart (plane = quarter);
-// otherwise a slice is one split-K part, summed in the block (plane = slice).
-ONECAT_EXL3_HD bool quarters_apart(int slices, int ksplit) { return slices != ksplit; }
 
 // Every quarter must be the same whole number of k-tiles (then the ranges are
 // exactly those of decode2's ksplit_range / warp_range).
@@ -173,8 +155,8 @@ ONECAT_EXL3_HD void fill_group(const int32_t* e, int S, int s, GroupDesc* g) {
   for (int i = n; i < kGroupRows; ++i) g->rows[i] = -1;
 }
 
-// decode3 workspace: control arrays at the head, then rows_layout with
-// planes3(Z) fp32 planes.
+// decode3 workspace: control arrays at the head, then rows_layout with `planes`
+// fp32 planes (ksplit; the benchmark variants use 4 * ksplit).
 struct Fwd3Layout {
   size_t ctl, counters, groups, active, tok_off;
   size_t rows;  // offset of `r`
@@ -182,7 +164,7 @@ struct Fwd3Layout {
   size_t total;
 };
 
-inline Fwd3Layout fwd3_layout(size_t T, size_t top_k, size_t H, size_t I, size_t Z) {
+inline Fwd3Layout fwd3_layout(size_t T, size_t top_k, size_t H, size_t I, size_t planes) {
   const size_t S = T * top_k;
   Fwd3Layout L{};
   size_t off = 0;
@@ -192,7 +174,7 @@ inline Fwd3Layout fwd3_layout(size_t T, size_t top_k, size_t H, size_t I, size_t
   L.active = off;   off += align256(S * sizeof(ActiveSlot));
   L.tok_off = off;  off += align256((T + 1) * kIntBytes);
   L.rows = off;
-  L.r = rows_layout(S, H, I, static_cast<size_t>(planes3(static_cast<int>(Z))));
+  L.r = rows_layout(S, H, I, planes);
   L.total = off + L.r.total;
   return L;
 }

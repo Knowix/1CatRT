@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
 // SPDX-FileCopyrightText: Copyright (c) 2025 Turboderp (ExLlamaV3, MIT; see NOTICE)
 // 1CatRT V2 — EXL3 decode3 path (onecat_moe_exl3_forward3) against forward2 + GROUP
-// (the live ONECAT_EXL3_DECODE2=7 path), one V100. Needs a GPU.
+// (the live ONECAT_EXL3_DECODE2=7 path), one V100. Needs a GPU. See --help.
 //   1. output BIT-IDENTICAL (memcmp) for T = 1, 2, 3, 4, 5, 8 on random trellises
-//      with mixed rates K2 = 2..5: ksplit 1 / 2 / 4, automatic and forced slices,
-//      local ids and an EP expert_map, routings: distinct, shared experts, all on
-//      one expert (more than 8 slots), no local expert; a rerun gives the same
-//      bits; nothing is written past the workspace size.
+//      with mixed rates K2 = 2..5: ksplit 1 / 2 / 4, local ids and an EP
+//      expert_map, routings: distinct, shared experts, all on one expert (more
+//      than 8 slots), no local expert; a rerun gives the same bits; nothing is
+//      written past the workspace size. ksplit 1 also runs the two benchmark-only
+//      gemv variants (exl3_gemv3_variants.cuh).
 //   2. CUDA graph: one captured forward3 replayed after the ids change in place
 //      still equals forward2 (the launch grids do not depend on the routing).
-//   3. --bench-ep [--rates <l0_rates.txt>] [--rounds N]: an EP4 layer on one V100
-//      (4 owners x 96 experts, uniform 6-of-384 routing), forward2 vs forward3 at
-//      T = 1, 2, 3, 4, 5, 8: alternating rounds, median [min, max] over rounds of the
-//      mean slowest-owner time; --bench-only skips 1 and 2; --slices N forces N.
+//   3. --bench-ep: an EP4 layer on one V100 (4 owners x 96 experts, uniform 6-of-384
+//      routing), forward2 against forward3 and / or the variants in alternating
+//      rounds: median [min, max] over rounds of the mean slowest-owner time.
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero getenv().
 
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 #include "onecat/types.h"
+
+#include "exl3_gemv3_variants.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -39,6 +41,21 @@ namespace {
 constexpr int kH = 5120, kI = 2304, kTopK = 6;
 constexpr int kGroupFlag = ONECAT_MOE_EXL3_F2_GROUP;
 constexpr size_t kGuard = 4096;
+
+// What computes a layer. kDirect / kStaged exist in this program only.
+enum Arm { kDecode2, kProd, kDirect, kStaged, kArms };
+const char* const kArmName[] = {"decode2", "prod", "no-staging", "staging-nobranch"};
+
+OnecatStatus arm_workspace(Arm a, const OnecatMoeExl3Desc* d, size_t* bytes) {
+  if (a == kDecode2) return onecat_moe_exl3_workspace_size(d, bytes);
+  return a == kProd ? onecat_moe_exl3_workspace_size3(d, bytes) : variant_workspace_size(d, bytes);
+}
+OnecatStatus arm_forward(Arm a, OnecatSession sess, const OnecatMoeExl3Desc* d, const int32_t* map,
+                         OnecatStream stream) {
+  if (a == kDecode2) return onecat_moe_exl3_forward2(sess, d, map, kGroupFlag, stream);
+  if (a == kProd) return onecat_moe_exl3_forward3(sess, d, map, 0, stream);
+  return variant_forward(a == kStaged, sess, d, map, stream);
+}
 int g_failures = 0;
 
 #define CHECK_OK(expr)                                                                     \
@@ -177,29 +194,25 @@ bool same(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
-// slices < 0: forward2 + GROUP; else forward3 with that forced slice count (0 = automatic).
-bool run(const Layer& m, int T, int ksplit, int slices, const Dev<uint16_t>& x, const Dev<int32_t>& ids,
+bool run(const Layer& m, int T, int ksplit, Arm arm, const Dev<uint16_t>& x, const Dev<int32_t>& ids,
          const Dev<int32_t>* map, const Dev<float>& w, OnecatSession sess, OnecatStream stream,
          std::vector<float>& out) {
   Dev<float> dout(static_cast<size_t>(T) * kH);
   cudaMemset(dout.p, 0x7f, dout.n * sizeof(float));
   OnecatMoeExl3Desc d = m.desc(T, ksplit, x.p, ids.p, w.p, dout.p);
   size_t bytes = 0;
-  if (slices < 0) CHECK_OK(onecat_moe_exl3_workspace_size(&d, &bytes));
-  else CHECK_OK(onecat_moe_exl3_workspace_size3(&d, &bytes));
+  CHECK_OK(arm_workspace(arm, &d, &bytes));
   Dev<uint8_t> ws(bytes + kGuard);
   cudaMemset(ws.p, 0xA5, ws.n);  // stale workspace content must not matter
   d.workspace = ws.p;
   d.workspace_bytes = bytes;
-  const int32_t* mp = map ? map->p : nullptr;
-  if (slices < 0) CHECK_OK(onecat_moe_exl3_forward2(sess, &d, mp, kGroupFlag, stream));
-  else CHECK_OK(onecat_moe_exl3_forward3(sess, &d, mp, slices << ONECAT_MOE_EXL3_F3_SLICES_SHIFT, stream));
+  CHECK_OK(arm_forward(arm, sess, &d, map ? map->p : nullptr, stream));
   CHECK_CUDA(cudaDeviceSynchronize());
   out = dout.get();
   std::vector<uint8_t> guard(kGuard);
   CHECK_CUDA(cudaMemcpy(guard.data(), ws.p + bytes, kGuard, cudaMemcpyDeviceToHost));
   if (std::any_of(guard.begin(), guard.end(), [](uint8_t b) { return b != 0xA5; })) {
-    std::fprintf(stderr, "[FAIL] write past the workspace (T=%d ksplit=%d slices=%d)\n", T, ksplit, slices);
+    std::fprintf(stderr, "[FAIL] write past the workspace (T=%d ksplit=%d %s)\n", T, ksplit, kArmName[arm]);
     ++g_failures;
     return false;
   }
@@ -247,18 +260,22 @@ bool test_identity(const Layer& m, OnecatSession sess, OnecatStream stream) {
       const Dev<int32_t> dids(ids), dglob(glob);
       for (const int ks : {1, 2, 4}) {
         std::vector<float> ref, o;
-        if (!run(m, T, ks, -1, x, dids, nullptr, w, sess, stream, ref)) return false;
-        bool a = true, b = true;
-        for (const int slices : {0, 0, 1, 2, 4}) {  // 0 twice: rerun
-          if (!run(m, T, ks, slices, x, dids, nullptr, w, sess, stream, o)) return false;
-          a = a && same(ref, o);
-          if (!run(m, T, ks, slices, x, dglob, &dmap, w, sess, stream, o)) return false;
-          b = b && same(ref, o);
+        if (!run(m, T, ks, kDecode2, x, dids, nullptr, w, sess, stream, ref)) return false;
+        for (const Arm arm : {kProd, kDirect, kStaged}) {
+          if (arm != kProd && ks != 1) continue;  // the variants take whole 4-k-tile passes only
+          bool a = true, b = true;
+          for (int rerun = 0; rerun < 2; ++rerun) {
+            if (!run(m, T, ks, arm, x, dids, nullptr, w, sess, stream, o)) return false;
+            a = a && same(ref, o);
+            if (!run(m, T, ks, arm, x, dglob, &dmap, w, sess, stream, o)) return false;
+            b = b && same(ref, o);
+          }
+          ok = ok && a && b;
+          g_failures += !(a && b);
+          std::printf("[%s] %-16s == forward2+GROUP T=%d ksplit=%d %-10s: local ids %s, expert_map %s\n",
+                      a && b ? "PASS" : "FAIL", kArmName[arm], T, ks, kRoutingName[r], a ? "same" : "DIFF",
+                      b ? "same" : "DIFF");
         }
-        ok = ok && a && b;
-        g_failures += !(a && b);
-        std::printf("[%s] forward3 == forward2+GROUP T=%d ksplit=%d %-10s: local ids %s, expert_map %s\n",
-                    a && b ? "PASS" : "FAIL", T, ks, kRoutingName[r], a ? "same" : "DIFF", b ? "same" : "DIFF");
       }
     }
   }
@@ -291,7 +308,7 @@ bool test_graph(const Layer& m, OnecatSession sess, OnecatStream stream) {
     CHECK_OK(onecat_stream_sync(stream));
     const std::vector<float> got = out.get();
     std::vector<float> ref;
-    if (!run(m, T, 1, -1, x, ids, nullptr, w, sess, stream, ref)) return false;
+    if (!run(m, T, 1, kDecode2, x, ids, nullptr, w, sess, stream, ref)) return false;
     const bool s = same(ref, got);
     ok = ok && s;
     g_failures += !s;
@@ -313,7 +330,16 @@ double time_us(const F& f, int n) {
   return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / n;
 }
 
-bool bench_ep(const std::string& rates, int rounds, int slices, OnecatSession sess) {
+struct BenchOpts {
+  std::string rates = "l0_rates.txt";
+  int rounds = 5;
+  std::vector<Arm> arms = {kDecode2, kProd};  // [0] = decode2, the reference
+  std::vector<int> rows = {1, 2, 3, 4, 5, 8};
+};
+
+bool bench_ep(const BenchOpts& opt, OnecatSession sess) {
+  const std::string& rates = opt.rates;
+  const int rounds = opt.rounds, na = static_cast<int>(opt.arms.size());
   const int G = 384, owners = 4, draws = 16;
   std::vector<int32_t> r13(G, 3), r2(G, 3);
   if (FILE* f = std::fopen(rates.c_str(), "r")) {
@@ -343,8 +369,8 @@ bool bench_ep(const std::string& rates, int rounds, int slices, OnecatSession se
   }
   std::printf("[BENCH-EP] 4 owners x 96 experts, uniform 6-of-384, ksplit 1, %d draws, %d alternating rounds; us per layer, slowest owner, median [min, max]\n",
               draws, rounds);
-  for (const int T : {1, 2, 3, 4, 5, 8}) {
-    std::vector<double> t2, t3;
+  for (const int T : opt.rows) {
+    std::vector<std::vector<double>> times(na);
     const Dev<uint16_t> x(hidden(rng, T));
     const Dev<float> w(weights(rng, T));
     Dev<float> out(static_cast<size_t>(T) * kH);
@@ -360,46 +386,97 @@ bool bench_ep(const std::string& rates, int rounds, int slices, OnecatSession se
       return v;
     }()));
     OnecatMoeExl3Desc d = layers[0]->desc(T, 1, x.p, ids[0]->p, w.p, out.p);
-    size_t b2 = 0, b3 = 0;
-    CHECK_OK(onecat_moe_exl3_workspace_size(&d, &b2));
-    CHECK_OK(onecat_moe_exl3_workspace_size3(&d, &b3));
-    Dev<uint8_t> ws(std::max(b2, b3));
+    size_t most = 0;
+    for (const Arm arm : opt.arms) {
+      size_t bytes = 0;
+      CHECK_OK(arm_workspace(arm, &d, &bytes));
+      most = std::max(most, bytes);
+    }
+    Dev<uint8_t> ws(most);
     OnecatStatus bad = ONECAT_OK;
     for (int r = 0; r < rounds; ++r) {
-      double sum[2] = {0, 0};
+      std::vector<double> sum(na, 0.0);
       for (int k = 0; k < draws; ++k) {
-        double worst[2] = {0, 0};
+        std::vector<double> worst(na, 0.0);
         for (int o = 0; o < owners; ++o) {
           d = layers[o]->desc(T, 1, x.p, ids[k]->p, w.p, out.p);
           d.workspace = ws.p;
           d.workspace_bytes = ws.n;
-          const auto f2 = [&] {
-            const OnecatStatus s = onecat_moe_exl3_forward2(sess, &d, maps[o]->p, kGroupFlag, nullptr);
-            if (s != ONECAT_OK) bad = s;
-          };
-          const auto f3 = [&] {
-            const OnecatStatus s = onecat_moe_exl3_forward3(sess, &d, maps[o]->p,
-                                                            slices << ONECAT_MOE_EXL3_F3_SLICES_SHIFT, nullptr);
-            if (s != ONECAT_OK) bad = s;
-          };
-          for (int arm = 0; arm < 2; ++arm) {  // the order alternates per round
-            const int which = arm ^ (r & 1);
-            worst[which] = std::max(worst[which], which ? time_us(f3, 20) : time_us(f2, 20));
+          for (int i = 0; i < na; ++i) {  // the order rotates per round
+            const int which = (i + r) % na;
+            const double us = time_us([&] {
+              const OnecatStatus s = arm_forward(opt.arms[which], sess, &d, maps[o]->p, nullptr);
+              if (s != ONECAT_OK) bad = s;
+            }, 20);
+            worst[which] = std::max(worst[which], us);
           }
         }
-        sum[0] += worst[0];
-        sum[1] += worst[1];
+        for (int i = 0; i < na; ++i) sum[i] += worst[i];
       }
-      t2.push_back(sum[0] / draws);
-      t3.push_back(sum[1] / draws);
+      for (int i = 0; i < na; ++i) times[i].push_back(sum[i] / draws);
     }
     CHECK_OK(bad);
     CHECK_CUDA(cudaDeviceSynchronize());
-    std::sort(t2.begin(), t2.end());
-    std::sort(t3.begin(), t3.end());
-    const double m2 = t2[t2.size() / 2], m3 = t3[t3.size() / 2];
-    std::printf("[BENCH-EP] T=%d | forward2+GROUP+map %7.1f [%.1f, %.1f] | forward3 %7.1f [%.1f, %.1f] | %+.1f %%\n", T,
-                m2, t2.front(), t2.back(), m3, t3.front(), t3.back(), 100.0 * (m3 / m2 - 1.0));
+    double ref = 0.0;
+    for (int i = 0; i < na; ++i) {
+      std::vector<double>& t = times[i];
+      std::sort(t.begin(), t.end());
+      const double med = t[t.size() / 2];
+      if (i == 0) ref = med;
+      std::printf("[BENCH-EP] T=%d | %-16s %7.1f [%.1f, %.1f] | %+.1f %% vs decode2\n", T, kArmName[opt.arms[i]],
+                  med, t.front(), t.back(), 100.0 * (med / ref - 1.0));
+    }
+  }
+  return true;
+}
+
+void usage() {
+  std::printf(
+      "test_exl3_decode3 [options]   one V100; without options: bit-identity and graph-replay checks\n"
+      "  --bench-ep          also time an EP4 layer, decode2 against the --variant arms\n"
+      "  --bench-only        only the timing\n"
+      "  --variant LIST      arms to time, comma separated, or all (default prod):\n"
+      "      prod              production gemv3, what ONECAT_EXL3_DECODE3=1 runs\n"
+      "      no-staging        A: first decode3 block shape (8 n-tiles, one k-quarter), tile words\n"
+      "                        loaded straight into registers\n"
+      "      staging-nobranch  B: same block, tile words through shared memory, 4 k-tiles per\n"
+      "                        barrier as a compile-time count (no per-k-tile branch)\n"
+      "      A - B = the staging; prod - A = the block shape. A and B are not in the library.\n"
+      "  --rows LIST         rows (tokens) to time, comma separated (default 1,2,3,4,5,8)\n"
+      "  --rounds N          alternating rounds (default 5)\n"
+      "  --rates FILE        'expert w13_K2 w2_K2' per line, 384 experts (default l0_rates.txt)\n"
+      "  --slices 4          accepted for old command lines: every arm always uses 4 k-slices\n");
+}
+
+std::vector<std::string> split(const std::string& s) {
+  std::vector<std::string> out;
+  for (size_t at = 0; at <= s.size();) {
+    const size_t end = std::min(s.find(',', at), s.size());
+    out.push_back(s.substr(at, end - at));
+    at = end + 1;
+  }
+  return out;
+}
+
+bool parse_arms(const std::string& list, std::vector<Arm>& arms) {
+  arms = {kDecode2};
+  for (const std::string& name : split(list)) {
+    bool known = false;
+    for (int a = kProd; a < kArms; ++a) {
+      if (name != "all" && name != kArmName[a]) continue;
+      known = true;
+      if (std::find(arms.begin(), arms.end(), static_cast<Arm>(a)) == arms.end()) arms.push_back(static_cast<Arm>(a));
+    }
+    if (!known) return false;
+  }
+  return true;
+}
+
+bool parse_rows(const std::string& list, std::vector<int>& rows) {
+  rows.clear();
+  for (const std::string& v : split(list)) {
+    rows.push_back(std::atoi(v.c_str()));
+    if (rows.back() < 1 || rows.back() * kTopK > 256) return false;
   }
   return true;
 }
@@ -407,19 +484,36 @@ bool bench_ep(const std::string& rates, int rounds, int slices, OnecatSession se
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::string rates = "l0_rates.txt";
+  BenchOpts opt;
   bool bench = false, only = false;
-  int rounds = 5, slices = 0;
   for (int i = 1; i < argc; ++i) {
-    if (!std::strcmp(argv[i], "--bench-ep")) bench = true;
-    else if (!std::strcmp(argv[i], "--bench-only")) bench = only = true;
-    else if (!std::strcmp(argv[i], "--rates") && i + 1 < argc) rates = argv[++i];
-    else if (!std::strcmp(argv[i], "--rounds") && i + 1 < argc) rounds = std::max(1, std::atoi(argv[++i]));
-    else if (!std::strcmp(argv[i], "--slices") && i + 1 < argc) slices = std::atoi(argv[++i]) & 7;
-    else {
-      std::fprintf(stderr, "unknown argument %s\n", argv[i]);
+    const std::string arg = argv[i], val = i + 1 < argc ? argv[i + 1] : "";
+    bool ok = true, takes = true;
+    if (arg == "--help" || arg == "-h") {
+      usage();
+      return 0;
+    } else if (arg == "--bench-ep" || arg == "--bench-only") {
+      bench = true;
+      only = only || arg == "--bench-only";
+      takes = false;
+    } else if (arg == "--variant") {
+      ok = parse_arms(val, opt.arms);
+    } else if (arg == "--rows") {
+      ok = parse_rows(val, opt.rows);
+    } else if (arg == "--rates") {
+      opt.rates = val;
+    } else if (arg == "--rounds") {
+      opt.rounds = std::max(1, std::atoi(val.c_str()));
+    } else if (arg == "--slices") {
+      ok = val == "4";
+    } else {
+      ok = false;
+    }
+    if (!ok || (takes && i + 1 >= argc)) {
+      std::fprintf(stderr, "bad argument %s %s (see --help)\n", arg.c_str(), takes ? val.c_str() : "");
       return 2;
     }
+    i += takes;
   }
   OnecatSession sess = nullptr;
   if (onecat_session_create(0, &sess) != ONECAT_OK) {
@@ -434,7 +528,7 @@ int main(int argc, char** argv) {
     ok = test_identity(m, sess, stream) && ok;
     ok = test_graph(m, sess, stream) && ok;
   }
-  if (bench) ok = bench_ep(rates, rounds, slices, sess) && ok;
+  if (bench) ok = bench_ep(opt, sess) && ok;
   onecat_session_destroy(sess);
   if (ok && g_failures == 0) {
     std::printf("\n[PASS] test_exl3_decode3\n");

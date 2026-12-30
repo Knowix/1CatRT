@@ -394,15 +394,12 @@ OnecatStatus onecat_moe_exl3_gemv2(OnecatSession sess,
 // decode3 path (opt-in, kernels/moe/moe_exl3_v3.cu), for decode / verify steps:
 // meant to be bit-identical to onecat_moe_exl3_forward2 at the same ksplit.
 // Local slots are compacted on the device (no host sync, fixed grids: safe in
-// CUDA graphs), each expert is read and decoded once for up to 8 slots, and
-// ksplit 1 is sliced further by the number of local experts. Its own workspace
-// size (more fp32 partial planes). ONECAT_ERR_UNSUPPORTED (use forward2) if
-// num_tokens * top_k > 256, or hidden / 16 or intermediate / 16 is not a multiple
-// of 4 * ksplit. Trellis buffers 16-byte aligned, expert offsets multiples of 4
-// words (ExLlamaV3 tiles are; not checked here: offsets live on the device).
-// flags: slices << ONECAT_MOE_EXL3_F3_SLICES_SHIFT forces 1, 2 or 4 k-slices at
-// ksplit 1 (benchmarks); 0 = automatic. Same bits either way.
-#define ONECAT_MOE_EXL3_F3_SLICES_SHIFT 8
+// CUDA graphs) and each expert is decoded once for up to 8 slots, always over 4
+// k-slices per split-K part. Its own workspace size. ONECAT_ERR_UNSUPPORTED (use
+// forward2) if num_tokens * top_k > 256, or hidden / 16 or intermediate / 16 is not
+// a multiple of 4 * ksplit. Trellis buffers 16-byte aligned, expert offsets
+// multiples of 4 words (ExLlamaV3 tiles are; not checked here: offsets live on the
+// device). flags: reserved, must be 0.
 OnecatStatus onecat_moe_exl3_workspace_size3(const OnecatMoeExl3Desc* desc,
                                              size_t* out_bytes);
 OnecatStatus onecat_moe_exl3_forward3(OnecatSession sess,
