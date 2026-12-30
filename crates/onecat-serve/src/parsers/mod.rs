@@ -25,7 +25,7 @@ use onecat_engine::FinishReason;
 use crate::chat_template::mistral_chat::is_mistral_ident;
 use crate::chat_templates_deepseek::is_deepseek_v41_ident;
 
-pub(crate) use dsml::{DSML_V32_BLOCK_OPENS, DSML_V41_BLOCK_OPENS};
+pub(crate) use dsml::{DSML_V32_IMPLICIT_TOOL_OPENS, DSML_V41_IMPLICIT_TOOL_OPENS};
 pub(crate) use gemma4::find_gemma4_close_tag;
 pub(crate) use hermes::{find_hermes_close_tag, find_json_close_tag};
 pub(crate) use mistral_tools::has_mistral_closed_call;
@@ -209,8 +209,8 @@ impl OutputStreamParser {
         let reasoning = if parse_reasoning {
             let extra_tool_ends = if parse_tools {
                 match family {
-                    ParserFamily::DeepSeekV41 => DSML_V41_BLOCK_OPENS,
-                    ParserFamily::DeepSeekV32 => DSML_V32_BLOCK_OPENS,
+                    ParserFamily::DeepSeekV41 => DSML_V41_IMPLICIT_TOOL_OPENS,
+                    ParserFamily::DeepSeekV32 => DSML_V32_IMPLICIT_TOOL_OPENS,
                     _ => &[],
                 }
             } else {

@@ -8,6 +8,15 @@ use super::{
     parse_complete_with_finish,
 };
 
+/// Implicit thinking with drifted `<thinking>...</thinking>` tags and no `</think>`.
+const V41_DRIFTED: &str = concat!(
+    "<thinking>\nNeed to inspect the repository.\n</thinking>\n",
+    "<｜DSML｜ calls>\n",
+    "<｜DSML｜ invoke name=\"bash\">\n",
+    "<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la</｜DSML｜ parameter>\n",
+    "</｜DSML｜ invoke>\n",
+    "</｜DSML｜ calls>",
+);
 const V41_OMITTED_CLOSE: &str = concat!(
     "Need to inspect the repository.\n",
     "<｜DSML｜ calls>\n",
@@ -241,6 +250,124 @@ fn dsml_v41_truncated_frame_after_omitted_close() {
         FinishReason::Length,
     );
     assert_parsed(&parsed, Some("Plan.\n"), "", &[]);
+}
+
+// ---- Paired `<thinking>` drift and bare invoke (upstream PR 2460) ----
+
+/// Both drifted tags are stripped, so later turns never see nested thinking tags.
+#[test]
+fn dsml_v41_paired_thinking_drift_then_tool_call() {
+    assert_both_modes(
+        ParserFamily::DeepSeekV41,
+        V41_DRIFTED,
+        true,
+        true,
+        Some("\nNeed to inspect the repository.\n"),
+        "",
+        &[("bash", "{\"command\":\"ls -la\"}")],
+    );
+}
+
+#[test]
+fn paired_thinking_drift_then_plain_answer() {
+    assert_both_modes(
+        ParserFamily::DeepSeekV41,
+        "<thinking>\nLet me compute 6*7.\n</thinking>\n42",
+        true,
+        true,
+        Some("\nLet me compute 6*7.\n"),
+        "42",
+        &[],
+    );
+}
+
+#[test]
+fn dsml_v41_unclosed_thinking_drift_then_tool_call() {
+    assert_both_modes(
+        ParserFamily::DeepSeekV41,
+        &V41_DRIFTED.replace("</thinking>\n", ""),
+        true,
+        true,
+        Some("\nNeed to inspect the repository.\n"),
+        "",
+        &[("bash", "{\"command\":\"ls -la\"}")],
+    );
+}
+
+/// Both `</think>` and the `<｜DSML｜ calls>` wrapper are missing.
+#[test]
+fn dsml_v41_bare_invoke_closes_thinking() {
+    let text = concat!(
+        "Checking disk space.\n",
+        "<｜DSML｜ invoke name=\"bash\">\n",
+        "<｜DSML｜ parameter name=\"command\" string=\"true\">df -h</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>",
+    );
+    assert_both_modes(
+        ParserFamily::DeepSeekV41,
+        text,
+        true,
+        true,
+        Some("Checking disk space.\n"),
+        "",
+        &[("bash", "{\"command\":\"df -h\"}")],
+    );
+}
+
+#[test]
+fn dsml_v32_bare_invoke_closes_thinking() {
+    let text = concat!(
+        "Searching.\n",
+        "<｜DSML｜invoke name=\"lookup\">\n",
+        "<｜DSML｜parameter name=\"q\" string=\"true\">V100</｜DSML｜parameter>\n",
+        "</｜DSML｜invoke>",
+    );
+    assert_both_modes(
+        ParserFamily::DeepSeekV32,
+        text,
+        true,
+        true,
+        Some("Searching.\n"),
+        "",
+        &[("lookup", "{\"q\":\"V100\"}")],
+    );
+}
+
+/// `/v1/responses` streaming yields one reasoning item and one function call.
+#[test]
+fn responses_stream_paired_thinking_drift_then_tool_call() {
+    let mut driver = crate::responses::ResponsesStreamDriver::new(
+        "resp_ds_test".to_string(),
+        "DeepSeek-V4.1-Flash".to_string(),
+        1_700_000_000,
+        64,
+        OutputStreamParser::new(ParserFamily::DeepSeekV41, true, true, true),
+    );
+    let mut events = Vec::new();
+    let total = V41_DRIFTED.chars().count();
+    for (i, ch) in V41_DRIFTED.chars().enumerate() {
+        let finish = (i + 1 == total).then_some(FinishReason::Stop);
+        events.extend(driver.push_token(ch.encode_utf8(&mut [0u8; 4]), finish, 64, i + 1));
+    }
+    let completed = events
+        .iter()
+        .find(|(kind, _)| *kind == "response.completed")
+        .expect("response.completed event");
+    let body: serde_json::Value = serde_json::from_str(&completed.1).expect("valid json");
+    let outputs = body["response"]["output"].as_array().expect("output array");
+    assert_eq!(
+        outputs.len(),
+        2,
+        "expected reasoning + function_call: {outputs:?}"
+    );
+    assert_eq!(outputs[0]["type"], "reasoning");
+    assert_eq!(
+        outputs[0]["content"][0]["text"],
+        "\nNeed to inspect the repository.\n"
+    );
+    assert_eq!(outputs[1]["type"], "function_call");
+    assert_eq!(outputs[1]["name"], "bash");
+    assert_eq!(outputs[1]["arguments"], "{\"command\":\"ls -la\"}");
 }
 
 // ---- Behavior that must not change ----
