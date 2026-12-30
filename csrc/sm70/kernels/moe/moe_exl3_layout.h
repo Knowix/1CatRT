@@ -5,10 +5,19 @@
 // onecat_moe_exl3_grouped_workspace_size, the grouped forward's row capacity
 // and tests/test_exl3_layout.cpp, so the size the query returns and the rows
 // the forward accepts cannot drift apart. Every array is padded to 256 B.
+// The decode3 path (moe_exl3_v3.cu) adds its control block, its compact group
+// list and its work items here, as plain functions the CPU tests run too.
 
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+
+#if defined(__CUDACC__)
+#define ONECAT_EXL3_HD __host__ __device__ inline
+#else
+#define ONECAT_EXL3_HD inline
+#endif
 
 namespace onecat::sm70::exl3_layout {
 
@@ -74,6 +83,100 @@ inline size_t rows_capacity(size_t bytes, size_t H, size_t I, size_t Z) {
 // Grouped workspace with no halving: index arrays + rows for every slot.
 inline size_t grouped_workspace_bytes(size_t S, size_t E, size_t H, size_t I, size_t Z) {
   return grouped_index_layout(S, E).total + rows_layout(S, H, I, Z).total;
+}
+
+// ---- decode3 (onecat_moe_exl3_forward3) ----
+
+constexpr int kGroupRows = 8;       // m8n8k4 A rows = slots per group
+constexpr int kMaxSlots3 = 256;     // slots the in-kernel compaction handles
+constexpr int kQuarters = 4;        // fp32 sub-chains per split-K part (decode2's 4 warps)
+
+// One expert decode serving up to 8 slots. Unused rows are -1.
+struct GroupDesc {
+  int32_t expert;
+  int32_t nrows;
+  int32_t rows[kGroupRows];
+};
+static_assert(sizeof(GroupDesc) == 40, "GroupDesc layout");
+
+struct ActiveSlot {
+  int32_t slot, expert;
+};
+
+struct Ctl3 {
+  int32_t num_groups, num_active;
+};
+
+// gemv3 work items: item = ((group * nproj + proj) * slices + slice) * ncol + col
+// (slice = split-K part, col = one of the n / 32 blocks of columns; the benchmark
+// variants take slice = k-quarter and n / 128 blocks).
+struct WorkItem {
+  int32_t group, proj, slice, col;
+};
+ONECAT_EXL3_HD WorkItem work_item(int item, int nproj, int slices, int ncol) {
+  const int zc = item / ncol, gp = zc / slices;
+  return WorkItem{gp / nproj, gp % nproj, zc % slices, item % ncol};
+}
+
+// Every quarter must be the same whole number of k-tiles (then the ranges are
+// exactly those of decode2's ksplit_range / warp_range).
+inline bool quarters_ok(size_t k, size_t Z) {
+  return Z >= 1 && k % 16 == 0 && k >= 64 * Z && (k / 16) % (kQuarters * Z) == 0;
+}
+
+// Compaction, one slot at a time; e[S] = local expert per slot (< 0 = not this
+// rank). Pure functions of (e, S, s): the kernel's threads and the CPU test run
+// the same code.
+ONECAT_EXL3_HD int slot_rank(const int32_t* e, int s) {  // earlier slots of the same expert
+  if (e[s] < 0) return -1;
+  int r = 0;
+  for (int t = 0; t < s; ++t) r += e[t] == e[s] ? 1 : 0;
+  return r;
+}
+ONECAT_EXL3_HD bool rank_leads(int rank) { return rank >= 0 && (rank & (kGroupRows - 1)) == 0; }
+ONECAT_EXL3_HD int active_before(const int32_t* e, int s) {
+  int n = 0;
+  for (int t = 0; t < s; ++t) n += e[t] >= 0 ? 1 : 0;
+  return n;
+}
+ONECAT_EXL3_HD int leaders_before(const int32_t* rank, int s) {
+  int n = 0;
+  for (int t = 0; t < s; ++t) n += rank_leads(rank[t]) ? 1 : 0;
+  return n;
+}
+// The group led by slot s: s and the next up to 7 slots of its expert.
+ONECAT_EXL3_HD void fill_group(const int32_t* e, int S, int s, GroupDesc* g) {
+  int n = 0;
+  for (int t = s; t < S && n < kGroupRows; ++t) {
+    if (e[t] == e[s]) g->rows[n++] = t;
+  }
+  g->expert = e[s];
+  g->nrows = n;
+  for (int i = n; i < kGroupRows; ++i) g->rows[i] = -1;
+}
+
+// decode3 workspace: control arrays at the head, then rows_layout with `planes`
+// fp32 planes (ksplit; the benchmark variants use 4 * ksplit).
+struct Fwd3Layout {
+  size_t ctl, counters, groups, active, tok_off;
+  size_t rows;  // offset of `r`
+  FwdLayout r;
+  size_t total;
+};
+
+inline Fwd3Layout fwd3_layout(size_t T, size_t top_k, size_t H, size_t I, size_t planes) {
+  const size_t S = T * top_k;
+  Fwd3Layout L{};
+  size_t off = 0;
+  L.ctl = off;      off += align256(sizeof(Ctl3));
+  L.counters = off; off += align256(2 * kIntBytes);
+  L.groups = off;   off += align256(S * sizeof(GroupDesc));
+  L.active = off;   off += align256(S * sizeof(ActiveSlot));
+  L.tok_off = off;  off += align256((T + 1) * kIntBytes);
+  L.rows = off;
+  L.r = rows_layout(S, H, I, planes);
+  L.total = off + L.r.total;
+  return L;
 }
 
 }  // namespace onecat::sm70::exl3_layout

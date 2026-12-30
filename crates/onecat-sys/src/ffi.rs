@@ -7868,6 +7868,17 @@ unsafe extern "C" {
         flags: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_workspace_size3(
+        desc: *const OnecatMoeExl3Desc,
+        out_bytes: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward3(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        expert_map: *const i32,
+        flags: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_moe_exl3_grouped_workspace_size(
         desc: *const OnecatMoeExl3Desc,
         out_bytes: *mut usize,

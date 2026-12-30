@@ -391,6 +391,22 @@ OnecatStatus onecat_moe_exl3_gemv2(OnecatSession sess,
                                    const int32_t* expert_map, int32_t flags,
                                    OnecatStream stream);
 
+// decode3 path (opt-in, kernels/moe/moe_exl3_v3.cu), for decode / verify steps:
+// meant to be bit-identical to onecat_moe_exl3_forward2 at the same ksplit.
+// Local slots are compacted on the device (no host sync, fixed grids: safe in
+// CUDA graphs) and each expert is decoded once for up to 8 slots, always over 4
+// k-slices per split-K part. Its own workspace size. ONECAT_ERR_UNSUPPORTED (use
+// forward2) if num_tokens * top_k > 256, or hidden / 16 or intermediate / 16 is not
+// a multiple of 4 * ksplit. Trellis buffers 16-byte aligned, expert offsets
+// multiples of 4 words (ExLlamaV3 tiles are; not checked here: offsets live on the
+// device). flags: reserved, must be 0.
+OnecatStatus onecat_moe_exl3_workspace_size3(const OnecatMoeExl3Desc* desc,
+                                             size_t* out_bytes);
+OnecatStatus onecat_moe_exl3_forward3(OnecatSession sess,
+                                      const OnecatMoeExl3Desc* desc,
+                                      const int32_t* expert_map, int32_t flags,
+                                      OnecatStream stream);
+
 // Prefill variant of onecat_moe_exl3_forward (same desc, same output): slots
 // are grouped per local expert so each decoded tile serves all of an
 // expert's tokens. Each output row is meant to be bit-identical to the

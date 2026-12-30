@@ -523,3 +523,86 @@ fn exl3_v9b_plan() -> Result<()> {
     }
     Ok(())
 }
+
+/// `ONECAT_EXL3_DECODE3` against the live decode2 path (`ONECAT_EXL3_DECODE2=7`) through the engine's
+/// `exl3_routed_forward`, on layer 0's real tensors: same output bits for 1, 2, 3, 4, 5 and 8 rows on
+/// every EP4 rank. GPU `ONECAT_INTEG_GPU` (default 0), checkpoint `ONECAT_EXL3_DIR`.
+#[test]
+#[ignore = "GPU + Mia checkpoint: decode3 == decode2 on real routed experts"]
+fn exl3_decode3_matches_decode2() -> Result<()> {
+    let Some(mia) = std::env::var_os("ONECAT_EXL3_DIR") else {
+        eprintln!("skip: ONECAT_EXL3_DIR not set");
+        return Ok(());
+    };
+    let dev: i32 = std::env::var("ONECAT_INTEG_GPU")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let sess = Session::new(dev)?;
+    let stream = sess.compute_stream();
+    let st = onecat_exl3::dsv41::open_dsv41_text(Path::new(&mia))?;
+    let lins = onecat_exl3::exl3::collect_linears(&st)?;
+    let (k, h, experts) = (6usize, 5120usize, 384usize);
+    let ws = sess.alloc_buffer(64 << 20)?;
+    for rank in 0..4 {
+        let slice = RankSlice {
+            tp: 4,
+            rank,
+            split: ExpertSplit::ExpertParallel,
+        };
+        let mut ex = load_exl3_layer_experts(&sess, &st, &lins, 0, experts, slice, stream)?;
+        ex.decode2 = 7;
+        for t in [1usize, 2, 3, 4, 5, 8] {
+            let hidden: Vec<u16> = noise(t * h, 11 + t as u64, 0.5)
+                .into_iter()
+                .map(f32_to_f16)
+                .collect();
+            let weights: Vec<f32> = (0..t * k).map(|i| 0.05 + 0.01 * (i % 23) as f32).collect();
+            // Distinct ids within a token; tokens overlap in some of them, as verify rows do.
+            let ids: Vec<i32> = (0..t * k)
+                .map(|i| ((i % k * 61 + i / k * 7 * (i % 2)) % experts) as i32)
+                .collect();
+            let d_h = sess.alloc_buffer(hidden.len() * 2)?;
+            let d_ids = sess.alloc_buffer(ids.len() * 4)?;
+            let d_w = sess.alloc_buffer(weights.len() * 4)?;
+            let d_y = sess.alloc_buffer(t * h * 4)?;
+            d_h.copy_from_host_slice(&hidden, stream)?;
+            d_ids.copy_from_host_slice(&ids, stream)?;
+            d_w.copy_from_host_slice(&weights, stream)?;
+            let probe = ex_desc_probe(&ex, &d_h, &d_ids, &d_w, &d_y, t);
+            let need = ops_moe::moe_exl3_workspace_size3(&probe)?;
+            ensure!(
+                need.is_some_and(|n| n <= ws.len()),
+                "T={t}: decode3 would not run ({need:?})"
+            );
+            let mut bits: Vec<Vec<u32>> = Vec::new();
+            for decode3 in [false, true] {
+                ex.decode3 = decode3;
+                exl3_routed_forward(
+                    &sess,
+                    &ex,
+                    DevicePtr::from_buf(&d_h),
+                    DevicePtr::from_buf(&d_ids),
+                    DevicePtr::from_buf(&d_w),
+                    DeviceMutPtr::from_buf(&d_y),
+                    k as i32,
+                    t as i32,
+                    DeviceMutPtr::from_buf(&ws),
+                    ws.len(),
+                    stream,
+                )?;
+                let mut y = vec![0f32; t * h];
+                d_y.copy_to_host_slice(&mut y, stream)?;
+                ops_mem::stream_sync(stream)?;
+                bits.push(y.into_iter().map(f32::to_bits).collect());
+            }
+            let diff = bits[0].iter().zip(&bits[1]).filter(|(a, b)| a != b).count();
+            println!(
+                "DECODE3 rank {rank} T={t}: {diff} of {} values differ",
+                t * h
+            );
+            ensure!(diff == 0, "rank {rank} T={t}: decode3 != decode2");
+        }
+    }
+    Ok(())
+}

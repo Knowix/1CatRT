@@ -114,6 +114,36 @@ pub fn moe_exl3_forward2(
     Ok(())
 }
 
+/// Workspace bytes needed by [`moe_exl3_forward3`] for `desc`'s shapes; `None` if decode3 does not
+/// support them (more than 256 slots, or k-tiles not a multiple of 4 * ksplit): use
+/// [`moe_exl3_forward2`] then.
+#[inline]
+pub fn moe_exl3_workspace_size3(desc: &OnecatMoeExl3Desc) -> Result<Option<usize>> {
+    let mut bytes = 0usize;
+    let st = unsafe { ffi::onecat_moe_exl3_workspace_size3(desc, &mut bytes) };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(None);
+    }
+    check(st)?;
+    Ok(Some(bytes))
+}
+
+/// EXL3 decode3 routed MoE (`onecat_moe_exl3_forward3`): meant to give the same output bits as
+/// [`moe_exl3_forward2`] at the same ksplit. `expert_map` as there; `flags` is reserved, must be 0.
+/// Trellis buffers must be 16-byte aligned and the expert offsets multiples of 4 words.
+#[inline]
+pub fn moe_exl3_forward3(
+    sess: &Session,
+    desc: &OnecatMoeExl3Desc,
+    expert_map: Option<DevicePtr>,
+    flags: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let map = expert_map.map_or(std::ptr::null(), |p| p.as_typed_ptr::<i32>());
+    check(unsafe { ffi::onecat_moe_exl3_forward3(sess.raw(), desc, map, flags, stream) })?;
+    Ok(())
+}
+
 /// EXL3 decode2 gemv (`onecat_moe_exl3_gemv2`): x in decode2's pair-permuted k order.
 #[inline]
 pub fn moe_exl3_gemv2(
