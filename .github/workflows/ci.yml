@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust fmt, clippy, build and GPU-free tests on GitHub-hosted runners.
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+# A new push to a PR cancels that PR's older run; runs on main always finish.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Rust fmt & clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # With no toolchain argument, rustup installs the channel in rust-toolchain.toml.
+      - name: Install the pinned Rust toolchain
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          rustup component add rustfmt clippy
+          rustc --version
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path crates/Cargo.toml --all -- --check
+
+      # Clippy never links, so it does not need lib1cat_sm70.so.
+      - name: Clippy (-D warnings)
+        run: cargo clippy --manifest-path crates/Cargo.toml --workspace --locked --all-targets -- -D warnings
+
+  build-and-test:
+    name: Rust build & GPU-free tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Provides nvcc, the CUDA runtime and cuBLAS. nvcc compiles for sm_70 without a GPU.
+    container:
+      image: nvidia/cuda:12.8.0-devel-ubuntu22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      RUSTUP_HOME: /usr/local/rustup
+      CARGO_HOME: /usr/local/cargo
+      # onecat-sys/build.rs links lib1cat_sm70.so from here and adds it to the rpath.
+      ONECAT_SM70_LIB_DIR: /build/cpp
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cmake curl git ninja-build zstd
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain none
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          "$CARGO_HOME/bin/rustup" toolchain install --profile minimal --no-self-update
+          "$CARGO_HOME/bin/rustc" --version
+
+      - name: Cache cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates
+
+      - name: Build native lib1cat_sm70.so (sm_70)
+        run: |
+          cmake -S csrc/sm70 -B "$ONECAT_SM70_LIB_DIR" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=70
+          cmake --build "$ONECAT_SM70_LIB_DIR" --target 1cat_sm70 -j"$(nproc)"
+
+      - name: Build workspace
+        run: cargo build --manifest-path crates/Cargo.toml --workspace --locked
+
+      # Tests marked #[ignore] need a V100 or model files, so plain `cargo test` skips them.
+      - name: Run GPU-free tests
+        run: |
+          LD_LIBRARY_PATH="$ONECAT_SM70_LIB_DIR:${LD_LIBRARY_PATH:-}" \
+            cargo test --manifest-path crates/Cargo.toml --workspace --locked --no-fail-fast
