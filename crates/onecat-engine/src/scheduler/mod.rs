@@ -1302,3 +1302,7 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+
+#[cfg(test)]
+#[path = "prefix_evict_repeat_tests.rs"]
+mod prefix_evict_repeat_tests;
