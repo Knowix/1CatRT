@@ -42,6 +42,11 @@ namespace exl3 {
 constexpr int kCb3Inst = 0;
 constexpr int kCbMcg = 1;
 constexpr int kCbMul1 = 2;
+// decode2 only: mul1 without its affine step. The fp16 value is the exact
+// integer h in [1024, 2044]; the weight is h * kMul1Inv + kMul1Bias.
+constexpr int kCbMul1Raw = 3;
+constexpr float kMul1Inv = 0.00676727294921875f;  // fp16 0x1eee
+constexpr float kMul1Bias = -10.3828125f;         // fp16 0xc931
 
 union H2U32 {
   half2 h;
@@ -57,7 +62,10 @@ __device__ __forceinline__ uint32_t cb_lop3(uint32_t x) {
 // in the low half). Bit-identical to ExLlamaV3 decode_3inst_2<cb>.
 template <int CB>
 __device__ __forceinline__ uint32_t decode2(uint32_t s0, uint32_t s1) {
-  if constexpr (CB == kCbMul1) {
+  if constexpr (CB == kCbMul1Raw) {
+    const uint32_t x0 = s0 * 0x83DCD12Du, x1 = s1 * 0x83DCD12Du;
+    return __byte_perm(__dp4a(x0, 0x01010101u, 0x6400u), __dp4a(x1, 0x01010101u, 0x6400u), 0x5410u);
+  } else if constexpr (CB == kCbMul1) {
     const uint32_t x0 = s0 * 0x83DCD12Du, x1 = s1 * 0x83DCD12Du;
     const uint32_t sum0 = __dp4a(x0, 0x01010101u, 0x6400u);
     const uint32_t sum1 = __dp4a(x1, 0x01010101u, 0x6400u);

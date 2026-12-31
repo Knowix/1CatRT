@@ -378,14 +378,18 @@ OnecatStatus onecat_moe_exl3_forward(OnecatSession sess,
 // expert_ids are global router ids, mapped in-kernel to local ids (-1 =
 // other rank). flags: ONECAT_MOE_EXL3_F2_GROUP decodes each expert once for
 // up to 8 of its slots (same bits as per-slot; used when 1 < slots <= 256).
+// ONECAT_MOE_EXL3_F2_AFFINE_HOIST (forward2 only): the mul1 scale and bias are
+// applied once per output, not per weight. NOT bit-identical: weights are no
+// longer rounded to fp16 (relative change ~2e-4). Same workspace size.
 #define ONECAT_MOE_EXL3_F2_GROUP 1
+#define ONECAT_MOE_EXL3_F2_AFFINE_HOIST 2
 OnecatStatus onecat_moe_exl3_forward2(OnecatSession sess,
                                       const OnecatMoeExl3Desc* desc,
                                       const int32_t* expert_map, int32_t flags,
                                       OnecatStream stream);
 // Gemv of the decode2 path (tests / benchmarks): x in decode2 pair-permuted
 // order per 16-element k-tile (half2 pairs 0,4,1,5,2,6,3,7); n multiple of
-// 128; per-slot mode only (group_expert must be NULL); flags as above.
+// 128; per-slot mode only (group_expert must be NULL); flags: GROUP only.
 OnecatStatus onecat_moe_exl3_gemv2(OnecatSession sess,
                                    const OnecatMoeExl3GemvDesc* desc,
                                    const int32_t* expert_map, int32_t flags,

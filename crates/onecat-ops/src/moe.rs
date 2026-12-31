@@ -100,7 +100,8 @@ pub fn moe_exl3_forward(
 
 /// EXL3 decode2 routed MoE (`onecat_moe_exl3_forward2`): same output bits as
 /// [`moe_exl3_forward`] at the same ksplit. `expert_map` (optional `[E_global]` i32): the ids in
-/// `desc` are global and mapped to local in-kernel. `flags`: `ONECAT_MOE_EXL3_F2_GROUP`.
+/// `desc` are global and mapped to local in-kernel. `flags`: `ONECAT_MOE_EXL3_F2_GROUP`,
+/// `ONECAT_MOE_EXL3_F2_AFFINE_HOIST` (output bits then differ slightly).
 #[inline]
 pub fn moe_exl3_forward2(
     sess: &Session,

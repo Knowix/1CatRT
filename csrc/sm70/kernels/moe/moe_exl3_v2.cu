@@ -24,6 +24,14 @@
 //     chain, so the same bits as per-slot (multi-row verify path, T = 2..8);
 //   - expert_map: global router ids are mapped to local ids inside the
 //     kernels (EP), replacing the memcpy + remap launches.
+//   - affine hoist (flag ONECAT_MOE_EXL3_F2_AFFINE_HOIST, off by default, NOT
+//     bit-identical): a mul1 weight is w = h kInv + kBias with h an integer
+//     that fp16 holds exactly, so
+//       y_n = sum_k w_kn x'_k = kInv sum_k h_kn x'_k + kBias sum_k x'_k.
+//     The k-tile loop feeds the raw h to m8n8k4 (no HFMA2 per weight pair);
+//     the gemv epilogue scales the fp32 sum by kInv and adds the row's bias
+//     once (split-K partial 0), before the output H128. sum_k x'_k is over the
+//     stored (fp16-rounded) x', per 128-chunk, written by pre / mid.
 // STRICT HYGIENE: zero Torch / ATen / c10 / Python, zero getenv, lmem == 0B.
 
 #include "../common/sm70_common.cuh"
@@ -38,12 +46,20 @@ using onecat::sm70::exl3::fwht128;
 using onecat::sm70::exl3::Geo;
 using onecat::sm70::exl3::H2U32;
 using onecat::sm70::exl3::kCbMul1;
+using onecat::sm70::exl3::kCbMul1Raw;
+using onecat::sm70::exl3::kMul1Bias;
+using onecat::sm70::exl3::kMul1Inv;
 using onecat::sm70::exl3::LaneRole2;
 using onecat::sm70::exl3::mma884;
 using onecat::sm70::exl3::perm_elem;
 
 constexpr int kWarps = 4;       // gemv: warps per block, each a k-slice (as moe_exl3.cu)
-constexpr int kMinBlocks = 6;   // gemv: blocks per SM (regs <= 80; no spill)
+// gemv: blocks per SM (6: regs <= 80; no spill). test_exl3_affine_hoist also
+// builds this file with 8 (regs <= 64) to separate occupancy from the hoist.
+#ifndef ONECAT_EXL3_GEMV2_MIN_BLOCKS
+#define ONECAT_EXL3_GEMV2_MIN_BLOCKS 6
+#endif
+constexpr int kMinBlocks = ONECAT_EXL3_GEMV2_MIN_BLOCKS;
 constexpr int kRows = 8;        // m8n8k4 A rows = slots per group
 constexpr int kGlueWarps = 4;
 constexpr int kMaxKSplit = 8;
@@ -52,6 +68,7 @@ constexpr int kMinK2 = 2;
 constexpr int kMaxK2 = 5;
 constexpr int kMaxGroupSlots = 256;  // self-grouping scans all slots per block
 constexpr int kFlagGroup = 1;
+constexpr int kFlagHoist = 2;
 
 struct Proj2 {
   const uint32_t* trellis;
@@ -153,11 +170,11 @@ __device__ __forceinline__ void load_x(uint4& lo, uint4& hi, const half* __restr
 
 // One k-tile: decode the lane's column (4 runs) and 4 m8n8k4, in the order
 // of moe_exl3.cu's mma_ktiles (u = 0..3).
-template <int K2, int CLS, int NW>
+template <bool HOIST, int K2, int CLS, int NW>
 __device__ __forceinline__ void tile_mma(float (&d)[8], const uint32_t (&w)[NW],
                                          const uint4& lo, const uint4& hi) {
   uint32_t bb[4][2];
-  decode_column2<K2, CLS, kCbMul1, NW>(w, bb);
+  decode_column2<K2, CLS, HOIST ? kCbMul1Raw : kCbMul1, NW>(w, bb);
   const uint32_t a0[2] = {lo.x, lo.y}, a1[2] = {lo.z, lo.w};
   const uint32_t a2[2] = {hi.x, hi.y}, a3[2] = {hi.z, hi.w};
   mma884(d, a0, bb[0]);
@@ -166,15 +183,38 @@ __device__ __forceinline__ void tile_mma(float (&d)[8], const uint32_t (&w)[NW],
   mma884(d, a3, bb[3]);
 }
 
+// Sum of v over the warp (fixed order), on every lane.
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+  for (int dl = 1; dl < 32; dl <<= 1) v += __shfl_xor_sync(0xffffffffu, v, dl);
+  return v;
+}
+
+// Affine hoist: bias[m] = kMul1Bias * sum_k x'_k of rows[m], from the per
+// 128-chunk sums xs [S, k / 128]; split-K partial 0 carries it, the others 0.
+__device__ __forceinline__ void row_bias(const float* __restrict__ xs, int k, const int* rows,
+                                         int nrows, float* bias) {
+  const int nc = k >> 7;
+  for (int m = threadIdx.x >> 5; m < nrows; m += kWarps) {
+    float v = 0.f;
+    if (blockIdx.z == 0) {
+      for (int c = threadIdx.x & 31; c < nc; c += 32) v += xs[static_cast<int64_t>(rows[m]) * nc + c];
+      v = warp_sum(v) * kMul1Bias;
+    }
+    if ((threadIdx.x & 31) == 0) bias[m] = v;
+  }
+}
+
 // One block's share: columns of class CLS in column group `grp`, rows
 // rows[0 .. nrows), k-tiles [tk_lo, tk_hi) split over the 4 warps.
-template <int K2, int CLS>
+template <bool HOIST, int K2, int CLS>
 __device__ __forceinline__ void gemv2_body(const uint32_t* __restrict__ tr,
                                            const half* __restrict__ x,
                                            float* __restrict__ yz, int k, int n,
                                            int grp, int tk_lo, int tk_hi,
                                            const int* rows, int nrows,
-                                           float (&red)[kWarps][kRows][32]) {
+                                           float (&red)[kWarps][kRows][32],
+                                           const float* __restrict__ xs, float* bias) {
   using C = ClassGeo<K2, CLS>;
   constexpr int kNW = C::kNW, kTW = Geo<K2>::kTW;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -207,20 +247,20 @@ __device__ __forceinline__ void gemv2_body(const uint32_t* __restrict__ tr,
   for (; t + 2 < nt; t += 2) {
     load_words<kNW>(wb, p0, p1, ko + st);
     load_x(xlb, xhb, px, xo + 16u, on);
-    tile_mma<K2, CLS, kNW>(d, wa, xla, xha);
+    tile_mma<HOIST, K2, CLS, kNW>(d, wa, xla, xha);
     ko += 2u * st;
     xo += 32u;
     load_words<kNW>(wa, p0, p1, ko);
     load_x(xla, xha, px, xo, on);
-    tile_mma<K2, CLS, kNW>(d, wb, xlb, xhb);
+    tile_mma<HOIST, K2, CLS, kNW>(d, wb, xlb, xhb);
   }
   if (t + 1 < nt) {
     load_words<kNW>(wb, p0, p1, ko + st);
     load_x(xlb, xhb, px, xo + 16u, on);
-    tile_mma<K2, CLS, kNW>(d, wa, xla, xha);
-    tile_mma<K2, CLS, kNW>(d, wb, xlb, xhb);
+    tile_mma<HOIST, K2, CLS, kNW>(d, wa, xla, xha);
+    tile_mma<HOIST, K2, CLS, kNW>(d, wb, xlb, xhb);
   } else if (t < nt) {
-    tile_mma<K2, CLS, kNW>(d, wa, xla, xha);
+    tile_mma<HOIST, K2, CLS, kNW>(d, wa, xla, xha);
   }
   // m8n8k4 f32 D fragment -> red[warp][row][8 q + B column] (moe_exl3.cu's
   // group layout; row 0 is the per-slot result).
@@ -229,12 +269,14 @@ __device__ __forceinline__ void gemv2_body(const uint32_t* __restrict__ tr,
     red[warp][(lane & 1) + ((i >> 1) & 1) * 2 + (lane >= 16 ? 4 : 0)]
        [8 * r.q + ((i >> 2) & 1) * 4 + (lane & 2) + (i & 1)] = d[i];
   }
+  if constexpr (HOIST) row_bias(xs, k, rows, nrows, bias);
   __syncthreads();
   for (int e = threadIdx.x; e < nrows * 32; e += kWarps * 32) {
     const int m = e >> 5, nn = e & 31;
     float acc = 0.f;
 #pragma unroll
     for (int w = 0; w < kWarps; ++w) acc += red[w][m][nn];  // fixed order, as moe_exl3.cu
+    if constexpr (HOIST) acc = fmaf(acc, kMul1Inv, bias[m]);
     const int q = nn >> 3, jj = nn & 7;
     int tile, g;
     if constexpr (C::kOdd) {
@@ -262,13 +304,17 @@ __device__ __forceinline__ void gemv2_body(const uint32_t* __restrict__ tr,
 // grid (n / 32, S or 2S, ksplit). Block x = (column group, class): even K2
 // has 2 classes of 4-tile groups, odd K2 4 classes of 8-tile groups (n is a
 // multiple of 128, so both tile the grid exactly).
-__global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
-    exl3_moe_gemv2_kernel(const Gemv2Args g) {
+// xsa / xsb (affine hoist only): [S, k / 128] chunk sums of g.a.x / g.b.x.
+template <bool HOIST>
+__device__ __forceinline__ void gemv2_block(const Gemv2Args& g, const float* xsa,
+                                            const float* xsb, float* bias) {
   int s = blockIdx.y;
   Proj2 p = g.a;
+  const float* xs = xsa;
   if (s >= g.ny) {
     s -= g.ny;
     p = g.b;
+    xs = xsb;
   }
   const int e = slot_expert(g.ids, g.map, s);
   if (e < 0) return;
@@ -292,7 +338,7 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
   const int ncls = (k2 & 1) ? 4 : 2;
   const int grp = static_cast<int>(blockIdx.x) / ncls, cls = static_cast<int>(blockIdx.x) % ncls;
 #define EXL3_BODY(KK, CC) \
-  gemv2_body<KK, CC>(tr, p.x, yz, g.k, g.n, grp, lo, hi, rows, nrows, red)
+  gemv2_body<HOIST, KK, CC>(tr, p.x, yz, g.k, g.n, grp, lo, hi, rows, nrows, red, xs, bias)
   switch (k2) {
     case 2: EXL3_CLS2(2, EXL3_BODY) break;
     case 3: EXL3_CLS4(3, EXL3_BODY) break;
@@ -304,6 +350,17 @@ __global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
 }
 #undef EXL3_CLS2
 #undef EXL3_CLS4
+
+__global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
+    exl3_moe_gemv2_kernel(const Gemv2Args g) {
+  gemv2_block<false>(g, nullptr, nullptr, nullptr);
+}
+
+__global__ void __launch_bounds__(kWarps * 32, kMinBlocks)
+    exl3_moe_gemv2_hoist_kernel(const Gemv2Args g, const float* xsa, const float* xsb) {
+  __shared__ float bias[kRows];
+  gemv2_block<true>(g, xsa, xsb, bias);
+}
 
 // ---- glue: moe_exl3.cu's pre / mid / post with expert_map and the
 // pair-permuted x' / h storage; arithmetic unchanged, op for op ----
@@ -329,17 +386,28 @@ __device__ __forceinline__ void store4h_perm(half* row, int o, const float (&v)[
   *reinterpret_cast<uint32_t*>(row + perm_elem(o + 2)) = b.u;
 }
 
+// Affine hoist: xs[o / 128] = sum of the 128 values this warp just stored with
+// store4h_perm (after the fp16 rounding: that is what m8n8k4 multiplies).
+__device__ __forceinline__ void store_chunk_sum(float* xs, int o, const float (&v)[4]) {
+  const float2 a = __half22float2(__floats2half2_rn(v[0], v[1]));
+  const float2 b = __half22float2(__floats2half2_rn(v[2], v[3]));
+  const float t = warp_sum((a.x + a.y) + (b.x + b.y));
+  if ((threadIdx.x & 31) == 0) xs[o >> 7] = t;
+}
+
 __device__ __forceinline__ int glue_offset() {
   return (blockIdx.x * kGlueWarps + (threadIdx.x >> 5)) * 128 + (threadIdx.x & 31) * 4;
 }
 
 int glue_blocks(int width) { return (width / 128 + kGlueWarps - 1) / kGlueWarps; }
 
-__global__ void __launch_bounds__(kGlueWarps * 32)
-    exl3_moe_pre2_kernel(const half* __restrict__ x, const int32_t* __restrict__ ids,
-                         const int32_t* __restrict__ map, const half* __restrict__ suh_g,
-                         const half* __restrict__ suh_u, half* __restrict__ xg,
-                         half* __restrict__ xu, int k, int top_k) {
+template <bool HOIST>
+__device__ __forceinline__ void pre2_block(const half* __restrict__ x, const int32_t* __restrict__ ids,
+                                           const int32_t* __restrict__ map,
+                                           const half* __restrict__ suh_g,
+                                           const half* __restrict__ suh_u, half* __restrict__ xg,
+                                           half* __restrict__ xu, int k, int top_k,
+                                           float* __restrict__ xsg, float* __restrict__ xsu) {
   const int s = blockIdx.y;
   const int e = slot_expert(ids, map, s);
   if (e < 0) return;
@@ -352,19 +420,41 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
   for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
   fwht128(v);
   store4h_perm(xg + static_cast<int64_t>(s) * k, o, v);
+  if constexpr (HOIST) store_chunk_sum(xsg + static_cast<int64_t>(s) * (k >> 7), o, v);
   load4h(suh_u + static_cast<int64_t>(e) * k + o, g);
 #pragma unroll
   for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
   fwht128(v);
   store4h_perm(xu + static_cast<int64_t>(s) * k, o, v);
+  if constexpr (HOIST) store_chunk_sum(xsu + static_cast<int64_t>(s) * (k >> 7), o, v);
 }
 
 __global__ void __launch_bounds__(kGlueWarps * 32)
-    exl3_moe_mid2_kernel(const float* __restrict__ yg, const float* __restrict__ yu,
-                         const int32_t* __restrict__ ids, const int32_t* __restrict__ map,
-                         const half* __restrict__ svh_g, const half* __restrict__ svh_u,
-                         const half* __restrict__ suh_d, half* __restrict__ h, int n,
-                         float limit, int ksplit, int64_t split_stride) {
+    exl3_moe_pre2_kernel(const half* __restrict__ x, const int32_t* __restrict__ ids,
+                         const int32_t* __restrict__ map, const half* __restrict__ suh_g,
+                         const half* __restrict__ suh_u, half* __restrict__ xg,
+                         half* __restrict__ xu, int k, int top_k) {
+  pre2_block<false>(x, ids, map, suh_g, suh_u, xg, xu, k, top_k, nullptr, nullptr);
+}
+
+__global__ void __launch_bounds__(kGlueWarps * 32)
+    exl3_moe_pre2_hoist_kernel(const half* __restrict__ x, const int32_t* __restrict__ ids,
+                               const int32_t* __restrict__ map, const half* __restrict__ suh_g,
+                               const half* __restrict__ suh_u, half* __restrict__ xg,
+                               half* __restrict__ xu, int k, int top_k, float* __restrict__ xsg,
+                               float* __restrict__ xsu) {
+  pre2_block<true>(x, ids, map, suh_g, suh_u, xg, xu, k, top_k, xsg, xsu);
+}
+
+template <bool HOIST>
+__device__ __forceinline__ void mid2_block(const float* __restrict__ yg, const float* __restrict__ yu,
+                                           const int32_t* __restrict__ ids,
+                                           const int32_t* __restrict__ map,
+                                           const half* __restrict__ svh_g,
+                                           const half* __restrict__ svh_u,
+                                           const half* __restrict__ suh_d, half* __restrict__ h,
+                                           int n, float limit, int ksplit, int64_t split_stride,
+                                           float* __restrict__ xsd) {
   const int s = blockIdx.y;
   const int ee = slot_expert(ids, map, s);
   if (ee < 0) return;
@@ -396,6 +486,27 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
   }
   fwht128(g);
   store4h_perm(h + static_cast<int64_t>(s) * n, o, g);
+  if constexpr (HOIST) store_chunk_sum(xsd + static_cast<int64_t>(s) * (n >> 7), o, g);
+}
+
+__global__ void __launch_bounds__(kGlueWarps * 32)
+    exl3_moe_mid2_kernel(const float* __restrict__ yg, const float* __restrict__ yu,
+                         const int32_t* __restrict__ ids, const int32_t* __restrict__ map,
+                         const half* __restrict__ svh_g, const half* __restrict__ svh_u,
+                         const half* __restrict__ suh_d, half* __restrict__ h, int n,
+                         float limit, int ksplit, int64_t split_stride) {
+  mid2_block<false>(yg, yu, ids, map, svh_g, svh_u, suh_d, h, n, limit, ksplit, split_stride,
+                    nullptr);
+}
+
+__global__ void __launch_bounds__(kGlueWarps * 32)
+    exl3_moe_mid2_hoist_kernel(const float* __restrict__ yg, const float* __restrict__ yu,
+                               const int32_t* __restrict__ ids, const int32_t* __restrict__ map,
+                               const half* __restrict__ svh_g, const half* __restrict__ svh_u,
+                               const half* __restrict__ suh_d, half* __restrict__ h, int n,
+                               float limit, int ksplit, int64_t split_stride,
+                               float* __restrict__ xsd) {
+  mid2_block<true>(yg, yu, ids, map, svh_g, svh_u, suh_d, h, n, limit, ksplit, split_stride, xsd);
 }
 
 __global__ void __launch_bounds__(kGlueWarps * 32)
@@ -451,6 +562,13 @@ OnecatStatus launch_gemv2(const Gemv2Args& g, bool two, cudaStream_t st) {
   return onecat::sm70::check_kernel_launch("exl3_moe_gemv2");
 }
 
+OnecatStatus launch_gemv2_hoist(const Gemv2Args& g, bool two, const float* xsa, const float* xsb,
+                                cudaStream_t st) {
+  const dim3 grid(g.n / 32, two ? 2 * g.ny : g.ny, g.ksplit);
+  exl3_moe_gemv2_hoist_kernel<<<grid, kWarps * 32, 0, st>>>(g, xsa, xsb);
+  return onecat::sm70::check_kernel_launch("exl3_moe_gemv2_hoist");
+}
+
 size_t align256(size_t v) { return (v + 255u) & ~static_cast<size_t>(255u); }
 
 }  // namespace
@@ -468,6 +586,7 @@ extern "C" OnecatStatus onecat_moe_exl3_gemv2(OnecatSession sess,
   if (desc->num_slots < 0) return fail("onecat_moe_exl3_gemv2: negative count");
   if (desc->num_slots == 0) return ONECAT_OK;
   if (desc->codebook != kCbMul1) return ONECAT_ERR_UNSUPPORTED;
+  if (flags & kFlagHoist) return ONECAT_ERR_UNSUPPORTED;  // needs forward2's pre / mid chunk sums
   if (desc->uniform_k2 != 0 && (desc->uniform_k2 < kMinK2 || desc->uniform_k2 > kMaxK2)) {
     return fail("onecat_moe_exl3_gemv2: uniform_k2 must be 0 or 2..5");
   }
@@ -547,10 +666,27 @@ extern "C" OnecatStatus onecat_moe_exl3_forward2(OnecatSession sess,
   if ((st = check_shape2(H, I, d.ksplit, S, true)) != ONECAT_OK) return st;
   if ((st = check_shape2(I, H, d.ksplit, S, false)) != ONECAT_OK) return st;
 
-  exl3_moe_pre2_kernel<<<dim3(glue_blocks(H), S), kGlueWarps * 32, 0, cs>>>(
-      static_cast<const half*>(d.hidden_states), d.expert_ids, expert_map,
-      static_cast<const half*>(d.w1_suh), static_cast<const half*>(d.w3_suh), xg, xu, H,
-      d.top_k);
+  // Affine hoist: the chunk sums live in workspace areas that are idle while
+  // they are needed (no extra bytes). [S, H / 128] of xg and xu: in yd, which
+  // only the last gemv writes. [S, I / 128] of h: in xg, dead after the first.
+  const bool hoist = (flags & kFlagHoist) != 0;
+  float *xsg = yd, *xsu = yd + Sz * (H >> 7), *xsd = reinterpret_cast<float*>(xg);
+  if (hoist && (I >> 7) * sizeof(float) > H * sizeof(half)) {
+    return fail("onecat_moe_exl3_forward2: affine hoist needs intermediate <= 64 * hidden");
+  }
+
+  const dim3 pre_grid(glue_blocks(H), S), mid_grid(glue_blocks(I), S);
+  if (hoist) {
+    exl3_moe_pre2_hoist_kernel<<<pre_grid, kGlueWarps * 32, 0, cs>>>(
+        static_cast<const half*>(d.hidden_states), d.expert_ids, expert_map,
+        static_cast<const half*>(d.w1_suh), static_cast<const half*>(d.w3_suh), xg, xu, H,
+        d.top_k, xsg, xsu);
+  } else {
+    exl3_moe_pre2_kernel<<<pre_grid, kGlueWarps * 32, 0, cs>>>(
+        static_cast<const half*>(d.hidden_states), d.expert_ids, expert_map,
+        static_cast<const half*>(d.w1_suh), static_cast<const half*>(d.w3_suh), xg, xu, H,
+        d.top_k);
+  }
   if ((st = onecat::sm70::check_kernel_launch("exl3_moe_pre2")) != ONECAT_OK) return st;
 
   Gemv2Args g{};
@@ -565,12 +701,20 @@ extern "C" OnecatStatus onecat_moe_exl3_forward2(OnecatSession sess,
   g.uniform_k2 = d.uniform_k2;
   g.group = (flags & kFlagGroup) && S > 1 && S <= kMaxGroupSlots ? 1 : 0;
   g.split_stride = static_cast<int64_t>(S) * I;
-  if ((st = launch_gemv2(g, true, cs)) != ONECAT_OK) return st;
+  st = hoist ? launch_gemv2_hoist(g, true, xsg, xsu, cs) : launch_gemv2(g, true, cs);
+  if (st != ONECAT_OK) return st;
 
-  exl3_moe_mid2_kernel<<<dim3(glue_blocks(I), S), kGlueWarps * 32, 0, cs>>>(
-      yg, yu, d.expert_ids, expert_map, static_cast<const half*>(d.w1_svh),
-      static_cast<const half*>(d.w3_svh), static_cast<const half*>(d.w2_suh), hb, I,
-      d.swiglu_limit, d.ksplit, g.split_stride);
+  if (hoist) {
+    exl3_moe_mid2_hoist_kernel<<<mid_grid, kGlueWarps * 32, 0, cs>>>(
+        yg, yu, d.expert_ids, expert_map, static_cast<const half*>(d.w1_svh),
+        static_cast<const half*>(d.w3_svh), static_cast<const half*>(d.w2_suh), hb, I,
+        d.swiglu_limit, d.ksplit, g.split_stride, xsd);
+  } else {
+    exl3_moe_mid2_kernel<<<mid_grid, kGlueWarps * 32, 0, cs>>>(
+        yg, yu, d.expert_ids, expert_map, static_cast<const half*>(d.w1_svh),
+        static_cast<const half*>(d.w3_svh), static_cast<const half*>(d.w2_suh), hb, I,
+        d.swiglu_limit, d.ksplit, g.split_stride);
+  }
   if ((st = onecat::sm70::check_kernel_launch("exl3_moe_mid2")) != ONECAT_OK) return st;
 
   g.a = Proj2{static_cast<const uint32_t*>(d.w2_trellis), d.w2_offsets, d.w2_k2, hb, yd};
@@ -578,7 +722,8 @@ extern "C" OnecatStatus onecat_moe_exl3_forward2(OnecatSession sess,
   g.k = I;
   g.n = H;
   g.split_stride = static_cast<int64_t>(S) * H;
-  if ((st = launch_gemv2(g, false, cs)) != ONECAT_OK) return st;
+  st = hoist ? launch_gemv2_hoist(g, false, xsd, xsd, cs) : launch_gemv2(g, false, cs);
+  if (st != ONECAT_OK) return st;
 
   exl3_moe_post2_kernel<<<dim3(glue_blocks(H), d.num_tokens), kGlueWarps * 32, 0, cs>>>(
       yd, d.expert_ids, expert_map, d.expert_weights, static_cast<const half*>(d.w2_svh),

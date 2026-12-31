@@ -57,6 +57,16 @@ fn exl3_ksplit() -> i32 {
 /// `ONECAT_MOE_EXL3_F2_GROUP` (ops_moe.h): decode each expert once for up to 8 of its slots.
 const EXL3_F2_GROUP: i32 = 1;
 
+/// `ONECAT_MOE_EXL3_F2_AFFINE_HOIST` (ops_moe.h): mul1 scale and bias once per output.
+const EXL3_F2_AFFINE_HOIST: i32 = 2;
+
+/// `ONECAT_EXL3_AFFINE_HOIST=1` (default off): the decode2 kernels apply the mul1 codebook's scale
+/// and bias once per output instead of per weight. Needs `ONECAT_EXL3_DECODE2` bit 1. Output bits
+/// change (weights are no longer rounded to FP16), far below the EXL3 quantization error.
+fn exl3_affine_hoist() -> bool {
+    std::env::var("ONECAT_EXL3_AFFINE_HOIST").as_deref() == Ok("1")
+}
+
 /// `ONECAT_EXL3_DECODE2` (bits, default 0 = off = m2 path unchanged): 1 = decode2 kernels
 /// (`onecat_moe_exl3_forward2`, same output bits), 2 = + GROUP (each expert decoded once for up to
 /// 8 of its slots, 1 < slots <= 256), 4 = + EP global->local ids in-kernel (no copy + remap).
@@ -106,6 +116,8 @@ pub(super) struct Exl3MoeExperts {
     pub(super) ksplit: i32,
     /// `ONECAT_EXL3_DECODE2` bits (0 = m2 kernels).
     pub(super) decode2: i32,
+    /// `ONECAT_EXL3_AFFINE_HOIST` (decode2 kernels only).
+    pub(super) affine_hoist: bool,
     /// Grouped prefill path from this many tokens per step (0 = off; read once at load).
     pub(super) prefill_min_tokens: i32,
     /// EP only: `[num_experts] i32` global -> local id (-1 = owned by another rank).
@@ -386,6 +398,7 @@ fn upload_exl3_experts(
         tables,
         ksplit: exl3_ksplit(),
         decode2: exl3_decode2(),
+        affine_hoist: exl3_affine_hoist(),
         prefill_min_tokens: exl3_prefill_min_tokens(),
     };
     ops_mem::stream_sync(stream)?;
@@ -452,11 +465,13 @@ pub(super) fn exl3_routed_forward(
     let mut ids = ids;
     let (mut ws, mut ws_bytes) = (ws, ws_bytes);
     let decode2 = ex.decode2 & 1 == 1;
-    let flags = if ex.decode2 & 2 != 0 {
-        EXL3_F2_GROUP
-    } else {
-        0
-    };
+    let mut flags = 0;
+    if ex.decode2 & 2 != 0 {
+        flags |= EXL3_F2_GROUP;
+    }
+    if ex.affine_hoist {
+        flags |= EXL3_F2_AFFINE_HOIST;
+    }
     // Grouped prefill (W6) takes the whole step and reads local ids only.
     let grouped = ex.prefill_min_tokens > 0 && num_tokens >= ex.prefill_min_tokens;
     // decode2 bit 4: the kernels map the router's global ids themselves (not on the grouped path,
