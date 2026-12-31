@@ -5565,6 +5565,9 @@ pub const ONECAT_MLA_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 
 /// `onecat_moe_exl3_forward2` / `_gemv2` flags: decode each expert once for up to 8 of its slots.
 pub const ONECAT_MOE_EXL3_F2_GROUP: i32 = 1;
+/// `onecat_moe_exl3_forward2` flag: mul1 scale and bias once per output, not per weight (not
+/// bit-identical to the default).
+pub const ONECAT_MOE_EXL3_F2_AFFINE_HOIST: i32 = 2;
 
 impl Default for OnecatMlaTopkLocalDesc {
     fn default() -> Self {
