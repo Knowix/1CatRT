@@ -147,7 +147,7 @@ __host__ __device__ inline uint32_t f_bits(int f32, float f) {
 }
 __host__ __device__ inline uint32_t input_bits(int f32, int r, uint32_t i, uint32_t s, int neg) {
   uint32_t b = gen_bits(f32, r, i, s);
-  if (neg && r == 1 && i == 2u && (s & 63u) == 7u) b = f_bits(f32, bits_f(f32, b) + 1.0f);
+  if (neg == 1 && r == 1 && i == 2u && (s & 63u) == 7u) b = f_bits(f32, bits_f(f32, b) + 1.0f);
   return b;
 }
 __host__ __device__ inline uint32_t addend_bits(int r, uint32_t i, uint32_t s) {
