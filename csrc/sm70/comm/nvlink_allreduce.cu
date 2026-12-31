@@ -409,26 +409,35 @@ __device__ __forceinline__ void p2p_rs_ag_push_slices_v4(
   }
 }
 
-template <int WORLD_SIZE>
+// ONCE (host-mapped TP4, ONECAT_FLAT_ONCE=1): a reduced slice is written one time, into its owner's
+// stage_out at the same offset, and read there by the three peers. Every stage buffer is pinned host
+// RAM in that mode, so the read costs the same and two of the three writes over PCIe go away.
+// Safe like the scalar path below: an owner reuses a slot two generations later, after a barrier
+// that each reader's same block passed once its reads were done.
+template <int WORLD_SIZE, bool ONCE = false>
 __device__ __forceinline__ void p2p_rs_ag_gather_slices_v4(
-    const uint4* my_out_v, uint4* dst_v, size_t vec_count, size_t kMaxSliceVec,
-    int self, int W, size_t tid, size_t stride) {
+    void* const stage_out_slot[kMaxP2PRanks], const uint4* my_out_v, uint4* dst_v,
+    size_t vec_count, size_t kMaxSliceVec, int self, int W, size_t tid, size_t stride) {
   for (int step = 1; step < W; ++step) {
     const int p = (self + step < W) ? (self + step) : (self + step - W);
     const size_t sb = (vec_count * static_cast<size_t>(p)) / static_cast<size_t>(W);
     const size_t se = (vec_count * static_cast<size_t>(p + 1)) / static_cast<size_t>(W);
     const size_t p_base = static_cast<size_t>(p) * kMaxSliceVec;
+    const uint4* out_v = ONCE ? reinterpret_cast<const uint4*>(stage_out_slot[p]) : my_out_v;
     for (size_t k = tid; k < se - sb; k += stride) {
-      dst_v[sb + k] = ld_global_cv_v4_u32(&my_out_v[p_base + k]);
+      dst_v[sb + k] = ld_global_cv_v4_u32(&out_v[p_base + k]);
     }
   }
 }
 
-template <int WORLD_SIZE>
+template <int WORLD_SIZE, bool ONCE = false>
 __device__ __forceinline__ void p2p_rs_ag_push_out_v4(
     void* const stage_out_slot[kMaxP2PRanks], size_t k, uint4 out_v,
     size_t kMaxSliceVec, int self, int W) {
-  if constexpr (WORLD_SIZE == 4) {
+  if constexpr (ONCE) {
+    st_cg_v4_u32(reinterpret_cast<uint4*>(stage_out_slot[self]) +
+                     static_cast<size_t>(self) * kMaxSliceVec + k, out_v);
+  } else if constexpr (WORLD_SIZE == 4) {
     const size_t off = static_cast<size_t>(self) * kMaxSliceVec + k;
     st_cg_v4_u32(reinterpret_cast<uint4*>(stage_out_slot[(self + 1) & 3]) + off, out_v);
     st_cg_v4_u32(reinterpret_cast<uint4*>(stage_out_slot[(self + 2) & 3]) + off, out_v);
@@ -444,7 +453,7 @@ __device__ __forceinline__ void p2p_rs_ag_push_out_v4(
   }
 }
 
-template <int WORLD_SIZE, bool VEC16>
+template <int WORLD_SIZE, bool VEC16, bool ONCE = false>
 __global__ __launch_bounds__(256, (WORLD_SIZE == 2 || WORLD_SIZE == 4) ? 4 : 2)
 void p2p_allreduce_rs_ag_fp16_kernel(
     const P2PDevTable* __restrict__ tbl, const __half* __restrict__ send_buf,
@@ -523,8 +532,8 @@ void p2p_allreduce_rs_ag_fp16_kernel(
         }
         const uint4 out_v = pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
         dst_v[my_sb + k] = out_v;
-        p2p_rs_ag_push_out_v4<WORLD_SIZE>(tbl->stage_out[slot], k, out_v,
-                                          kMaxSliceVec, self, W);
+        p2p_rs_ag_push_out_v4<WORLD_SIZE, ONCE>(tbl->stage_out[slot], k, out_v,
+                                                kMaxSliceVec, self, W);
       }
       if (self == W - 1 && blockIdx.x == 0 && tail_base < chunk) {
         __half* self_out_tail = reinterpret_cast<__half*>(
@@ -553,8 +562,8 @@ void p2p_allreduce_rs_ag_fp16_kernel(
       // Phase 3: Local HBM2 gather from own stage_out (zero remote P2P reads!).
       const uint4* my_out_v =
           reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
-      p2p_rs_ag_gather_slices_v4<WORLD_SIZE>(my_out_v, dst_v, vec_count,
-                                             kMaxSliceVec, self, W, tid, stride);
+      p2p_rs_ag_gather_slices_v4<WORLD_SIZE, ONCE>(tbl->stage_out[slot], my_out_v, dst_v,
+                                                   vec_count, kMaxSliceVec, self, W, tid, stride);
       if (self != W - 1 && blockIdx.x == 0 && tail_base < chunk) {
         const uint16_t* last_out_tail = reinterpret_cast<const uint16_t*>(
             reinterpret_cast<const uint8_t*>(tbl->stage_out[slot][W - 1]) +
@@ -608,7 +617,7 @@ void p2p_allreduce_rs_ag_fp16_kernel(
 
 // ---- Kernel 5: Single-Launch Multi-Chunk RS + AG P2P AllReduce FP32 ----
 
-template <int WORLD_SIZE, bool VEC16>
+template <int WORLD_SIZE, bool VEC16, bool ONCE = false>
 __global__ __launch_bounds__(256, (WORLD_SIZE == 2 || WORLD_SIZE == 4) ? 4 : 2)
 void p2p_allreduce_rs_ag_fp32_kernel(
     const P2PDevTable* __restrict__ tbl, const float* __restrict__ send_buf,
@@ -680,8 +689,8 @@ void p2p_allreduce_rs_ag_fp32_kernel(
             make_uint4(__float_as_uint(a0), __float_as_uint(a1),
                        __float_as_uint(a2), __float_as_uint(a3));
         dst_v[my_sb + k] = out_v;
-        p2p_rs_ag_push_out_v4<WORLD_SIZE>(tbl->stage_out[slot], k, out_v,
-                                          kMaxSliceVec, self, W);
+        p2p_rs_ag_push_out_v4<WORLD_SIZE, ONCE>(tbl->stage_out[slot], k, out_v,
+                                                kMaxSliceVec, self, W);
       }
       if (self == W - 1 && blockIdx.x == 0 && tail_base < chunk) {
         float* self_out_tail = reinterpret_cast<float*>(
@@ -708,8 +717,8 @@ void p2p_allreduce_rs_ag_fp32_kernel(
 
       const uint4* my_out_v =
           reinterpret_cast<const uint4*>(tbl->stage_out[slot][self]);
-      p2p_rs_ag_gather_slices_v4<WORLD_SIZE>(my_out_v, dst_v, vec_count,
-                                             kMaxSliceVec, self, W, tid, stride);
+      p2p_rs_ag_gather_slices_v4<WORLD_SIZE, ONCE>(tbl->stage_out[slot], my_out_v, dst_v,
+                                                   vec_count, kMaxSliceVec, self, W, tid, stride);
       if (self != W - 1 && blockIdx.x == 0 && tail_base < chunk) {
         const uint32_t* last_out_tail = reinterpret_cast<const uint32_t*>(
             reinterpret_cast<const uint8_t*>(tbl->stage_out[slot][W - 1]) +
@@ -847,7 +856,8 @@ __global__ __launch_bounds__(kAgLlThreads, 4) void p2p_allgather_ll_kernel(
   if (threadIdx.x == 0) *ag_ptr = gen;
 }
 
-template <int WORLD_SIZE>
+// ONCE: as in the RS + AG kernels above; the slice goes to the start of the own stage_in.
+template <int WORLD_SIZE, bool ONCE = false>
 __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
     const P2PDevTable* __restrict__ tbl, const uint8_t* __restrict__ send_buf,
     uint8_t* __restrict__ recv_buf, size_t slice_bytes, int self, int world_size) {
@@ -873,18 +883,23 @@ __global__ __launch_bounds__(256, 4) void p2p_allgather_oneshot_kernel(
         uint4* b1 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p1]) + static_cast<size_t>(self) * n16;
         uint4* b2 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p2]) + static_cast<size_t>(self) * n16;
         uint4* b3 = reinterpret_cast<uint4*>(tbl->stage_in[slot][p3]) + static_cast<size_t>(self) * n16;
+        uint4* own = reinterpret_cast<uint4*>(tbl->stage_in[slot][self]);
         for (size_t i = tid; i < n16; i += stride) {
           const uint4 v = src_v[i];
-          st_cg_v4_u32(b1 + i, v);
-          st_cg_v4_u32(b2 + i, v);
-          st_cg_v4_u32(b3 + i, v);
+          if constexpr (ONCE) {
+            st_cg_v4_u32(own + i, v);
+          } else {
+            st_cg_v4_u32(b1 + i, v);
+            st_cg_v4_u32(b2 + i, v);
+            st_cg_v4_u32(b3 + i, v);
+          }
           if (self_dst != src_v) self_dst[i] = v;
         }
         p2p_block_barrier<WORLD_SIZE>(tbl->ready_flags[slot], self, world_size, cur_gen);
         const uint4* my_box = reinterpret_cast<const uint4*>(tbl->stage_in[slot][self]);
-        const uint4* r1 = my_box + static_cast<size_t>(p1) * n16;
-        const uint4* r2 = my_box + static_cast<size_t>(p2) * n16;
-        const uint4* r3 = my_box + static_cast<size_t>(p3) * n16;
+        const uint4* r1 = ONCE ? reinterpret_cast<const uint4*>(tbl->stage_in[slot][p1]) : my_box + static_cast<size_t>(p1) * n16;
+        const uint4* r2 = ONCE ? reinterpret_cast<const uint4*>(tbl->stage_in[slot][p2]) : my_box + static_cast<size_t>(p2) * n16;
+        const uint4* r3 = ONCE ? reinterpret_cast<const uint4*>(tbl->stage_in[slot][p3]) : my_box + static_cast<size_t>(p3) * n16;
         uint4* d1 = reinterpret_cast<uint4*>(recv_buf + static_cast<size_t>(p1) * slice_bytes + off);
         uint4* d2 = reinterpret_cast<uint4*>(recv_buf + static_cast<size_t>(p2) * slice_bytes + off);
         uint4* d3 = reinterpret_cast<uint4*>(recv_buf + static_cast<size_t>(p3) * slice_bytes + off);
@@ -1015,7 +1030,14 @@ void dispatch_oneshot_fp32(int world_size, int blocks, cudaStream_t stream,
 template <bool VEC16>
 void dispatch_rs_ag_fp16(int world_size, int blocks, cudaStream_t stream,
                          const P2PDevTable* tbl, const __half* send_buf,
-                         __half* recv_buf, size_t count, int self) {
+                         __half* recv_buf, size_t count, int self, bool once) {
+  if constexpr (VEC16) {
+    if (once) {
+      p2p_allreduce_rs_ag_fp16_kernel<4, true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
+          tbl, send_buf, recv_buf, count, self, 4);
+      return;
+    }
+  }
   ONECAT_P2P_DISPATCH_W(p2p_allreduce_rs_ag_fp16_kernel, VEC16, blocks,
                         kThreadsPerBlock, stream, tbl, send_buf, recv_buf,
                         count, self);
@@ -1024,7 +1046,14 @@ void dispatch_rs_ag_fp16(int world_size, int blocks, cudaStream_t stream,
 template <bool VEC16>
 void dispatch_rs_ag_fp32(int world_size, int blocks, cudaStream_t stream,
                          const P2PDevTable* tbl, const float* send_buf,
-                         float* recv_buf, size_t count, int self) {
+                         float* recv_buf, size_t count, int self, bool once) {
+  if constexpr (VEC16) {
+    if (once) {
+      p2p_allreduce_rs_ag_fp32_kernel<4, true, true><<<blocks, kThreadsPerBlock, 0, stream>>>(
+          tbl, send_buf, recv_buf, count, self, 4);
+      return;
+    }
+  }
   ONECAT_P2P_DISPATCH_W(p2p_allreduce_rs_ag_fp32_kernel, VEC16, blocks,
                         kThreadsPerBlock, stream, tbl, send_buf, recv_buf,
                         count, self);
@@ -1035,7 +1064,11 @@ void dispatch_rs_ag_fp32(int world_size, int blocks, cudaStream_t stream,
 void dispatch_allgather_oneshot(int world_size, int blocks, int threads,
                                 cudaStream_t stream, const P2PDevTable* tbl,
                                 const uint8_t* send_buf, uint8_t* recv_buf,
-                                size_t slice_bytes, int self) {
+                                size_t slice_bytes, int self, bool once) {
+  if (once) {
+    p2p_allgather_oneshot_kernel<4, true><<<blocks, threads, 0, stream>>>(tbl, send_buf, recv_buf, slice_bytes, self, 4);
+    return;
+  }
   switch (world_size) {
     case 2: p2p_allgather_oneshot_kernel<2><<<blocks, threads, 0, stream>>>(tbl, send_buf, recv_buf, slice_bytes, self, 2); break;
     case 4: p2p_allgather_oneshot_kernel<4><<<blocks, threads, 0, stream>>>(tbl, send_buf, recv_buf, slice_bytes, self, 4); break;
@@ -1132,10 +1165,23 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_ERR_UNSUPPORTED;
   }
 
+  // Prefill-sized calls (count > kOneShotMaxElems): pipelined pair-first path,
+  // same rank-order arithmetic as RS+AG below; UNSUPPORTED -> unchanged path.
+  if (comm->p2p_group && comm->p2p_group->pcomm.mode != PcMode::OFF) {
+    const OnecatStatus ps =
+        prefill_bulk_all_reduce(comm, send_buf, recv_buf, count, dtype, stream);
+    if (ps != ONECAT_ERR_UNSUPPORTED) return ps;
+  }
+
   auto& g = *comm->p2p_group;
   if (!g.has_device_comm()) {
     return p2p_all_reduce_non_p2p_fallback(comm, send_buf, recv_buf, count,
                                            dtype, stream);
+  }
+  if (g.hier.mode != HierTp4Mode::OFF) {
+    const OnecatStatus hs =
+        hier_tp4_all_reduce(comm, send_buf, recv_buf, count, dtype, stream);
+    if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
   }
 
   detail::ScopedDevice sd(comm->device_id);
@@ -1217,6 +1263,8 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
   // Single-launch multi-chunk P2P Reduce-Scatter + All-Gather for large tensors
   // (count > kOneShotMaxElems): handles arbitrary sizes (100M+ elems) in ONE
   // kernel launch with 16 MiB double-buffered slots and zero host launch loop!
+  const bool once = g.flat_once[self];
+  g.flat_once_calls[self] += once && ptrs_vec16;
   if (dtype == ONECAT_DTYPE_FP16) {
     const size_t max_chunk = kStageSlotBytes / sizeof(__half);
     const size_t slice_elems =
@@ -1225,11 +1273,11 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     if (ptrs_vec16) {
       dispatch_rs_ag_fp16<true>(W, blocks, cu_stream, tbl,
                                 static_cast<const __half*>(send_buf),
-                                static_cast<__half*>(recv_buf), count, self);
+                                static_cast<__half*>(recv_buf), count, self, once);
     } else {
       dispatch_rs_ag_fp16<false>(W, blocks, cu_stream, tbl,
                                  static_cast<const __half*>(send_buf),
-                                 static_cast<__half*>(recv_buf), count, self);
+                                 static_cast<__half*>(recv_buf), count, self, once);
     }
   } else {
     const size_t max_chunk = kStageSlotBytes / sizeof(float);
@@ -1239,11 +1287,11 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     if (ptrs_vec16) {
       dispatch_rs_ag_fp32<true>(W, blocks, cu_stream, tbl,
                                 static_cast<const float*>(send_buf),
-                                static_cast<float*>(recv_buf), count, self);
+                                static_cast<float*>(recv_buf), count, self, once);
     } else {
       dispatch_rs_ag_fp32<false>(W, blocks, cu_stream, tbl,
                                  static_cast<const float*>(send_buf),
-                                 static_cast<float*>(recv_buf), count, self);
+                                 static_cast<float*>(recv_buf), count, self, once);
     }
   }
   ONECAT_CUDA_CHECK(cudaGetLastError());
@@ -1253,6 +1301,22 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
 OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t send_count,
                             OnecatDtype dtype, OnecatStream stream) {
+  // Pair-first path first (bytes only, identical result); UNSUPPORTED -> flat.
+  if (send_count != 0 && comm->p2p_group &&
+      comm->p2p_group->hgather.mode != HierGatherMode::OFF) {
+    const size_t eb = dtype_element_bytes(dtype);
+    if (eb != 0) {
+      const OnecatStatus hs =
+          hier_tp4_all_gather(comm, send_buf, recv_buf, send_count * eb, stream);
+      if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
+    }
+  }
+  return p2p_all_gather_flat(comm, send_buf, recv_buf, send_count, dtype, stream);
+}
+
+OnecatStatus p2p_all_gather_flat(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t send_count,
+                                 OnecatDtype dtype, OnecatStream stream) {
   if (send_count == 0) {
     return ONECAT_OK;
   }
@@ -1261,6 +1325,13 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
     detail::set_last_error("onecat_comm_all_gather: unsupported dtype %d",
                            static_cast<int>(dtype));
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  // Prefill-sized slices: pipelined pair-first path (bytes only, identical
+  // output); UNSUPPORTED -> unchanged path below.
+  if (comm->p2p_group && comm->p2p_group->pcomm.mode != PcMode::OFF) {
+    const OnecatStatus ps =
+        prefill_bulk_all_gather(comm, send_buf, recv_buf, send_count * elem_bytes, stream);
+    if (ps != ONECAT_ERR_UNSUPPORTED) return ps;
   }
 
   auto& g = *comm->p2p_group;
@@ -1296,8 +1367,11 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
       ONECAT_CUDA_CHECK(cudaGetLastError());
       return ONECAT_OK;
     }
-    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4) {
+    // Host-mapped PCIe: skip the 32x256 per-word LL spin grid (every thread
+    // polls its own 16-byte packet in pinned host RAM); the 1-shot stage +
+    // flag-barrier + bulk-read path below is ~7x faster there on SM70 TP4.
+    if (!g.host_mapped && (W == 2 || W == 4) && slice_bytes >= 8u &&
+        (slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= kAgLlChanU4) {
       if (W == 4) p2p_allgather_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       else p2p_allgather_ll_kernel<2><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(tbl, sb, rb, slice_bytes, self);
       ONECAT_CUDA_CHECK(cudaGetLastError());
@@ -1308,7 +1382,8 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
                       ? 32
                       : ((slice_bytes <= 4096u) ? 128 : kThreadsPerBlock);
     dispatch_allgather_oneshot(W, blocks, threads, cu_stream, tbl, sb, rb,
-                               slice_bytes, self);
+                               slice_bytes, self, g.flat_once[self]);
+    g.flat_once_calls[self] += g.flat_once[self];
     ONECAT_CUDA_CHECK(cudaGetLastError());
     return ONECAT_OK;
   }
@@ -1335,6 +1410,35 @@ OnecatStatus p2p_all_gather(OnecatComm comm, const void* send_buf,
   return ONECAT_OK;
 }
 
+// Turns the write-once variant on or off for one rank; true if it is active afterwards. It exists for
+// host-mapped TP4 only: with stage buffers in peer VRAM the peers would have to read over the bus.
+bool flat_once_set(OnecatComm comm, bool on) {
+  if (!comm || !comm->p2p_group || comm->rank < 0 || comm->rank >= kMaxP2PRanks) return false;
+  P2PGroup& g = *comm->p2p_group;
+  g.flat_once[comm->rank] = on && g.host_mapped && !g.all_p2p && g.world_size == 4;
+  return g.flat_once[comm->rank];
+}
+
+long long flat_once_calls(OnecatComm comm) {
+  if (!comm || !comm->p2p_group || comm->rank < 0 || comm->rank >= kMaxP2PRanks) return -1;
+  return static_cast<long long>(comm->p2p_group->flat_once_calls[comm->rank]);
+}
+
+// ONECAT_FLAT_ONCE: unset, empty or 0 = off, 1 = on, anything else is an error.
+OnecatStatus flat_once_init(P2PGroup& g) {
+  const char* v = std::getenv("ONECAT_FLAT_ONCE");
+  if (!v || !*v || std::strcmp(v, "0") == 0) return ONECAT_OK;
+  if (std::strcmp(v, "1") != 0) {
+    detail::set_last_error("ONECAT_FLAT_ONCE must be 0 or 1, got '%s'", v);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const bool on = g.host_mapped && !g.all_p2p && g.world_size == 4;
+  for (int32_t r = 0; r < g.world_size; ++r) g.flat_once[r] = on;
+  std::fprintf(stderr, "[1cat-comm] flat TP4 all_reduce / all_gather, write once (ONECAT_FLAT_ONCE): %s\n",
+               on ? "on" : "off (needs world_size 4 over host-mapped PCIe)");
+  return ONECAT_OK;
+}
+
 void preload_comm_allreduce_module(int world_size) {
   cudaFuncAttributes attr{};
   auto touch = [&]<int W>() {
@@ -1357,6 +1461,9 @@ void preload_comm_allreduce_module(int world_size) {
     (void)cudaFuncGetAttributes(&attr, p2p_allgather_ll_kernel<2>);
   } else if (world_size == 4) {
     touch.template operator()<4>();
+    (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rs_ag_fp16_kernel<4, true, true>);
+    (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rs_ag_fp32_kernel<4, true, true>);
+    (void)cudaFuncGetAttributes(&attr, p2p_allgather_oneshot_kernel<4, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allreduce_kernel<4, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allreduce_kernel<4, false>);
     (void)cudaFuncGetAttributes(&attr, p2p_ll_allgather_fp_kernel<4, true>);

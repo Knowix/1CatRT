@@ -515,3 +515,22 @@ impl DeepseekV41Rank {
         Ok(())
     }
 }
+
+/// Final-stage LM-head queries (moved from forward.rs to keep it under the 800-line cap; unchanged).
+impl DeepseekV41Rank {
+    #[inline]
+    pub fn lm_head_max_full_logit_rows(&self) -> usize {
+        self.lm_head.max_full_logit_rows()
+    }
+
+    pub fn gather_full_logits_range(
+        &self,
+        comm: Option<&Comm>,
+        row_start: usize,
+        num_rows: usize,
+        stream: OnecatStream,
+    ) -> Result<*const std::ffi::c_void> {
+        self.lm_head
+            .gather_full_logits_range(comm, row_start, num_rows, stream)
+    }
+}
