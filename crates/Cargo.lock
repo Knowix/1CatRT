@@ -1352,6 +1352,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "onecat-sass"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+]
+
+[[package]]
 name = "onecat-serve"
 version = "2.0.0"
 dependencies = [

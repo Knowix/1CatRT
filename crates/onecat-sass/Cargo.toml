@@ -1,0 +1,11 @@
+[package]
+name = "onecat-sass"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Opt-in post-ptxas patcher for sm_70 SASS control codes (barrier `exempt` marks, arXiv:2611.24437). No CUDA dependency."
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde_json.workspace = true
