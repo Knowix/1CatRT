@@ -436,3 +436,48 @@ fn pack_staged_row_params_matches_expanded_arrays_and_alignments() {
     assert!(spec::pack_staged_row_params(&sampling, &seq_seeds, 1, &mut tiny).is_err());
     assert!(spec::pack_staged_row_params(&sampling, &seq_seeds[..1], 1, &mut ok).is_err());
 }
+
+/// `ONECAT_SAMPLER_CSR_PREALLOC`: off keeps today's capacities; on sizes both CSR buffers for every row holding the
+/// whole vocabulary, which bounds what `build_penalty_csr_for_seqs` (distinct tokens per row) can produce.
+#[test]
+fn csr_prealloc_switch_sizes_and_strict_parse() {
+    for off in [None, Some(""), Some("0"), Some(" 0 ")] {
+        assert_eq!(
+            csr_caps(off, 5, 129_280).unwrap(),
+            (INIT_HIST_CAP, INIT_BIAS_CAP),
+            "{off:?}"
+        );
+    }
+    assert_eq!(csr_caps(Some("1"), 5, 129_280).unwrap(), (646_400, 646_400));
+    // never below the old capacities
+    assert_eq!(
+        csr_caps(Some("1"), 1, 1_000).unwrap(),
+        (INIT_HIST_CAP, INIT_BIAS_CAP)
+    );
+    assert_eq!(
+        csr_caps(Some("1"), 0, 0).unwrap(),
+        (INIT_HIST_CAP, INIT_BIAS_CAP)
+    );
+    for bad in ["2", "on", "true", "1x", "-1"] {
+        let e = csr_caps(Some(bad), 5, 129_280).unwrap_err().to_string();
+        assert!(
+            e.contains("ONECAT_SAMPLER_CSR_PREALLOC") && e.contains("want 0 or 1"),
+            "{bad}: {e}"
+        );
+    }
+    assert!(csr_caps(Some("1"), usize::MAX, 2).is_err());
+    // COMPUTED for 5 rows of DeepSeek-V4.1: 4 buffers x 4 B x 646,400 = 9.86 MiB per card in all, 9.73 MiB more than today
+    let (h, b) = csr_caps(Some("1"), 5, 129_280).unwrap();
+    assert_eq!((h + b) * 8, 10_342_400);
+    assert_eq!(((h - INIT_HIST_CAP) + (b - INIT_BIAS_CAP)) * 8, 10_203_136);
+}
+
+/// The worst case the switch covers: five rows whose distinct history tokens fill the vocabulary fit the capacity.
+#[test]
+fn csr_prealloc_capacity_covers_distinct_history_of_every_row() {
+    let (cap, _) = csr_caps(Some("1"), 5, 129_280).unwrap();
+    let rows: Vec<std::collections::HashSet<i32>> =
+        (0..5).map(|_| (0..129_280).collect()).collect();
+    let total: usize = rows.iter().map(|r| r.len()).sum();
+    assert!(total <= cap, "{total} > {cap}");
+}

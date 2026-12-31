@@ -684,6 +684,31 @@ impl UnifiedRadixCache {
         matched
     }
 
+    /// Bumps the LRU tick of every node `keys` reaches (a partly matched last node too), without pinning.
+    pub fn touch_prefix(&mut self, keys: &[u64]) -> usize {
+        let tick = self.next_tick();
+        let (mut cur, mut matched) = (ROOT_ID, 0usize);
+        while matched < keys.len() {
+            let Some(&child_id) = self.node(cur).and_then(|n| n.children.get(&keys[matched]))
+            else {
+                break;
+            };
+            let Some(common) = self
+                .node(child_id)
+                .map(|c| (common_prefix_len(&c.keys, &keys[matched..]), c.keys.len()))
+            else {
+                break;
+            };
+            self.touch_node(child_id, tick);
+            matched += common.0;
+            if common.0 < common.1 {
+                break;
+            }
+            cur = child_id;
+        }
+        matched
+    }
+
     fn walk_iter<I: Iterator<Item = u64>, F: FnMut(u64)>(&self, mut keys: I, mut on_match: F) {
         let mut cur = ROOT_ID;
         let mut pending = keys.next();

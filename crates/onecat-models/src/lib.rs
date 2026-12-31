@@ -3,13 +3,18 @@
 
 pub mod blocks;
 pub mod deepseek_v41;
+mod drafter_loan;
 pub mod gemma4;
 pub mod inkling2;
 mod linear_weight;
 pub mod llama_qwen;
+mod local_copy_graphs;
+mod long_graph;
 pub mod mistral5;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
+mod spec_graph_keys;
+mod spec_solo;
 
 use std::ffi::c_void;
 use std::path::Path;
@@ -26,30 +31,25 @@ pub use blocks::{
     StepCancelContext, StepCancelGate, decode_f32_base64, encode_f32_base64, pool_and_normalize,
 };
 pub use deepseek_v41::DeepseekV41Rank;
+pub use drafter_loan::{AgreedLoan, DrafterLoan, LoanTo, agree_drafter_loan, check_loan_answers};
 pub use gemma4::Gemma4Rank;
 pub use inkling2::Inkling2Rank;
 pub use linear_weight::LinearWeight;
 pub use llama_qwen::LlamaQwenRank;
+pub use local_copy_graphs::{LOCAL_COPY_GRAPH_BASE, LocalCopyGraphs};
+pub use long_graph::{
+    GraphKvLimits, LONG_DECODE_GRAPH_BASE, LONG_TIER_STRIDE, LONG_VERIFY_MAX_TIERS, MAX_MID_TIERS,
+    boot_graph_keys, boot_graph_keys_tiers, is_long_graph_key, key_bucket, long_keys_of,
+    long_verify_graph_key, mid_graph_key, mid_tier_of, prepare_keyed_capture,
+};
 pub use mistral5::Mistral5Rank;
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
-
-/// CUDA Graph bucket key bases for MTP draft, target verify, and MTP post-verify sync.
-pub const MTP_DRAFT_GRAPH_BASE: u64 = 0x10000;
-pub const MTP_VERIFY_GRAPH_BASE: u64 = 0x20000;
-pub const MTP_SYNC_GRAPH_BASE: u64 = 0x30000;
-
-/// Two-dimensional CUDA Graph cache key for `(bucket_size, k)` speculative tiers.
-/// Keeps `base + bucket_size` for `k == max_k` and separates secondary tiers `k < max_k`
-/// inside each phase's `0x10000`-key range (`k <= 7`, `bucket_size <= 255`).
-#[inline]
-pub const fn spec_graph_key(base: u64, bucket_size: usize, k: usize, max_k: usize) -> u64 {
-    if k == max_k {
-        base + bucket_size as u64
-    } else {
-        base + ((k as u64) << 8) + bucket_size as u64
-    }
-}
+pub use spec_graph_keys::{
+    MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, RAGGED_CAPTURE_WIDTH_BASE,
+    ragged_verify_graph_key, spec_graph_key,
+};
+pub use spec_solo::SpecSolo;
 
 /// One uncached multimodal image or video clip overlapping the current prefill step chunk.
 #[derive(Debug, Clone)]
@@ -65,6 +65,23 @@ pub struct VisionStepInput {
     /// Destination row index in `[0..num_tokens)` for each merged vision token of this image,
     /// or `-1` when that vision token lies outside the current prefill chunk.
     pub step_token_positions: Vec<i32>,
+}
+
+/// What a model may leave out of a prefill step because no later step reads it (opt-in; the default leaves out nothing).
+/// Models that do not support it ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromptSkipHint {
+    /// Long-prompt skip (`ONECAT_DSV41_PROMPT_SKIP=1`), `0` = run every layer: every row of this step is an intermediate
+    /// prompt row whose outputs at this layer and above no later step reads, so a model that supports it may run the layers
+    /// below it in full, write only this layer's KV and stop (DeepSeek-V4.1: 20; 21..=38 only with
+    /// `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1`).
+    pub cut: u8,
+    /// Rows from the end of this step to the next state anything reads (state snapshot or prompt end), for a step of one
+    /// sequence with `ONECAT_DSV41_ROW_TAIL=1`. The scheduler promises that no snapshot is taken before that row.
+    pub state_gap: Option<u32>,
+    /// Every row of this step is a prompt row (no decode, verify or jump-forward row). Set only by the single-stage prefill
+    /// scheduler; DeepSeek-V4.1 sums the MoE outputs of such a step on the FP16 wire when `ONECAT_DSV41_MOE_AR16=1`.
+    pub prompt_rows: bool,
 }
 
 /// Host-side descriptor for a single forward step (prefill, chunked prefill, or decode).
@@ -88,6 +105,8 @@ pub struct StepInput {
     pub max_q_len: i32,
     pub max_kv_len: i32,
     pub is_pure_decode: bool,
+    /// Prompt rows whose results nothing reads. Set only by the single-stage prefill scheduler.
+    pub prompt_skip: PromptSkipHint,
     /// Shifted input tokens `[t_1..t_L]` for MTP prefill KV sync (`len == num_tokens` on prefill).
     pub mtp_shifted_tokens: Vec<i32>,
     /// Stable per-sequence MTP hidden/draft0 slot index (`len == num_seqs` when MTP is active).
@@ -271,6 +290,11 @@ pub trait ModelRunner: Send {
         stream: OnecatStream,
     ) -> Result<()>;
 
+    /// The runner's local-copy decode graphs; `None` = it has none (default).
+    fn local_copy(&mut self) -> Option<&mut dyn LocalCopyGraphs> {
+        None
+    }
+
     /// Device pointer to FP16 logits `[bucket_size_or_num_seqs, local_or_full_vocab]` on rank 0 (or all ranks when sharded).
     fn logits_ptr(&self) -> *const c_void;
 
@@ -299,6 +323,37 @@ pub trait ModelRunner: Send {
 
     /// Maximum `max_kv_len` valid for captured decode CUDA Graphs.
     fn graph_max_kv_len(&self) -> i32;
+
+    /// Capture length of a second set of decode graphs for steps above `graph_max_kv_len` (0 = no such set).
+    fn long_graph_max_kv_len(&self) -> i32 {
+        0
+    }
+
+    /// W28: capture lengths of the mid long sets (`GraphKvLimits::mid`); `[0, 0]` = none.
+    fn mid_graph_kv_lens(&self) -> [i32; MAX_MID_TIERS] {
+        [0; MAX_MID_TIERS]
+    }
+
+    /// W28: `prepare_graph_capture` for a mid long set, at `kv_len` (one of `mid_graph_kv_lens`).
+    fn prepare_mid_graph_capture(
+        &mut self,
+        _sess: &Session,
+        _bucket_size: usize,
+        _kv_len: i32,
+        _stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        bail!("this model has no mid long decode graphs")
+    }
+
+    /// `prepare_graph_capture` for the second set, at `long_graph_max_kv_len`.
+    fn prepare_long_graph_capture(
+        &mut self,
+        _sess: &Session,
+        _bucket_size: usize,
+        _stream: OnecatStream,
+    ) -> Result<GraphCaptureDims> {
+        bail!("this model has no long decode graphs")
+    }
 
     /// Number of usable KV blocks available to the scheduler (excluding the reserved dummy block).
     fn usable_kv_blocks(&self) -> usize;
@@ -332,6 +387,9 @@ pub trait ModelRunner: Send {
     /// logical active slots back to the decoupled physical GDN pool.
     fn release_gdn_slots(&mut self, _slots: &[i32]) {}
 
+    /// The prompt tokens that follow this eager prefill step (empty unless `ONECAT_DSV41_ENGRAM_READAHEAD=1`).
+    fn prompt_lookahead(&self, _next: &[deepseek_v41::PromptLookahead]) {}
+
     /// Active acceleration profile resolved for this model runner.
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
         None
@@ -357,12 +415,44 @@ pub trait ModelRunner: Send {
         0
     }
 
+    /// W27 solo drafting: `Some` when this runner drafts for one writing chat at a time and its plain steps
+    /// keep the drafter context (see [`SpecSolo`]). Every other runner: `None`, nothing changes.
+    fn spec_solo(&self) -> Option<SpecSolo> {
+        None
+    }
+
+    /// W29 drafter loan (`ONECAT_DSV41_SPEC_LEND`, off by default): `Some` when the drafter's weights sit on
+    /// memory the KV pool can borrow (see [`DrafterLoan`]). Every other runner: `None`, nothing changes.
+    fn drafter_loan(&self) -> Option<DrafterLoan> {
+        None
+    }
+
+    /// Moves the drafter's memory to `to` (all ranks at the same safe point, nothing in flight); answers the
+    /// loan as it stands after the move. Only runners whose [`Self::drafter_loan`] is `Some`.
+    fn set_drafter_loan(
+        &mut self,
+        _sess: &Session,
+        _epoch: u64,
+        _to: LoanTo,
+    ) -> Result<DrafterLoan> {
+        bail!("drafter loan not supported by this model runner")
+    }
+
     /// Discrete speculative draft widths (`k`, sorted descending starting with `mtp_steps()`)
     /// eligible for multi-tier Zero-Eager CUDA Graph capture.
     fn spec_capture_widths(&self) -> Vec<usize> {
         let k = self.mtp_steps();
         if k > 0 { vec![k] } else { Vec::new() }
     }
+
+    /// W27 `ONECAT_DSV41_SPEC_LONG`: ascending KV lengths above the verify graphs' own at which the engine captures
+    /// every verify width once more (`long_verify_graph_key`, tier = index). Empty (default): none.
+    fn spec_long_verify_kv_lens(&self) -> Vec<i32> {
+        Vec::new()
+    }
+
+    /// `Some(kv)`: the next `prepare_mtp_verify_capture` captures at `kv`; `None`: at the runner's own length.
+    fn set_spec_verify_capture_kv(&mut self, _kv: Option<i32>) {}
 
     /// Selects the active draft width `k` for subsequent `prepare_mtp_*_capture` and
     /// `forward_mtp_*_prepared` calls during multi-tier CUDA Graph warmup.
