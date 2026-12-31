@@ -525,6 +525,33 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Marks every live restore point on `resident` (up to and including its last block) as just used, for a
+    /// request that waits for a row (W29 `ONECAT_PREFIX_PROTECT_WAITING`); returns the points marked.
+    pub fn touch_chain(&mut self, resident: &[u64], block_size: usize) -> usize {
+        if self.entries.is_empty() || block_size == 0 || resident.is_empty() {
+            return 0;
+        }
+        let t = self.next_tick();
+        let clock = self.aging_clock;
+        let mut n = 0;
+        for (&hash, entry) in &mut self.entries {
+            if entry.tier == CheckpointTier::Superseded || entry.token_count == 0 {
+                continue;
+            }
+            if !entry.token_count.is_multiple_of(block_size) {
+                continue;
+            }
+            let blk = entry.token_count / block_size;
+            if blk >= 1 && blk <= resident.len() && resident[blk - 1] == hash {
+                entry.lru_tick = t;
+                entry.cost_priority = clock
+                    + prefill_cost_units(entry.rebuild_tokens, entry.is_fork, entry.hit_count);
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Finds the longest prefix in `block_hashes` (contiguous resident KV hashes, e.g. from
     /// [`PagedKvPool::peek_prefix_hashes`]) that has a matching hybrid state checkpoint.
     pub fn lookup_longest_prefix(
@@ -906,16 +933,17 @@ impl HybridPrefixCache {
                 .entries
                 .iter()
                 .filter(|&(&k, e)| e.ref_count == 0 && pred(k, e))
-                .min_by_key(|(_, e)| e.lru_tick)
+                .min_by_key(|&(&k, e)| (e.lru_tick, k))
                 .map(|(&k, e)| (k, e.cost_priority))?,
             RadixEvictionPolicy::StateCost => self
                 .entries
                 .iter()
                 .filter(|&(&k, e)| e.ref_count == 0 && pred(k, e))
-                .min_by(|(_, a), (_, b)| {
+                .min_by(|(ka, a), (kb, b)| {
                     a.cost_priority
                         .total_cmp(&b.cost_priority)
                         .then_with(|| a.lru_tick.cmp(&b.lru_tick))
+                        .then_with(|| ka.cmp(kb))
                 })
                 .map(|(&k, e)| (k, e.cost_priority))?,
         };

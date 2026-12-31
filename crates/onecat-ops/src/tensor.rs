@@ -214,3 +214,47 @@ pub fn tensor_unpack_fp16_scaled_to_fp32(
     })?;
     Ok(())
 }
+
+/// FP32 -> FP16 with saturation to +-65,504 (round to nearest even); NaN passes.
+/// `sat_count` (device u32, or [`DeviceMutPtr::null`]) += saturated elements.
+#[inline]
+pub fn tensor_fp32_to_fp16_sat(
+    src_fp32: DevicePtr,
+    dst_fp16: DeviceMutPtr,
+    count: usize,
+    sat_count: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_tensor_fp32_to_fp16_sat(
+            src_fp32.as_typed_ptr::<f32>(),
+            dst_fp16.as_mut_ptr(),
+            count,
+            sat_count.as_typed_mut_ptr::<u32>(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// FP16 -> FP32 (exact), +-inf -> +-65,504; NaN passes.
+/// `sat_count` (device u32, or [`DeviceMutPtr::null`]) += mapped infinities.
+#[inline]
+pub fn tensor_fp16_to_fp32_sat(
+    src_fp16: DevicePtr,
+    dst_fp32: DeviceMutPtr,
+    count: usize,
+    sat_count: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_tensor_fp16_to_fp32_sat(
+            src_fp16.as_ptr(),
+            dst_fp32.as_typed_mut_ptr::<f32>(),
+            count,
+            sat_count.as_typed_mut_ptr::<u32>(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
