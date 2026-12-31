@@ -207,6 +207,20 @@ impl ModelConfig {
             pack_dir: pack_dir.to_owned(),
         });
         cfg.has_dflash2 = crate::accel::pack_has_dflash2(pack_dir);
+        // W18 (`ONECAT_DSV41_NODCP=1`, default off): DeepSeek-V4.1 without decode context parallelism.
+        let nodcp = cfg.family == ModelFamily::DeepseekV41 && crate::dsv41_nodcp::nodcp_from_env();
+        cfg.dcp_enabled = crate::dsv41_nodcp::resolve_dcp_enabled(
+            cfg.family == ModelFamily::DeepseekV41,
+            cfg.dcp_enabled,
+            nodcp,
+        );
+        if nodcp {
+            tracing::info!(
+                "{}=1: DeepSeek-V4.1 resolves with dcp_size 1 (heads-only attention split, replicated \
+                 compressed KV and indexer on every rank)",
+                crate::dsv41_nodcp::DSV41_NODCP_ENV
+            );
+        }
 
         // Merge EOS token IDs from generation_config.json when present.
         let gen_cfg_path = model_dir.join("generation_config.json");
