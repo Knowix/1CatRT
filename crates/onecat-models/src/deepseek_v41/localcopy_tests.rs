@@ -95,7 +95,7 @@ fn copy_graph_keys_collide_with_no_other_graph() {
 #[test]
 fn default_buffer_holds_four_full_conversations() {
     // Compressed caches of the model: two at ratio 1, one at ratio 2 = 40 rows of 544 B per 16 tokens.
-    let slot = shadow_slot_bytes(&[1, 1, 2], BS);
+    let slot = shadow_slot_bytes(&[1, 1, 2], BS, onecat_plan::Dsv41KvFormat::INT8);
     assert_eq!(slot, 21_760);
     let cap = shadow_cap_blocks(super::localcopy_plan::LOCALCOPY_DEFAULT_MIB, slot);
     assert!(cap >= 4 * 1_024, "{cap}");

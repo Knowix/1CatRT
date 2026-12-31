@@ -20,6 +20,8 @@ pub struct SpecSolo {
 impl SpecSolo {
     /// W30: most verify rows of a shared round of 2+ chats (every sum stays on the audited P2P launches).
     pub const MULTI_MAX_ROWS: usize = 8;
+    /// Most chats in one shared round: each verifies at least two rows (its last token and one draft).
+    pub const MULTI_MAX_WRITERS: usize = Self::MULTI_MAX_ROWS / 2;
 
     /// Most chats per round (W30 `ONECAT_DSV41_SPEC_MULTI`); 1 when off or without solo drafting.
     pub fn multi_of(solo: Option<SpecSolo>) -> usize {

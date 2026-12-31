@@ -70,10 +70,10 @@ fn off_keeps_w27_plain_steps() {
 }
 
 #[test]
-fn two_and_three_writers_share_rounds() {
+fn every_allowed_round_size_is_shared() {
     let tok = dummy_tokenizer();
-    for n in [2usize, 3] {
-        let mut s = sched(3, n, 4_096, multi(n, 4_096));
+    for n in 2..=SpecSolo::MULTI_MAX_WRITERS {
+        let mut s = sched(n, n, 4_096, multi(n, 4_096));
         let mut keep = Vec::new();
         for id in 1..=n as u64 {
             let (r, rx) = req(id, 8, 200);
@@ -260,4 +260,6 @@ fn gate_math() {
     g.retain(|id| id != 1);
     assert_eq!(g.ewma_of(1), MULTI_START);
     assert_eq!((multi_theta(2), multi_theta(3)), (0.6, 0.75));
+    // One draft per chat is the widest 4-chat round: the gate must stay reachable.
+    assert!(multi_theta(4) > 0.75 && multi_theta(4) < 1.0);
 }

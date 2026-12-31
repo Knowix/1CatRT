@@ -18,7 +18,7 @@ use std::ffi::c_void;
 
 use anyhow::Result;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatStream, Session};
-use onecat_plan::SM70ExecutionPlan;
+use onecat_plan::{Dsv41KvFormat, SM70ExecutionPlan};
 
 use super::types::DSV41_WIN_RING_LEN;
 
@@ -61,12 +61,15 @@ pub(super) fn kv_floor_bytes(
     (phys * bytes_per_phys_block) as u64
 }
 
-/// Bytes of one physical KV block over all compressed caches: per comp row INT8 KV (512 B + 8 FP32
-/// scales) + INT8 indexer K (128 B + 2 FP32 scales) = 680 B.
-pub(super) fn kv_bytes_per_phys_block(comp_cache_ratios: &[i32], block_size: usize) -> usize {
+/// Bytes of one physical KV block over all compressed caches (`Dsv41KvFormat`: 680 B per comp row in INT8).
+pub(super) fn kv_bytes_per_phys_block(
+    comp_cache_ratios: &[i32],
+    block_size: usize,
+    fmt: Dsv41KvFormat,
+) -> usize {
     comp_cache_ratios
         .iter()
-        .map(|&r| (block_size / (r.max(1) as usize)) * (512 + 8 * 4 + 128 + 2 * 4))
+        .map(|&r| (block_size / (r.max(1) as usize)) * fmt.comp_row_bytes())
         .sum()
 }
 

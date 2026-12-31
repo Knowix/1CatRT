@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1CatRT optb/w30-multi-draft — scheduler side of shared draft rounds (`ONECAT_DSV41_SPEC_MULTI`, off by default).
 //
-// On only when the runner reports solo drafting (W27, spec_solo.rs) with `SpecSolo::multi` 2 or 3. Then 2..=multi
+// On only when the runner reports solo drafting (W27, spec_solo.rs) with `SpecSolo::multi` 2 or more (at most 4: 8 rows). Then 2..=multi
 // writing chats share one draft round instead of one plain step, when ALL of these hold (else W27's plain step):
 //   - every writer can draft (`can_draft`: drafter context ready, draft slot, no LoRA, the round fits the verify
 //     graphs' length and MAX_CONTEXT, 2+ tokens left): a chat that just joined, or one past the graphs' length,
@@ -9,7 +9,7 @@
 //   - every writer is pure greedy (no temperature / top-k sampling, no penalties or bias, no logprobs) and has no
 //     token mask (tool-call grammar): the runner's common width is for greedy rounds only;
 //   - the gate: the writers' mean recent accepted drafts per round (EWMA 0.3 per chat, start 1.5) is at least
-//     `MULTI_THETA` (0.6 for 2 writers, 0.75 for 3), or `MULTI_PROBE` plain steps have passed since the last shared
+//     `multi_theta` (0.6 for 2 writers, 0.75 for 3, 0.85 for 4), or `MULTI_PROBE` plain steps have passed since the last shared
 //     round (one round then probes again). The thresholds come from W30's replay (multi-draft/tools/md_gate.py).
 // Chats that are reading a prompt are not writers (as with W27). A round's own width is chosen on the GPU side from
 // the drafter's probabilities (onecat-models spec_multi.rs); every token is the target's greedy token.
@@ -27,9 +27,16 @@ pub(super) const MULTI_START: f32 = 1.5;
 /// Plain steps after which one shared round is tried whatever the EWMA says.
 pub(super) const MULTI_PROBE: u32 = 32;
 
-/// Gate threshold (mean accepted drafts per round) for `writers` chats.
+/// Gate threshold (mean accepted drafts per round) for `writers` chats: where a round with one draft per chat costs
+/// as much per token as a plain step, `round_ms(2 * writers rows) / step_ms(writers rows) - 1` with the step times of
+/// `onecat-models` spec_multi.rs. 2 and 3 writers: W30's replay (0.58 and 0.73 by the formula). 4 writers: 0.83 by
+/// the formula, whose 8-row time was never measured.
 pub(super) fn multi_theta(writers: usize) -> f32 {
-    if writers <= 2 { 0.6 } else { 0.75 }
+    match writers {
+        0..=2 => 0.6,
+        3 => 0.75,
+        _ => 0.85,
+    }
 }
 
 /// Per-chat accepted drafts per round (fed by both round commits in commit.rs), and plain steps since the last

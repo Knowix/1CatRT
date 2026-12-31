@@ -355,6 +355,7 @@ impl DeepseekV41Rank {
                         dcp_rank: self.dcp_rank as i32,
                         virtual_dummy_block: self.dummy_kv_block,
                         phys_dummy_block: self.phys_dummy_kv_block,
+                        kv_format: self.kv_fmt.latent_kernel_format(),
                     },
                     stream,
                 )?;
@@ -388,6 +389,7 @@ impl DeepseekV41Rank {
                         dcp_rank: self.dcp_rank as i32,
                         virtual_dummy_block: self.dummy_kv_block,
                         phys_dummy_block: self.phys_dummy_kv_block,
+                        kv_format: self.kv_fmt.key_kernel_format(),
                     },
                     stream,
                 )?;

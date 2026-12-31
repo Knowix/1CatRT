@@ -2,8 +2,8 @@
 // 1CatRT optb/kv-park — DeepSeek-V4.1 host copies for the L2 host tier (`--hicache-gb`, default 0 = off).
 //
 // What a parked conversation needs, per rank:
-//   - its compressed KV blocks: INT8 rows + FP32 scales and INT8 index keys + FP32 scales of each of
-//     the 4 compressed caches (27,200 B per 16-token block);
+//   - its compressed KV blocks: latent codes + scales and index-key codes + scales of each of the 4
+//     compressed caches (INT8: 27,200 B per 16-token block; packed 4-bit: 16,960 or 14,240 B);
 //   - one state snapshot: the 144-row FP16 window ring of every layer and the FP32 partial state of
 //     every ratio-2 compressor (`copy_prefix_state_slots` copies the same set).
 // Not copied, because a restore from a GPU snapshot does not carry them either: the DSpark context
@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use anyhow::{Result, ensure};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HostMutPtr, HostPtr, OnecatStream};
+use onecat_plan::Dsv41KvFormat;
 
 use super::DeepseekV41Rank;
 use super::localkv_plan::keep_after_refill;
@@ -24,8 +25,9 @@ use super::win_rings::WIN_RING_SLOT_BYTES;
 
 /// Bytes of one compressor (C2) partial state: `[2, 512]` FP32.
 const C2_SLOT_BYTES: usize = 2 * 512 * 4;
-/// Bytes per compressed row of the four buffers of one cache: KV INT8, KV scales, index INT8, scales.
-const ROW_BYTES: [usize; 4] = [512, 8 * 4, 128, 2 * 4];
+/// Buffers of one compressed cache: latent codes, latent scales, index-key codes, index-key scales
+/// (`Dsv41KvFormat::row_bytes` order).
+const BUFS: usize = 4;
 
 thread_local! {
     /// Virtual KV blocks this rank thread refilled from host RAM and has not yet told the block tracks about.
@@ -49,15 +51,20 @@ pub(super) fn owned_block(vb: usize, dcp_size: usize, dcp_rank: usize) -> Option
 }
 
 /// The packed layout of physical block `phys` over all compressed caches.
-pub(super) fn block_segments(ratios: &[i32], block_size: i32, phys: usize) -> Vec<Segment> {
-    let mut out = Vec::with_capacity(ratios.len() * ROW_BYTES.len());
+pub(super) fn block_segments(
+    ratios: &[i32],
+    block_size: i32,
+    fmt: Dsv41KvFormat,
+    phys: usize,
+) -> Vec<Segment> {
+    let mut out = Vec::with_capacity(ratios.len() * BUFS);
     let mut host_off = 0usize;
     for (c, &r) in ratios.iter().enumerate() {
         let rows = (block_size / r.max(1)) as usize;
-        for (kind, row) in ROW_BYTES.iter().enumerate() {
+        for (kind, row) in fmt.row_bytes().iter().enumerate() {
             let bytes = rows * row;
             out.push(Segment {
-                buf: c * ROW_BYTES.len() + kind,
+                buf: c * BUFS + kind,
                 device_off: phys * bytes,
                 host_off,
                 bytes,
@@ -120,7 +127,12 @@ enum Copy {
 
 impl DeepseekV41Rank {
     pub(super) fn park_block_bytes(&self) -> usize {
-        total_bytes(&block_segments(&self.comp_cache_ratios, self.block_size, 0))
+        total_bytes(&block_segments(
+            &self.comp_cache_ratios,
+            self.block_size,
+            self.kv_fmt,
+            0,
+        ))
     }
 
     /// Bytes of one snapshot; 0 (no host tier) for a pipeline split or without snapshot slots.
@@ -140,8 +152,8 @@ impl DeepseekV41Rank {
     }
 
     fn park_kv_buffer(&self, index: usize) -> &DeviceBuffer {
-        let cache = index / ROW_BYTES.len();
-        match index % ROW_BYTES.len() {
+        let cache = index / BUFS;
+        match index % BUFS {
             0 => &self.comp_kv_i8[cache],
             1 => &self.comp_kv_scales[cache],
             2 => &self.k_idx_i8[cache],
@@ -163,7 +175,7 @@ impl DeepseekV41Rank {
         );
         let mut copied = 0;
         if let Some(phys) = owned_block(vb, self.dcp_size, self.dcp_rank) {
-            for s in block_segments(&self.comp_cache_ratios, self.block_size, phys) {
+            for s in block_segments(&self.comp_cache_ratios, self.block_size, self.kv_fmt, phys) {
                 let buf = self.park_kv_buffer(s.buf);
                 ensure!(
                     s.device_off + s.bytes <= buf.len(),

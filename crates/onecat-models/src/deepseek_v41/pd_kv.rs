@@ -11,11 +11,12 @@ use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::mla as ops_mla;
 use onecat_ops::{DeviceMutPtr, DevicePtr, OnecatKvBlockTransferDesc, OnecatStream};
+use onecat_plan::Dsv41KvFormat;
 
 use super::DeepseekV41Rank;
 use super::types::{DSPARK_RING_LEN, DSV41_WIN_RING_LEN};
 
-/// Byte-stride descriptors for one DCP-sharded compressed INT8 MLA KV + Indexer-K cache group.
+/// Byte-stride descriptors for one DCP-sharded compressed MLA KV + Indexer-K cache group.
 #[derive(Debug, Clone, Copy)]
 pub struct PdCompCacheView {
     pub comp_kv_i8: DeviceMutPtr,
@@ -24,30 +25,31 @@ pub struct PdCompCacheView {
     pub k_idx_scales: DeviceMutPtr,
     pub ratio: i32,
     pub comp_bs: usize,
+    pub fmt: Dsv41KvFormat,
 }
 
 impl PdCompCacheView {
     #[inline]
     pub const fn bytes_kv(&self) -> usize {
-        self.comp_bs * 512
+        self.comp_bs * self.fmt.row_bytes()[0]
     }
 
     #[inline]
     pub const fn bytes_kv_scales(&self) -> usize {
-        self.comp_bs * 8 * 4
+        self.comp_bs * self.fmt.row_bytes()[1]
     }
 
     #[inline]
     pub const fn bytes_idx_k(&self) -> usize {
-        self.comp_bs * 128
+        self.comp_bs * self.fmt.row_bytes()[2]
     }
 
     #[inline]
     pub const fn bytes_idx_scales(&self) -> usize {
-        self.comp_bs * 2 * 4
+        self.comp_bs * self.fmt.row_bytes()[3]
     }
 
-    /// Total contiguous bytes per physical block across all 4 buffers (`comp_bs * 680`).
+    /// Total contiguous bytes per physical block across all 4 buffers (INT8: `comp_bs * 680`).
     #[inline]
     pub const fn bytes_per_phys_block(&self) -> usize {
         self.bytes_kv() + self.bytes_kv_scales() + self.bytes_idx_k() + self.bytes_idx_scales()
@@ -233,6 +235,7 @@ impl DeepseekV41Rank {
                 k_idx_scales: DeviceMutPtr::from_buf(&self.k_idx_scales[i]),
                 ratio,
                 comp_bs: (self.block_size / ratio.max(1)) as usize,
+                fmt: self.kv_fmt,
             })
             .collect();
         let win_ring_caches = (0..self.win_ring_caches.len())

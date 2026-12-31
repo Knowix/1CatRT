@@ -21,6 +21,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMlaIndexInt8Desc, OnecatMlaTopkLocalDesc,
     OnecatPagedLatentInt8WriteDesc, OnecatStream, Session,
 };
+use onecat_plan::Dsv41KvFormat;
 use tracing::info;
 
 use super::DeepseekV41Rank;
@@ -28,9 +29,8 @@ use super::localkv::LocalKv;
 use super::types::DeepseekV41Layer;
 
 pub(super) const LOCALIDX_ENV: &str = "ONECAT_PREFILL_LOCALIDX";
-/// Index key width (INT8 bytes per compressed row) and FP32 scales per row of the index-key cache.
+/// Index key width (values per compressed row).
 const IDX_DIM: usize = 128;
-const IDX_SCALES: usize = 2;
 
 /// Per-rank state. `on == false` (the default) allocates nothing and changes nothing.
 pub(super) struct LocalIdx {
@@ -55,6 +55,7 @@ impl LocalIdx {
         dcp_rank: usize,
         owned_lb_bytes: usize,
         owned_counts_bytes: usize,
+        fmt: Dsv41KvFormat,
         stream: OnecatStream,
     ) -> Result<Self> {
         let v = std::env::var(LOCALIDX_ENV).unwrap_or_default();
@@ -82,12 +83,12 @@ impl LocalIdx {
             bail!("{LOCALIDX_ENV}=1: this stage has no indexer compaction buffers");
         }
         let mut bytes = 0usize;
+        let [_, _, code_b, scale_b] = fmt.row_bytes();
         for &r in comp_cache_ratios {
             let rows = (localkv.cap_blocks + 1) * ((block_size / r.max(1)).max(1) as usize);
-            s.shadow_i8.push(sess.alloc_zeroed(rows * IDX_DIM, stream)?);
-            s.shadow_sc
-                .push(sess.alloc_zeroed(rows * IDX_SCALES * 4, stream)?);
-            bytes += rows * (IDX_DIM + IDX_SCALES * 4);
+            s.shadow_i8.push(sess.alloc_zeroed(rows * code_b, stream)?);
+            s.shadow_sc.push(sess.alloc_zeroed(rows * scale_b, stream)?);
+            bytes += rows * (code_b + scale_b);
         }
         for shard in 0..dcp_size {
             let (lb, cnt) = if shard == dcp_rank {
@@ -172,6 +173,7 @@ impl DeepseekV41Rank {
                     dcp_rank: s as i32,
                     virtual_dummy_block: self.dummy_kv_block,
                     phys_dummy_block: self.localkv.cap_blocks as i32,
+                    kv_format: self.kv_fmt.key_kernel_format(),
                 },
                 stream,
             )?;

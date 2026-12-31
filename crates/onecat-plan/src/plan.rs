@@ -10,6 +10,7 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::dsv41_kv_format::{Dsv41KvFormat, KvSplit, LatentFormat};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::scheduler_config::SchedulerPolicyConfig;
@@ -60,6 +61,8 @@ pub struct SM70ExecutionPlan {
     pub prefill_lane: PrefillLanePlan,
     #[serde(default)]
     pub scheduler: SchedulerPolicyConfig,
+    #[serde(default, skip_serializing_if = "Dsv41KvFormat::is_int8")]
+    pub dsv41_kv: Dsv41KvFormat,
 }
 
 impl SM70ExecutionPlan {
@@ -146,6 +149,25 @@ impl SM70ExecutionPlan {
         model_cfg: &ModelConfig,
         enable_dcp: bool,
         scheduler: SchedulerPolicyConfig,
+    ) -> Result<Self> {
+        // Issue #89: only DeepSeek-V4.1 reads the packed-KV switches.
+        let dsv41_kv = if model_cfg.family == ModelFamily::DeepseekV41 {
+            Dsv41KvFormat::from_env()?
+        } else {
+            Dsv41KvFormat::INT8
+        };
+        Self::resolve_with_kv_format(config, hw_infos, model_cfg, enable_dcp, scheduler, dsv41_kv)
+    }
+
+    /// [`Self::resolve_with_scheduler_config`] with the DeepSeek-V4.1 compressed-KV format given, not read from the
+    /// environment. `dsv41_kv` must be INT8 for every other family.
+    pub(crate) fn resolve_with_kv_format(
+        config: &EngineConfig,
+        hw_infos: &[DeviceInfo],
+        model_cfg: &ModelConfig,
+        enable_dcp: bool,
+        scheduler: SchedulerPolicyConfig,
+        dsv41_kv: Dsv41KvFormat,
     ) -> Result<Self> {
         scheduler.validate()?;
         if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
@@ -426,7 +448,11 @@ impl SM70ExecutionPlan {
                     );
                 }
             },
-            ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
+            ModelFamily::DeepseekV41 => match dsv41_kv.latent {
+                LatentFormat::Int8 => "flash_v100_mla_dcp_int8_sm70",
+                LatentFormat::Fp4 => "flash_v100_mla_dcp_fp4_sm70",
+                LatentFormat::Fp4RopeInt8 => "flash_v100_mla_dcp_fp4_rope_int8_sm70",
+            },
             _ => "flash_v100_paged_sm70",
         };
         let moe_kernel = if model_cfg.num_experts > 0 {
@@ -465,7 +491,11 @@ impl SM70ExecutionPlan {
             attention: attn_kernel.to_string(),
             moe: moe_kernel.to_string(),
             ssm: ssm_kernel.to_string(),
-            kv_codec: kv_codec.as_str().to_string(),
+            kv_codec: if dsv41_kv.is_packed() {
+                dsv41_kv.as_str().to_string()
+            } else {
+                kv_codec.as_str().to_string()
+            },
             comm: comm_kernel.to_string(),
             sampler: "sm70_gpu_sampler_topk_topp".to_string(),
         };
@@ -500,7 +530,10 @@ impl SM70ExecutionPlan {
             first,
             nvlink_full_mesh,
             spec_budget,
-            dcp_size,
+            KvSplit {
+                dcp_size,
+                dsv41: dsv41_kv,
+            },
             min_total_vram,
             min_free_vram,
         )?;
@@ -581,6 +614,7 @@ impl SM70ExecutionPlan {
             accel,
             prefill_lane,
             scheduler,
+            dsv41_kv,
         })
     }
 }

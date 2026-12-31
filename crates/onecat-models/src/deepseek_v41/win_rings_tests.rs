@@ -63,7 +63,10 @@ fn bytes_per_phys_block_matches_the_g5_log() {
     for &r in &ratios {
         by_loop += (16 / r as usize) * 680;
     }
-    assert_eq!(kv_bytes_per_phys_block(&ratios, 16), by_loop);
+    assert_eq!(
+        kv_bytes_per_phys_block(&ratios, 16, Dsv41KvFormat::INT8),
+        by_loop
+    );
     assert_eq!(by_loop, BPB);
 }
 

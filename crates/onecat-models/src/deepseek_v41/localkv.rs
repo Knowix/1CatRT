@@ -16,6 +16,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatMlaDcpCombineDesc,
     OnecatMlaDcpInt8AttnDesc, OnecatPagedLatentInt8WriteDesc, OnecatStream, Session,
 };
+use onecat_plan::Dsv41KvFormat;
 use tracing::info;
 
 use crate::StepInput;
@@ -36,6 +37,9 @@ pub(super) struct StepPlan {
     num_tokens: i32,
     max_q_len: i32,
 }
+
+#[path = "localkv_verify.rs"]
+mod verify; // the KV hash of `LOCALKV_VERIFY_ENV`
 
 /// Per-rank lever-3 state. `on == false` (the default) allocates nothing and changes nothing.
 pub(super) struct LocalKv {
@@ -69,6 +73,7 @@ impl LocalKv {
         dcp_size: usize,
         pp_size: usize,
         max_blocks_per_seq_cap: usize,
+        fmt: Dsv41KvFormat,
         stream: OnecatStream,
     ) -> Result<Self> {
         let requested = std::env::var(LOCALKV_ENV).is_ok_and(|v| v.trim() == "1");
@@ -126,15 +131,16 @@ impl LocalKv {
                 comp_cache_ratios.len()
             );
         }
-        let slot_bytes = shadow_slot_bytes(comp_cache_ratios, block_size);
+        let slot_bytes = shadow_slot_bytes(comp_cache_ratios, block_size, fmt);
         s.cap_blocks = shadow_cap_blocks(mib, slot_bytes);
         if s.cap_blocks == 0 {
             bail!("{LOCALKV_MIB_ENV}={mib} holds no shadow block ({slot_bytes} B per block)");
         }
+        let [code_b, scale_b, ..] = fmt.row_bytes();
         for &r in comp_cache_ratios {
             let rows = (s.cap_blocks + 1) * ((block_size / r.max(1)).max(1) as usize);
-            s.shadow_i8.push(sess.alloc_zeroed(rows * 512, stream)?);
-            s.shadow_sc.push(sess.alloc_zeroed(rows * 8 * 4, stream)?);
+            s.shadow_i8.push(sess.alloc_zeroed(rows * code_b, stream)?);
+            s.shadow_sc.push(sess.alloc_zeroed(rows * scale_b, stream)?);
         }
         s.d_table = Some(sess.alloc_zeroed(max_blocks_per_seq_cap.max(1) * 4, stream)?);
         Ok(s)
@@ -357,77 +363,13 @@ impl DeepseekV41Rank {
                     dcp_rank: s as i32,
                     virtual_dummy_block: self.dummy_kv_block,
                     phys_dummy_block: self.localkv.cap_blocks as i32,
+                    kv_format: self.kv_fmt.latent_kernel_format(),
                 },
                 stream,
             )?;
         }
         if self.localkv.verify_layers.contains(&layer_id) {
             self.localkv_kv_hash(layer_id, cslot, ratio, stream)?;
-        }
-        Ok(())
-    }
-
-    /// Verify mode, source layers: hash of each shard's compressed rows of the sequence in logical order,
-    /// own shard from the main cache, foreign shards from the shadow. The checker requires rank s's own
-    /// hash to equal every other rank's shadow hash of shard s.
-    fn localkv_kv_hash(
-        &self,
-        layer_id: usize,
-        cslot: usize,
-        ratio: i32,
-        stream: OnecatStream,
-    ) -> Result<()> {
-        let Some(a) = self.localkv.active.as_ref() else {
-            return Ok(());
-        };
-        let (Some(sh_i8), Some(sh_sc)) = (
-            self.localkv.shadow_i8.get(cslot),
-            self.localkv.shadow_sc.get(cslot),
-        ) else {
-            return Ok(());
-        };
-        let comp_bs = (self.block_size / ratio.max(1)).max(1) as usize;
-        let total_rows = (a.next.covered / ratio.max(1)).max(0) as usize;
-        let rank = self.dcp_rank as i32;
-        for s in 0..4i32 {
-            let (mut h_i8, mut h_sc, mut rows) = (Vec::new(), Vec::new(), 0usize);
-            for (lb, &vb) in a.next.prefix.iter().enumerate() {
-                if (vb & 3) != s || lb * comp_bs >= total_rows {
-                    continue;
-                }
-                let n = comp_bs.min(total_rows - lb * comp_bs);
-                let (blk, i8_buf, sc_buf) = if s == rank {
-                    (
-                        (vb >> 2) as usize,
-                        &self.comp_kv_i8[cslot],
-                        &self.comp_kv_scales[cslot],
-                    )
-                } else {
-                    ((self.localkv.h_table[lb] >> 2) as usize, sh_i8, sh_sc)
-                };
-                h_i8.extend(self.d2h_bytes(
-                    DevicePtr::from_buf_offset(i8_buf, blk * comp_bs * 512),
-                    n * 512,
-                    stream,
-                )?);
-                h_sc.extend(self.d2h_bytes(
-                    DevicePtr::from_buf_offset(sc_buf, blk * comp_bs * 32),
-                    n * 32,
-                    stream,
-                )?);
-                rows += n;
-            }
-            info!(
-                capture = "l3-kvhash",
-                layer = layer_id,
-                rank,
-                shard = s,
-                source = if s == rank { "main" } else { "shadow" },
-                rows,
-                kv_hash = format!("{:016x}", fnv1a(&h_i8)),
-                scale_hash = format!("{:016x}", fnv1a(&h_sc)),
-                "prefill local KV verify"
-            );
         }
         Ok(())
     }
@@ -673,6 +615,7 @@ impl DeepseekV41Rank {
             virtual_dummy_block: self.dummy_kv_block,
             phys_dummy_block: phys_dummy,
             softmax_scale: p.softmax_scale,
+            kv_format: self.kv_fmt.latent_kernel_format(),
         };
         match group_q {
             Some(_) => ops_mla::attn_mla_dcp_int8_one_group(sess, &desc, stream),
