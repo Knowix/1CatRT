@@ -698,6 +698,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         mtp_captured_buckets.clone()
     };
 
+    super::prompt_lookup::capture(ctx, runner.as_mut(), &graph_cache, stream)?;
     let graph_s = t_graph.elapsed().as_secs_f64();
     let after_graph = device_query(ctx.sess.device_id())?;
     let used = after_graph
@@ -726,6 +727,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         captured_spec_ks,
         spec_solo: runner.spec_solo(),
         drafter_loan: runner.drafter_loan(),
+        prompt_lookup: runner.prompt_lookup(),
         usable_kv_blocks: runner.usable_kv_blocks(),
         usable_gdn_slots: runner.usable_gdn_slots(),
         num_gdn_prefix_slots: runner.num_gdn_prefix_slots(),

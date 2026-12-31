@@ -320,6 +320,8 @@ pub struct SpecTelemetryStats {
     pub regular_decode_wall_us: u64,
     /// Active sequence-count histogram for pure regular decode GPU steps (`1..=64`; `0` = `>64`).
     pub regular_decode_batch_hist: [u64; 65],
+    /// Prompt-lookup totals (`ONECAT_PROMPT_LOOKUP`, part of the counts above); `None` = off.
+    pub lookup: Option<crate::scheduler::LookupCounters>,
 }
 
 impl Default for SpecTelemetryStats {
@@ -341,6 +343,7 @@ impl Default for SpecTelemetryStats {
             regular_decode_tokens: 0,
             regular_decode_wall_us: 0,
             regular_decode_batch_hist: [0; 65],
+            lookup: None,
         }
     }
 }
@@ -428,6 +431,9 @@ impl SpecTelemetryStats {
                 .regular_decode_wall_us
                 .saturating_sub(before.regular_decode_wall_us),
             regular_decode_batch_hist: [0; 65],
+            lookup: self
+                .lookup
+                .map(|l| l.since(&before.lookup.unwrap_or_default())),
         };
         for i in 0..8 {
             out.rounds_by_k[i] = self.rounds_by_k[i].saturating_sub(before.rounds_by_k[i]);

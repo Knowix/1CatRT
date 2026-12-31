@@ -15,6 +15,7 @@ mod policy;
 mod prefill_order;
 pub(crate) mod prefix;
 mod prompt_lookahead;
+mod prompt_lookup;
 mod prompt_skip;
 mod protect_waiting;
 mod shared_wait;
@@ -58,6 +59,7 @@ pub use self::policy::{
     AdmissionWatermark, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
 };
 pub(crate) use self::prefix::DEFAULT_HYBRID_RETENTION_INTERVAL_TOKENS;
+pub use self::prompt_lookup::LookupCounters;
 pub use self::prompt_skip::{PromptSkipMarks, parse_prompt_skip_marks};
 
 /// `(temp_seq_id, gdn_slot, kv_slots, block_table, hicache_evicts)` for an isolated embed step.
@@ -125,6 +127,7 @@ pub(super) struct ActiveSequence {
     pub(super) kv_len: usize,
     /// True iff MTP KV cache is strictly synchronized at `kv_len` and `(m_{kv_len-1}, draft_0)` is valid.
     pub(super) mtp_ready: bool,
+    pub(super) lookup: Option<Box<prompt_lookup::lookup_index::ChatLookup>>,
     pub(super) generated_tokens: Vec<i32>,
     pub(super) all_tokens: Vec<i32>,
     /// Incrementally maintained unique token counts (`0` = prompt-only, `>0` = generated count),
@@ -204,6 +207,8 @@ impl ScheduledStep {
 
 pub struct ScheduledMtpRound {
     pub round: MtpRoundInput,
+    /// Drafts per row copied from the chat's own text (`ONECAT_PROMPT_LOOKUP`; 0 = none). Empty: no lookup.
+    pub lookup_lens: Vec<u8>,
     pub seq_ids: Vec<u64>,
     pub old_gdn_slots: Vec<i32>,
     pub has_stop_strings: bool,
@@ -307,6 +312,8 @@ pub struct ContinuousScheduler {
     /// W29 `ONECAT_PREFIX_PROTECT_WAITING` (protect_waiting.rs); its pass count and the newest waiting id seen.
     pub(super) protect_waiting: bool,
     protect_passes: (u64, Option<u64>),
+    /// `ONECAT_PROMPT_LOOKUP` (prompt_lookup.rs); `None` = off.
+    prompt_lookup: Option<prompt_lookup::PromptLookup>,
     pub(super) adaptive_spec: AdaptiveSpecController,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
@@ -399,6 +406,7 @@ impl ContinuousScheduler {
             drafter_loan: None,
             protect_waiting: protect_waiting::protect_waiting_from_env(),
             protect_passes: (0, None),
+            prompt_lookup: None,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
             pending_cost: None,
             policy: policy::StepBudgetController::default(),
@@ -530,6 +538,7 @@ impl ContinuousScheduler {
     #[inline]
     pub fn observe_step_timing(&mut self, is_decode: bool, step_us: u64) {
         self.policy.observe_step_timing(is_decode, step_us);
+        self.time_lookup_step(is_decode);
     }
 
     /// Returns a lock-free scheduler telemetry snapshot (policy, phase, ITL & queue-wait quantiles).
@@ -1222,6 +1231,7 @@ impl ContinuousScheduler {
                 last_token_at: None,
                 kv_len: plan.cached_tokens,
                 mtp_ready: false,
+                lookup: None,
                 generated_tokens: entry.preempted_generated_tokens,
                 all_tokens,
                 penalty_counts,

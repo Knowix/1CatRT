@@ -18,7 +18,7 @@ use onecat_ops::{
     Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, GraphCache, HostMutPtr, HostPtr,
     OnecatStream, Session,
 };
-use onecat_plan::{AccelerationProfile, ModelConfig, SM70ExecutionPlan, SpecAccelPolicy};
+use onecat_plan::{AccelerationProfile, ModelConfig, SM70ExecutionPlan};
 use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
 use tracing::info;
@@ -154,12 +154,8 @@ impl LlamaQwenRank {
 
         // 4. Size step buffers + optional model-free N-gram lookup drafter
         let max_batch = resolve_max_batch(plan);
-        let ngram_k =
-            if plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active {
-                plan.accel.spec_draft_steps
-            } else {
-                0
-            };
+        let lookup = onecat_plan::PromptLookupConfig::from_env()?;
+        let ngram_k = lookup.map_or_else(|| forward::planned_ngram_k(plan), |l| l.draft);
         let ngram_max_batch = if ngram_k > 0 { max_batch.min(8) } else { 0 };
         let max_verify_tokens = ngram_max_batch * (ngram_k + 1);
         let max_step_tokens = plan
@@ -210,15 +206,10 @@ impl LlamaQwenRank {
             stream,
         )?;
 
-        let ngram_drafter = if ngram_k > 0 {
-            Some(NgramLookupDrafter::new(
-                ngram_k,
-                ngram_max_batch,
-                max_batch + 2 + max_verify_tokens,
-            ))
-        } else {
-            None
-        };
+        let ngram_drafter = (ngram_k > 0).then(|| {
+            NgramLookupDrafter::new(ngram_k, ngram_max_batch, max_batch + 2 + max_verify_tokens)
+                .with_prompt_lookup(lookup.is_some(), graph_max_kv_len)
+        });
         let vision_bridge = VisionBridge::try_from_arena(sess, &arena, hidden_size, stream)?;
 
         // 5. Allocate activation scratch & workspace
@@ -546,21 +537,31 @@ impl ModelRunner for LlamaQwenRank {
 
     #[inline]
     fn has_mtp(&self) -> bool {
-        self.ngram_drafter.is_some()
+        self.ngram_drafter
+            .as_ref()
+            .is_some_and(NgramLookupDrafter::drafts_itself)
     }
 
     #[inline]
     fn mtp_steps(&self) -> usize {
         self.ngram_drafter
             .as_ref()
-            .map_or(0, NgramLookupDrafter::steps)
+            .map_or(0, NgramLookupDrafter::engine_steps)
     }
 
     #[inline]
     fn mtp_max_batch(&self) -> usize {
         self.ngram_drafter
             .as_ref()
-            .map_or(0, NgramLookupDrafter::max_batch)
+            .map_or(0, NgramLookupDrafter::engine_max_batch)
+    }
+
+    fn prompt_lookup(&self) -> Option<crate::LookupCaps> {
+        self.ngram_drafter.as_ref()?.prompt_lookup()
+    }
+
+    fn set_mtp_capture_width(&mut self, k: usize) {
+        self.set_verify_capture_k(k);
     }
 
     fn prepare_mtp_draft_capture(
@@ -594,7 +595,7 @@ impl ModelRunner for LlamaQwenRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.pending_vision.clear();
-        let k1 = self.mtp_steps() + 1;
+        let k1 = self.verify_capture_k1();
         let _ = self.step_io.prepare_verify_graph_capture(
             bucket_size,
             k1,
@@ -614,7 +615,7 @@ impl ModelRunner for LlamaQwenRank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let k1 = self.mtp_steps() + 1;
+        let k1 = self.verify_capture_k1();
         self.forward_backbone_tokens(
             sess,
             comm,

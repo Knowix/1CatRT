@@ -82,6 +82,7 @@ fn scheduler(woken: bool) -> ContinuousScheduler {
             captured_spec_ks: vec![(1, vec![7])],
             spec_solo: None,
             drafter_loan: None,
+            prompt_lookup: None,
             usable_kv_blocks: 4_096,
             usable_gdn_slots: 32,
             num_gdn_prefix_slots: 8,
