@@ -11,6 +11,7 @@ use onecat_kv::{
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
+use super::prompt_skip::prompt_skip_target_allowed;
 use super::vision_prefix::{common_multimodal_prefix_len, image_spans, last_block_hash_for_prefix};
 use super::{ContinuousScheduler, SchedulePolicy};
 
@@ -225,6 +226,13 @@ impl ContinuousScheduler {
     pub fn enable_hicache(&mut self, max_bytes: usize, bytes_per_block: usize) {
         if self.allow_prefix_reuse && max_bytes > 0 && bytes_per_block > 0 {
             self.kv_pool.enable_hicache(max_bytes, bytes_per_block);
+        }
+    }
+
+    /// Enables the L2 host tier with the exact park layout (`onecat_kv::ParkLayout`).
+    pub fn enable_park(&mut self, layout: onecat_kv::ParkLayout, bytes_per_block: usize) {
+        if self.allow_prefix_reuse && bytes_per_block > 0 {
+            self.kv_pool.enable_park(layout, bytes_per_block);
         }
     }
 
@@ -470,6 +478,12 @@ impl ContinuousScheduler {
             );
             (kv_blocks, 0, kv_blocks)
         }
+    }
+
+    /// Prompt tokens an admission of `req` could restore now (GPU or host tier).
+    pub(super) fn reusable_prefix_tokens(&self, req: &GenerateRequest) -> usize {
+        let (l1, l2, _) = self.waiting_lpm_score(req);
+        (l1 + l2) * self.kv_pool.block_size()
     }
 
     /// Selects the next waiting queue index to admit using configured [`SchedulePolicy`]
@@ -732,18 +746,17 @@ impl ContinuousScheduler {
             let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
-                if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
-                    if let Ok(p_idx) = peer.periodic_checkpoints.binary_search(&aligned) {
-                        peer.periodic_checkpoints.remove(p_idx);
-                    }
-                    if peer.checkpoint_targets.binary_search(&aligned).is_err() {
-                        peer.checkpoint_targets.push(aligned);
-                        peer.checkpoint_targets.sort_unstable();
-                    }
-                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
-                        peer.split_checkpoints.push(aligned);
-                        peer.split_checkpoints.sort_unstable();
-                    }
+                if has_hybrid
+                    && peer.prompt_processed < aligned
+                    && aligned < peer_prompt.len()
+                    && prompt_skip_target_allowed(
+                        &self.prompt_skip_exact_from,
+                        peer.req.id,
+                        aligned,
+                        "split target",
+                    )
+                {
+                    peer.add_split_target(aligned);
                 }
             }
         }
@@ -762,6 +775,7 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Result<AdmittedPrefixPlan> {
+        self.prompt_skip_forget(seq_id);
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
 
@@ -1105,6 +1119,9 @@ impl ContinuousScheduler {
         {
             return;
         }
+        if !self.prompt_skip_save_allowed(seq_idx, end_len) {
+            return;
+        }
         let tier = if self.running[seq_idx]
             .periodic_checkpoints
             .binary_search(&end_len)
@@ -1143,6 +1160,7 @@ impl ContinuousScheduler {
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
+            super::prompt_skip::log_snapshot_save(seq_id, end_len, dst_prefix_slot);
         }
     }
 
