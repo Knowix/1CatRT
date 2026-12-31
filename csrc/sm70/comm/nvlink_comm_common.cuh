@@ -4,6 +4,7 @@
 #pragma once
 
 #include "comm/comm_internal.hpp"
+#include "comm/nvlink_hier_tp4.cuh"
 
 #include <cuda_fp16.h>
 
@@ -125,6 +126,10 @@ struct P2PGroup {
   int32_t device_ids[kMaxP2PRanks] = {};
 
   bool has_device_comm() const noexcept { return all_p2p || host_mapped; }
+
+  // Switch-aware hierarchical TP4 AllReduce state (PCIe two-switch boxes; OFF
+  // unless ONECAT_HIER_TP4 enables it at init).
+  HierTp4State hier;
 
   // Per-rank on-device NVLink P2P buffers & synchronization flags.
   void* stage_in[2][kMaxP2PRanks] = {};

@@ -1282,6 +1282,10 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     }
   }
 
+  // Optional switch-aware hierarchical TP4 AllReduce (init-time env + PCI
+  // topology probe); stays OFF and keeps the flat host-mapped path otherwise.
+  onecat::comm::hier_tp4_setup(*group);
+
   // Publish full-mesh peer pointer table to each rank's device memory.
   // In host_mapped mode, resolve each pinned portable buffer's device pointer
   // on rank `r`'s context via cudaHostGetDevicePointer.
@@ -1347,6 +1351,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_allreduce_module(world_size);
       onecat::comm::preload_comm_fused_norm_module(world_size);
       onecat::comm::preload_comm_direct_push_module(world_size);
+      if (group->hier.mode != onecat::comm::HierTp4Mode::OFF) {
+        onecat::comm::preload_comm_hier_module();
+      }
       (void)cudaGetLastError();
     }
   }
