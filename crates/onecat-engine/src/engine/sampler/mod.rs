@@ -39,6 +39,31 @@ pub(in crate::engine) const SPARSE_TOPK_PACK_STRIDE: usize =
     sparse_topk_packed_u32_stride(SPARSE_TOPK_K);
 const INIT_HIST_CAP: usize = 16_384;
 const INIT_BIAS_CAP: usize = 1_024;
+/// `ONECAT_SAMPLER_CSR_PREALLOC=1` (default off): the penalty-history and logit-bias buffers are sized at load for
+/// the worst case, `max_batch x vocab_size` entries each, so no decode or prefill step allocates device memory for
+/// them. Without it a step whose rows hold more than 16,384 distinct history tokens (any penalty; the history holds
+/// the prompt's distinct tokens too) or more than 1,024 bias entries allocates two buffers in the step, and a failed
+/// allocation there ends every chat (the step fails). Unset, empty and `0` are off, `1` is on, anything else refuses
+/// the start. The rule is the same either way: entries above the capacity still take the old per-step path.
+const ENV_CSR_PREALLOC: &str = "ONECAT_SAMPLER_CSR_PREALLOC";
+
+/// Capacities `(history entries, bias entries)` of the sampler's CSR buffers for the switch value `v`.
+pub(super) fn csr_caps(
+    v: Option<&str>,
+    max_batch: usize,
+    vocab_size: usize,
+) -> Result<(usize, usize)> {
+    match v.map(str::trim) {
+        None | Some("") | Some("0") => Ok((INIT_HIST_CAP, INIT_BIAS_CAP)),
+        Some("1") => {
+            let Some(full) = max_batch.max(1).checked_mul(vocab_size.max(1)) else {
+                bail!("{ENV_CSR_PREALLOC}=1: max_batch {max_batch} x vocab {vocab_size} overflows");
+            };
+            Ok((full.max(INIT_HIST_CAP), full.max(INIT_BIAS_CAP)))
+        }
+        Some(other) => bail!("{ENV_CSR_PREALLOC}={other:?}: want 0 or 1 (unset = off)"),
+    }
+}
 pub(crate) const SEED_STEP_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// Derives a batch-position-independent deterministic PRNG seed for one sequence from its
@@ -121,9 +146,13 @@ pub(in crate::engine) struct SamplerBuffers {
     d_hist_offsets: DeviceBuffer,
     d_hist_ids: DeviceBuffer,
     d_hist_counts: DeviceBuffer,
+    /// Entries `d_hist_ids` / `d_hist_counts` hold (`csr_caps`).
+    hist_cap: usize,
     d_bias_offsets: DeviceBuffer,
     d_bias_ids: DeviceBuffer,
     d_bias_vals: DeviceBuffer,
+    /// Entries `d_bias_ids` / `d_bias_vals` hold (`csr_caps`).
+    bias_cap: usize,
     d_local_packed: DeviceBuffer,
     d_gather_packed: Option<DeviceBuffer>,
     d_bitmask: DeviceBuffer,
@@ -155,6 +184,20 @@ impl SamplerBuffers {
         stream: OnecatStream,
     ) -> Result<Self> {
         let bitmask_words = vocab_size.div_ceil(32).max(1);
+        let (hist_cap, bias_cap) = csr_caps(
+            std::env::var(ENV_CSR_PREALLOC).ok().as_deref(),
+            max_batch,
+            vocab_size,
+        )?;
+        if (hist_cap, bias_cap) != (INIT_HIST_CAP, INIT_BIAS_CAP) {
+            tracing::info!(
+                rank,
+                hist_cap,
+                bias_cap,
+                mib = format!("{:.1}", ((hist_cap + bias_cap) * 8) as f64 / 1_048_576.0),
+                "sampler penalty-history and bias buffers sized at load ({ENV_CSR_PREALLOC}=1)"
+            );
+        }
         let alloc_r0 = |bytes: usize| -> Result<Option<DeviceBuffer>> {
             Ok(if rank == 0 {
                 Some(sess.alloc_zeroed(bytes.max(4), stream)?)
@@ -194,11 +237,13 @@ impl SamplerBuffers {
             d_pres_pen: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_freq_pen: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_hist_offsets: sess.alloc_zeroed((max_batch + 1) * 4, stream)?,
-            d_hist_ids: sess.alloc_zeroed(INIT_HIST_CAP * 4, stream)?,
-            d_hist_counts: sess.alloc_zeroed(INIT_HIST_CAP * 4, stream)?,
+            d_hist_ids: sess.alloc_zeroed(hist_cap * 4, stream)?,
+            d_hist_counts: sess.alloc_zeroed(hist_cap * 4, stream)?,
+            hist_cap,
             d_bias_offsets: sess.alloc_zeroed((max_batch + 1) * 4, stream)?,
-            d_bias_ids: sess.alloc_zeroed(INIT_BIAS_CAP * 4, stream)?,
-            d_bias_vals: sess.alloc_zeroed(INIT_BIAS_CAP * 4, stream)?,
+            d_bias_ids: sess.alloc_zeroed(bias_cap * 4, stream)?,
+            d_bias_vals: sess.alloc_zeroed(bias_cap * 4, stream)?,
+            bias_cap,
             d_local_packed: sess.alloc_zeroed(max_rows * SPARSE_TOPK_PACK_STRIDE * 4, stream)?,
             d_gather_packed: if world_size > 1 {
                 Some(
@@ -399,7 +444,7 @@ pub(super) fn apply_penalties_bias_and_mask(
         desc.frequency_penalties = sb.d_freq_pen.as_ptr() as *const f32;
         desc.hist_offsets = sb.d_hist_offsets.as_ptr() as *const i32;
         if !csr.ids.is_empty() {
-            if csr.ids.len() <= INIT_HIST_CAP {
+            if csr.ids.len() <= sb.hist_cap {
                 sb.d_hist_ids.copy_from_host_slice(&csr.ids, stream)?;
                 sb.d_hist_counts.copy_from_host_slice(&csr.counts, stream)?;
                 desc.hist_token_ids = sb.d_hist_ids.as_ptr() as *const i32;
@@ -428,7 +473,7 @@ pub(super) fn apply_penalties_bias_and_mask(
             .copy_from_host_slice(&bias.offsets, stream)?;
         desc.bias_offsets = sb.d_bias_offsets.as_ptr() as *const i32;
         if !bias.ids.is_empty() {
-            if bias.ids.len() <= INIT_BIAS_CAP {
+            if bias.ids.len() <= sb.bias_cap {
                 sb.d_bias_ids.copy_from_host_slice(&bias.ids, stream)?;
                 sb.d_bias_vals.copy_from_host_slice(&bias.vals, stream)?;
                 desc.bias_token_ids = sb.d_bias_ids.as_ptr() as *const i32;
