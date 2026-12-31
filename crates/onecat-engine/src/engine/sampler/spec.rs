@@ -584,7 +584,7 @@ pub(super) fn expand_row_i32(
 /// Derives independent per-verify-position deterministic PRNG seeds `[num_seqs * verify_k]` for
 /// the GPU samplers (batch-position invariant; `j == 0` preserves exact `seq_seeds[s]`).
 #[cfg(test)]
-pub(super) fn expand_spec_row_seeds(
+pub(crate) fn expand_spec_row_seeds(
     sampling: &[SamplingParams],
     seq_seeds: &[u64],
     verify_k: usize,

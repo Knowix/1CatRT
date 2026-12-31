@@ -287,6 +287,10 @@ impl ModelRunner for Mistral5Rank {
         self.mtp.is_some() && self.shared.weights.mtp.is_some()
     }
 
+    fn prompt_lookup(&self) -> Option<crate::LookupCaps> {
+        self.has_mtp().then(crate::LookupCaps::overrides)
+    }
+
     #[inline]
     fn mtp_steps(&self) -> usize {
         self.mtp.as_ref().map_or(0, |m| m.steps)

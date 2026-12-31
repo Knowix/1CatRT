@@ -51,6 +51,7 @@ fn report(rank: usize, l: Option<DrafterLoan>) -> RankInitReport {
         captured_spec_ks: vec![(1, vec![4])],
         spec_solo: LEAN,
         drafter_loan: l,
+        prompt_lookup: None,
         usable_kv_blocks: l.map_or(BLOCKS, |l| l.pool_blocks),
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,

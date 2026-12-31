@@ -29,7 +29,7 @@ pub use request::{
     SamplingParams, TokenLogprobInfo, TokenOutput, VisionImageInput,
 };
 pub use scheduler::{
-    ContinuousScheduler, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
+    ContinuousScheduler, LookupCounters, SchedulePolicy, SchedulerMetricsSnapshot, SchedulerPhase,
     decode_token_with_raw_bytes,
 };
 pub use tokenizer::{OnecatTokenizer, TekkenTokenizer, TokenizerDecode};

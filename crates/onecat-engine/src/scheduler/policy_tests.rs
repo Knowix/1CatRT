@@ -54,6 +54,7 @@ fn make_seq(id: u64, prompt_len: usize, processed: usize, admitted_at: Instant) 
         last_token_at: None,
         kv_len: processed,
         mtp_ready: false,
+        lookup: None,
         generated_tokens: Vec::new(),
         all_tokens: vec![42; prompt_len],
         penalty_counts: Default::default(),

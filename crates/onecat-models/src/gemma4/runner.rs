@@ -17,7 +17,7 @@ use crate::blocks::{
     NgramLookupDrafter, PoolingStrategy, build_dummy_embed_step, pool_and_normalize,
     read_fp16_hidden_f32,
 };
-use crate::{GraphCaptureDims, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
+use crate::{GraphCaptureDims, LookupCaps, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::Gemma4Rank;
 
@@ -223,7 +223,11 @@ impl ModelRunner for Gemma4Rank {
 
     #[inline]
     fn has_mtp(&self) -> bool {
-        self.gemma4_mtp.is_some() || self.ngram_drafter.is_some()
+        self.gemma4_mtp.is_some()
+            || self
+                .ngram_drafter
+                .as_ref()
+                .is_some_and(NgramLookupDrafter::drafts_itself)
     }
 
     #[inline]
@@ -233,7 +237,7 @@ impl ModelRunner for Gemma4Rank {
         } else {
             self.ngram_drafter
                 .as_ref()
-                .map_or(0, NgramLookupDrafter::steps)
+                .map_or(0, NgramLookupDrafter::engine_steps)
         }
     }
 
@@ -244,7 +248,20 @@ impl ModelRunner for Gemma4Rank {
         } else {
             self.ngram_drafter
                 .as_ref()
-                .map_or(0, NgramLookupDrafter::max_batch)
+                .map_or(0, NgramLookupDrafter::engine_max_batch)
+        }
+    }
+
+    fn prompt_lookup(&self) -> Option<LookupCaps> {
+        if self.gemma4_mtp.is_some() {
+            return Some(LookupCaps::overrides());
+        }
+        self.ngram_drafter.as_ref()?.prompt_lookup()
+    }
+
+    fn set_mtp_capture_width(&mut self, k: usize) {
+        if let Some(drafter) = self.ngram_drafter.as_mut() {
+            drafter.set_capture_k(k);
         }
     }
 
@@ -278,7 +295,7 @@ impl ModelRunner for Gemma4Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let k1 = self.mtp_steps() + 1;
+        let k1 = self.verify_capture_k1();
         self.pending_vision.clear();
         self.ple_clamped_uploaded = false;
         if self.ple_global.is_some() {
@@ -309,7 +326,7 @@ impl ModelRunner for Gemma4Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let k1 = self.mtp_steps() + 1;
+        let k1 = self.verify_capture_k1();
         self.forward_backbone_tokens(
             sess,
             comm,
