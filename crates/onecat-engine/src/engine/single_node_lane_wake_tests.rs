@@ -43,6 +43,7 @@ fn dummy_lane_chunk() -> PrefillLaneChunkInput {
             max_q_len: 2,
             max_kv_len: 2,
             is_pure_decode: false,
+            prompt_skip_upper: false,
             mtp_shifted_tokens: Vec::new(),
             mtp_seq_slots: Vec::new(),
             mtp_produces_output: Vec::new(),

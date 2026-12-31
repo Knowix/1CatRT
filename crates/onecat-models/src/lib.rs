@@ -88,6 +88,11 @@ pub struct StepInput {
     pub max_q_len: i32,
     pub max_kv_len: i32,
     pub is_pure_decode: bool,
+    /// Long-prompt skip hint (opt-in, `ONECAT_DSV41_PROMPT_SKIP=1`; always `false` otherwise): every row
+    /// of this step is an intermediate prompt row whose upper-layer outputs no later step reads, so a
+    /// model that supports it may stop after its last KV-source layer (DeepSeek-V4.1: Layer 20, KV only).
+    /// Set only by the single-stage prefill scheduler; models that do not support it ignore it.
+    pub prompt_skip_upper: bool,
     /// Shifted input tokens `[t_1..t_L]` for MTP prefill KV sync (`len == num_tokens` on prefill).
     pub mtp_shifted_tokens: Vec<i32>,
     /// Stable per-sequence MTP hidden/draft0 slot index (`len == num_seqs` when MTP is active).
