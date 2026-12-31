@@ -348,6 +348,31 @@ OnecatStatus onecat_ngram_embed_decode_rows_fp16(const uint8_t* raw_rows,
                                                  int32_t row_bias,
                                                  OnecatStream stream);
 
+// GGML Q5_K Engram rows (176 B each, read in place from an Engram .gguf) -> FP16
+// [num_rows, 256], each value ggml's dequantize_row_q5_K result rounded to nearest even.
+OnecatStatus onecat_ngram_embed_decode_rows_q5k_fp16(const uint8_t* raw_rows,
+                                                     void* out_fp16,
+                                                     int32_t num_rows,
+                                                     OnecatStream stream);
+
+// DeepSeek-V4.1 Engram rows published after the graph launch (ONECAT_DSV41_ENGRAM_LATE, read in
+// Rust). One block: when arm[0] (seq) > 0, wait until ready[arm[1]] == seq (or seq | 1 << 63 =
+// host fetch error -> *err = 1; timeout_ns -> *err = 2), copy arm[2] bytes of ring slot arm[1]
+// (slot_bytes apart, host-mapped) into dst, then consumed[arm[1]] = seq. arm[0] == 0: no-op;
+// any other seq is replaced by -1 (disarmed); a replay that finds -1 sets *err = 4.
+OnecatStatus onecat_engram_late_wait_copy(int64_t* arm, const uint8_t* ring,
+                                          int64_t slot_bytes, int64_t num_slots,
+                                          const uint64_t* ready,
+                                          uint64_t* consumed, uint32_t* err, uint8_t* dst,
+                                          int64_t timeout_ns, OnecatStream stream);
+
+// Pinned host memory mapped into every device (cudaHostAllocMapped | cudaHostAllocPortable),
+// zeroed; *out_dev is the pointer kernels use. Free with onecat_host_mapped_free(*out_host).
+OnecatStatus onecat_host_mapped_alloc(size_t bytes, void** out_host, void** out_dev);
+OnecatStatus onecat_host_mapped_free(void* host);
+// *out = 1 while `stream` is being captured into a CUDA graph, else 0.
+OnecatStatus onecat_stream_is_capturing(OnecatStream stream, int32_t* out);
+
 OnecatStatus onecat_ngram_embed_gate_fp32(const OnecatNgramGateDesc* desc,
                                           OnecatStream stream);
 
@@ -424,6 +449,19 @@ OnecatStatus onecat_tensor_pack_fp32_to_fp16_scaled(
 OnecatStatus onecat_tensor_unpack_fp16_scaled_to_fp32(
     const void* src_fp16, const float* src_scales, float* dst_fp32,
     int32_t num_rows, int32_t cols, OnecatStream stream);
+
+// Saturating casts around an FP16-wire all-reduce (fp16_sat_cast.cu): clamp to
+// +-65,504 then RN to FP16; widen FP16 exactly, +-inf -> +-65,504. NaN passes.
+// `sat_count` (device u32, nullable) += number of saturated elements.
+OnecatStatus onecat_tensor_fp32_to_fp16_sat(const float* src_fp32,
+                                            void* dst_fp16, size_t count,
+                                            uint32_t* sat_count,
+                                            OnecatStream stream);
+
+OnecatStatus onecat_tensor_fp16_to_fp32_sat(const void* src_fp16,
+                                            float* dst_fp32, size_t count,
+                                            uint32_t* sat_count,
+                                            OnecatStream stream);
 
 // ---- Speculative Draft Fused Conv-Prepare, Gate-Up-SwiGLU & WMMA GEMM ----
 typedef struct OnecatSpecConvPrepareDesc {
