@@ -1,0 +1,116 @@
+[2026-12-31T14:32:54Z] 1catrt ready after 6 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 1 --devices 0 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 0: decode 103.3 tok/s, prefill 2903 tok/s, ttft 176.4 ms, errors 0
+1catrt single-16384 run 0: decode 91.4 tok/s, prefill 2331 tok/s, ttft 7029.0 ms, errors 0
+1catrt conc-2 run 0: decode 138.4 tok/s, prefill 3150 tok/s, ttft 325.1 ms, errors 0
+1catrt conc-4 run 0: decode 195.7 tok/s, prefill 2894 tok/s, ttft 707.7 ms, errors 0
+[2026-12-31T14:33:48Z] voltaxceed ready after 9 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --device 0
+voltaxceed single-512 run 0: decode 88.8 tok/s, prefill 2755 tok/s, ttft 185.8 ms, errors 0
+voltaxceed single-16384 run 0: decode 15.3 tok/s, prefill 2450 tok/s, ttft 6687.7 ms, errors 0
+voltaxceed conc-2 run 0: decode 136.3 tok/s, prefill 2754 tok/s, ttft 371.8 ms, errors 0
+voltaxceed conc-4 run 0: decode 239.9 tok/s, prefill 2403 tok/s, ttft 852.1 ms, errors 0
+[2026-12-31T14:35:09Z] voltaxceed ready after 9 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --device 0
+voltaxceed single-512 run 1: decode 89.0 tok/s, prefill 2747 tok/s, ttft 186.4 ms, errors 0
+voltaxceed single-16384 run 1: decode 15.3 tok/s, prefill 2476 tok/s, ttft 6618.3 ms, errors 0
+voltaxceed conc-2 run 1: decode 143.7 tok/s, prefill 2460 tok/s, ttft 416.3 ms, errors 0
+voltaxceed conc-4 run 1: decode 231.4 tok/s, prefill 2589 tok/s, ttft 790.9 ms, errors 0
+[2026-12-31T14:36:26Z] 1catrt ready after 6 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 1 --devices 0 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 1: decode 103.3 tok/s, prefill 2854 tok/s, ttft 179.4 ms, errors 0
+1catrt single-16384 run 1: decode 91.4 tok/s, prefill 2321 tok/s, ttft 7058.9 ms, errors 0
+1catrt conc-2 run 1: decode 138.5 tok/s, prefill 3096 tok/s, ttft 330.8 ms, errors 0
+1catrt conc-4 run 1: decode 188.9 tok/s, prefill 2696 tok/s, ttft 759.5 ms, errors 0
+[2026-12-31T14:37:17Z] 1catrt ready after 6 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 1 --devices 0 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 2: decode 103.0 tok/s, prefill 2907 tok/s, ttft 176.1 ms, errors 0
+1catrt single-16384 run 2: decode 91.2 tok/s, prefill 2322 tok/s, ttft 7056.4 ms, errors 0
+1catrt conc-2 run 2: decode 131.9 tok/s, prefill 2784 tok/s, ttft 367.8 ms, errors 0
+1catrt conc-4 run 2: decode 196.0 tok/s, prefill 2870 tok/s, ttft 713.6 ms, errors 0
+[2026-12-31T14:38:12Z] voltaxceed ready after 9 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --device 0
+voltaxceed single-512 run 2: decode 89.3 tok/s, prefill 2784 tok/s, ttft 183.9 ms, errors 0
+voltaxceed single-16384 run 2: decode 15.3 tok/s, prefill 2485 tok/s, ttft 6594.0 ms, errors 0
+voltaxceed conc-2 run 2: decode 137.4 tok/s, prefill 2780 tok/s, ttft 368.3 ms, errors 0
+voltaxceed conc-4 run 2: decode 231.8 tok/s, prefill 2590 tok/s, ttft 790.6 ms, errors 0
+[2026-12-31T14:39:32Z] voltaxceed ready after 9 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --device 0
+voltaxceed single-512 run 3: decode 89.4 tok/s, prefill 2815 tok/s, ttft 181.9 ms, errors 0
+voltaxceed single-16384 run 3: decode 15.3 tok/s, prefill 2506 tok/s, ttft 6537.4 ms, errors 0
+voltaxceed conc-2 run 3: decode 144.4 tok/s, prefill 2480 tok/s, ttft 412.9 ms, errors 0
+voltaxceed conc-4 run 3: decode 232.3 tok/s, prefill 2598 tok/s, ttft 788.3 ms, errors 0
+[2026-12-31T14:40:49Z] 1catrt ready after 6 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 1 --devices 0 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 3: decode 103.7 tok/s, prefill 2924 tok/s, ttft 175.1 ms, errors 0
+1catrt single-16384 run 3: decode 91.8 tok/s, prefill 2350 tok/s, ttft 6971.9 ms, errors 0
+1catrt conc-2 run 3: decode 132.5 tok/s, prefill 2790 tok/s, ttft 367.0 ms, errors 0
+1catrt conc-4 run 3: decode 196.9 tok/s, prefill 3038 tok/s, ttft 674.2 ms, errors 0
+[2026-12-31T14:41:40Z] 1catrt ready after 6 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 1 --devices 0 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 4: decode 103.5 tok/s, prefill 3004 tok/s, ttft 170.4 ms, errors 0
+1catrt single-16384 run 4: decode 91.7 tok/s, prefill 2339 tok/s, ttft 7004.4 ms, errors 0
+1catrt conc-2 run 4: decode 132.5 tok/s, prefill 2857 tok/s, ttft 358.4 ms, errors 0
+1catrt conc-4 run 4: decode 196.8 tok/s, prefill 2922 tok/s, ttft 700.9 ms, errors 0
+[2026-12-31T14:42:34Z] voltaxceed ready after 9 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --device 0
+voltaxceed single-512 run 4: decode 89.5 tok/s, prefill 2794 tok/s, ttft 183.3 ms, errors 0
+voltaxceed single-16384 run 4: decode 15.3 tok/s, prefill 2518 tok/s, ttft 6505.5 ms, errors 0
+voltaxceed conc-2 run 4: decode 137.7 tok/s, prefill 2792 tok/s, ttft 366.7 ms, errors 0
+voltaxceed conc-4 run 4: decode 242.9 tok/s, prefill 2461 tok/s, ttft 832.0 ms, errors 0
+[2026-12-31T14:43:51Z] 1catrt ready after 6 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 1 --devices 0 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+[2026-12-31T14:44:22Z] correct done on 1catrt
+[2026-12-31T14:44:32Z] voltaxceed ready after 9 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --device 0
+[2026-12-31T14:45:03Z] correct done on voltaxceed
+[2026-12-31T14:45:07Z] llamacpp ready after 4 s: ~/llama.cpp/build/bin/llama-server -m $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 -sm none --host 127.0.0.1 --port 18094
+[2026-12-31T14:45:38Z] correct done on llamacpp
+[2026-12-31T14:45:44Z] 1catrt ready after 5 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 1 --devices 0 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+[2026-12-31T14:46:04Z] probe done on 1catrt
+[2026-12-31T14:46:14Z] voltaxceed ready after 8 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --device 0
+[2026-12-31T14:46:20Z] probe done on voltaxceed
+[2026-12-31T14:46:25Z] llamacpp ready after 4 s: ~/llama.cpp/build/bin/llama-server -m $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf -ngl 999 -fa on -c 20480 -np 1 -sm none --host 127.0.0.1 --port 18094
+[2026-12-31T14:46:32Z] probe done on llamacpp
+[2026-12-31T14:46:42Z] 1catrt ready after 8 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 4 --devices 0,1,2,3 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 0: decode 170.4 tok/s, prefill 1426 tok/s, ttft 359.0 ms, errors 0
+1catrt single-16384 run 0: decode 158.7 tok/s, prefill 1559 tok/s, ttft 10512.5 ms, errors 0
+1catrt conc-2 run 0: decode 205.4 tok/s, prefill 1429 tok/s, ttft 716.5 ms, errors 0
+1catrt conc-4 run 0: decode 252.1 tok/s, prefill 1408 tok/s, ttft 1454.1 ms, errors 0
+[2026-12-31T14:47:39Z] voltaxceed ready after 12 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --devices 0,1,2,3 --parallel pp
+voltaxceed single-512 run 0: decode 87.5 tok/s, prefill 2811 tok/s, ttft 182.1 ms, errors 0
+voltaxceed single-16384 run 0: decode 14.4 tok/s, prefill 2481 tok/s, ttft 6602.5 ms, errors 0
+voltaxceed conc-2 run 0: decode 135.5 tok/s, prefill 2822 tok/s, ttft 362.8 ms, errors 0
+voltaxceed conc-4 run 0: decode 238.8 tok/s, prefill 2824 tok/s, ttft 725.2 ms, errors 0
+[2026-12-31T14:49:05Z] voltaxceed ready after 13 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --devices 0,1,2,3 --parallel pp
+voltaxceed single-512 run 1: decode 87.6 tok/s, prefill 2815 tok/s, ttft 181.9 ms, errors 0
+voltaxceed single-16384 run 1: decode 14.4 tok/s, prefill 2492 tok/s, ttft 6575.6 ms, errors 0
+voltaxceed conc-2 run 1: decode 135.5 tok/s, prefill 2822 tok/s, ttft 362.9 ms, errors 0
+voltaxceed conc-4 run 1: decode 239.0 tok/s, prefill 2829 tok/s, ttft 724.0 ms, errors 0
+[2026-12-31T14:50:27Z] 1catrt ready after 9 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 4 --devices 0,1,2,3 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 1: decode 170.2 tok/s, prefill 1426 tok/s, ttft 359.2 ms, errors 0
+1catrt single-16384 run 1: decode 158.8 tok/s, prefill 1556 tok/s, ttft 10527.8 ms, errors 0
+1catrt conc-2 run 1: decode 204.5 tok/s, prefill 1429 tok/s, ttft 716.5 ms, errors 0
+1catrt conc-4 run 1: decode 251.9 tok/s, prefill 1410 tok/s, ttft 1452.1 ms, errors 0
+[2026-12-31T14:51:20Z] 1catrt ready after 9 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 4 --devices 0,1,2,3 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 2: decode 170.4 tok/s, prefill 1425 tok/s, ttft 359.2 ms, errors 0
+1catrt single-16384 run 2: decode 158.9 tok/s, prefill 1556 tok/s, ttft 10531.3 ms, errors 0
+1catrt conc-2 run 2: decode 204.9 tok/s, prefill 1428 tok/s, ttft 717.1 ms, errors 0
+1catrt conc-4 run 2: decode 277.3 tok/s, prefill 1450 tok/s, ttft 1411.9 ms, errors 0
+[2026-12-31T14:52:16Z] voltaxceed ready after 12 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --devices 0,1,2,3 --parallel pp
+voltaxceed single-512 run 2: decode 88.3 tok/s, prefill 2819 tok/s, ttft 181.7 ms, errors 0
+voltaxceed single-16384 run 2: decode 14.7 tok/s, prefill 2478 tok/s, ttft 6612.3 ms, errors 0
+voltaxceed conc-2 run 2: decode 135.3 tok/s, prefill 2848 tok/s, ttft 359.6 ms, errors 0
+voltaxceed conc-4 run 2: decode 239.1 tok/s, prefill 2827 tok/s, ttft 724.5 ms, errors 0
+[2026-12-31T14:53:40Z] voltaxceed ready after 12 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --devices 0,1,2,3 --parallel pp
+voltaxceed single-512 run 3: decode 87.4 tok/s, prefill 2814 tok/s, ttft 182.0 ms, errors 0
+voltaxceed single-16384 run 3: decode 14.4 tok/s, prefill 2477 tok/s, ttft 6615.7 ms, errors 0
+voltaxceed conc-2 run 3: decode 135.3 tok/s, prefill 2814 tok/s, ttft 363.8 ms, errors 0
+voltaxceed conc-4 run 3: decode 239.0 tok/s, prefill 2823 tok/s, ttft 725.4 ms, errors 0
+[2026-12-31T14:55:02Z] 1catrt ready after 8 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 4 --devices 0,1,2,3 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 3: decode 170.2 tok/s, prefill 1427 tok/s, ttft 358.7 ms, errors 0
+1catrt single-16384 run 3: decode 158.6 tok/s, prefill 1555 tok/s, ttft 10538.5 ms, errors 0
+1catrt conc-2 run 3: decode 239.7 tok/s, prefill 1498 tok/s, ttft 683.6 ms, errors 0
+1catrt conc-4 run 3: decode 277.3 tok/s, prefill 1454 tok/s, ttft 1408.4 ms, errors 0
+[2026-12-31T14:55:55Z] 1catrt ready after 9 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 4 --devices 0,1,2,3 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+1catrt single-512 run 4: decode 169.9 tok/s, prefill 1426 tok/s, ttft 358.9 ms, errors 0
+1catrt single-16384 run 4: decode 158.4 tok/s, prefill 1556 tok/s, ttft 10529.6 ms, errors 0
+1catrt conc-2 run 4: decode 205.3 tok/s, prefill 1429 tok/s, ttft 716.8 ms, errors 0
+1catrt conc-4 run 4: decode 252.2 tok/s, prefill 1409 tok/s, ttft 1453.7 ms, errors 0
+[2026-12-31T14:56:51Z] voltaxceed ready after 12 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --devices 0,1,2,3 --parallel pp
+voltaxceed single-512 run 4: decode 88.7 tok/s, prefill 2823 tok/s, ttft 181.4 ms, errors 0
+voltaxceed single-16384 run 4: decode 14.5 tok/s, prefill 2468 tok/s, ttft 6637.6 ms, errors 0
+voltaxceed conc-2 run 4: decode 135.4 tok/s, prefill 2822 tok/s, ttft 362.9 ms, errors 0
+voltaxceed conc-4 run 4: decode 238.9 tok/s, prefill 2822 tok/s, ttft 725.9 ms, errors 0
+[2026-12-31T14:58:12Z] 1catrt ready after 8 s: $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 4 --devices 0,1,2,3 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+[2026-12-31T14:58:32Z] correct done on 1catrt
+[2026-12-31T14:58:45Z] voltaxceed ready after 12 s: $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --devices 0,1,2,3 --parallel pp
+[2026-12-31T14:59:15Z] correct done on voltaxceed

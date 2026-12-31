@@ -1,0 +1,54 @@
++ $B/VoltaXceed/build-dense/vx dense serve $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --alias bench --host 127.0.0.1 --port 18094 --ctx 20480 --max-slots 4 --kv-f16 --no-drafter --no-vision --no-relax --devices 0,1,2,3 --parallel pp
+[BUNDLE] id='Qwen2.5-7B-Instruct-Q4_K_M' | main=Qwen2.5-7B-Instruct-Q4_K_M.gguf (4.36 GB)
+[SERVER] CUDAXceed Dense HTTP/1.1 + SSE Server listening on http://127.0.0.1:18094 (loading model...)
+[SERVER]   * WebUI Playground : http://127.0.0.1:18094/  (and /ui)
+[SERVER]   * OpenAI APIs      : /v1/models, /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings
+[SERVER]   * Anthropic APIs   : /v1/messages, /v1/messages/count_tokens
+[SERVER]   * Ollama APIs      : /api/tags, /api/show, /api/ps, /api/version, /api/chat, /api/generate, /api/embed, /api/embeddings
+[SERVER]   * Control/Metrics  : /health, /props, /slots, /metrics, /v1/models/load, /v1/models/unload
+================================================================================
+ VoltaXceed-Dense v1.1.1 (sm_70) Full-VRAM & 3-Way Offload Plan
+================================================================================
+ Model          : Qwen2.5 7B Instruct (Qwen, SwiGLU, 7.62B params, 28 layers)
+ Attention Topo : 0 Local SWA + 28 Global (0 K==V unified) | Tied Head: no
+ Weight Recipe  : Attn=Q4_K | LocalFFN=Q4_K | GlobalFFN=Q4_K | Eff=4.91 bpw (4.36 GiB)
+ Target GPU     : 4x Tesla V100-PCIE-32GB (sm_70) | Usable 124.71 / 128.00 GiB (Linux TCC/HBM2)
+ Bandwidths     : HBM/GDDR 807.8 GB/s | PCIe H2D 3.33 GB/s | NUMA[0] INT8-AVX2 20.3 GB/s (8 cores)
+--------------------------------------------------------------------------------
+ VRAM Allocation Ledger (9.83 / 124.71 GiB used):
+   - FP16 KV Cache (4x ctx=20480) : 4488.8 MiB  [Saved 0.00 GiB vs naive 4.38 GiB FP16 KV!]
+   - Workspace + PingPong   : 1408.0 MiB  (Exact 2-layer DMA ring: 0.0 MiB)
+   - VRAM Drafter (M= 1)    :    0.0 MiB
+   - Pinned Head + Norms    :   0.42 GiB
+   - Pinned Attention       :   0.44 GiB  (28/28 layers 100% in VRAM)
+   - Static VRAM FFN        :   3.22 GiB  (100.0% of FFN 128-blocks)
+ Host Memory-Controller NUMA RAM Ledger:
+   - Async PCIe DMA FFN     :   0.00 GiB  (  0.0% of FFN 128-blocks -> Stream 1 H2D)
+   - Dual-NUMA INT8-AVX2    :   0.00 GiB  (  0.0% of FFN -> Active read 0.00 GiB/step!)
+   - Host TokenEmbd / PLE   :   0.29 GiB  (O(1) row gather)
+--------------------------------------------------------------------------------
+ Roofline Timing & Throughput Projection:
+   - Step Overlap           : GPU 5.7 ms || PCIe DMA 0.0 ms || CPU AVX2 0.0 ms (+Draft 0.2 ms)
+   - Pure AR Decode (M=1)   :  169.7 tok/s  (5.9 ms/tok)
+   - SpecDecode Prose       :  710.1 tok/s  (E[tau] = 4.5, M = 1)
+   - SpecDecode Code/JSON   : 1341.4 tok/s  (E[tau] = 8.5, M = 1)
+   - Pure Prefill (4K)      :   5450 tok/s  (Volta sm_70 FP16 WMMA Tensor Core)
+--------------------------------------------------------------------------------
+Route Plan (4 GPUs, Homogeneous, mode=hetero-pp, wire=fp16):
+  Rank 0 | GPU 0: Tesla V100-PCIE-32GB (sm_70, 80 SMs, 32.0 GiB, 808 GB/s) -> [volta / native_specialized] (HMMA.884 (m8n8k4) + VTQ 1.0)
+  Rank 1 | GPU 1: Tesla V100-PCIE-32GB (sm_70, 80 SMs, 32.0 GiB, 808 GB/s) -> [volta / native_specialized] (HMMA.884 (m8n8k4) + VTQ 1.0)
+  Rank 2 | GPU 2: Tesla V100-PCIE-32GB (sm_70, 80 SMs, 32.0 GiB, 810 GB/s) -> [volta / native_specialized] (HMMA.884 (m8n8k4) + VTQ 1.0)
+  Rank 3 | GPU 3: Tesla V100-PCIE-32GB (sm_70, 80 SMs, 32.0 GiB, 808 GB/s) -> [volta / native_specialized] (HMMA.884 (m8n8k4) + VTQ 1.0)
+  Interconnect: Pinned Portable Host / Same-Arch NVLink P2P
+   Stage 0 (GPU 0): layers [ 0,  8) | VRAM 2.66/31.18 GiB | Overflow 0.00 GiB | Est 1.4 ms
+   Stage 1 (GPU 1): layers [ 8, 16) | VRAM 2.61/31.18 GiB | Overflow 0.00 GiB | Est 1.3 ms
+   Stage 2 (GPU 2): layers [16, 24) | VRAM 2.62/31.18 GiB | Overflow 0.00 GiB | Est 1.4 ms
+   Stage 3 (GPU 3): layers [24, 28) | VRAM 1.94/31.18 GiB | Overflow 0.00 GiB | Est 1.3 ms
+================================================================================
+Route Plan (4 GPUs, Homogeneous, mode=Dense Pipeline, wire=fp16):
+  Rank 0 | GPU 0: Tesla V100-PCIE-32GB (sm_70, 80 SMs, 32.0 GiB, 808 GB/s) -> [volta / native_specialized] (HMMA.884 (m8n8k4) + VTQ 1.0)
+  Rank 1 | GPU 1: Tesla V100-PCIE-32GB (sm_70, 80 SMs, 32.0 GiB, 808 GB/s) -> [volta / native_specialized] (HMMA.884 (m8n8k4) + VTQ 1.0)
+  Rank 2 | GPU 2: Tesla V100-PCIE-32GB (sm_70, 80 SMs, 32.0 GiB, 810 GB/s) -> [volta / native_specialized] (HMMA.884 (m8n8k4) + VTQ 1.0)
+  Rank 3 | GPU 3: Tesla V100-PCIE-32GB (sm_70, 80 SMs, 32.0 GiB, 808 GB/s) -> [volta / native_specialized] (HMMA.884 (m8n8k4) + VTQ 1.0)
+  Interconnect: s0->s1:MappedHostZeroSync, s1->s2:MappedHostZeroSync, s2->s3:MappedHostZeroSync
+[ENGINE] Ready 'bench' in 7.86 s (pf_pinned=0/28, i8_unpacked=0/28)

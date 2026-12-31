@@ -1,0 +1,20 @@
+capital	What is the capital of Australia, and why was it chosen instead of Sydney or Melbourne?
+arith	A train leaves at 09:40 and arrives at 14:15. It stops twice for 12 minutes each time. How long was it moving? Show the steps.
+primes	List the first 25 prime numbers, separated by commas.
+rust-fn	Write a Rust function that returns the n-th Fibonacci number using iteration, with a short doc comment.
+python-sort	Write a Python function that merges two sorted lists into one sorted list without using sorted().
+sql	Write a SQL query that returns the three customers with the highest total order value from tables customers(id, name) and orders(id, customer_id, amount).
+json	Return a JSON object with the keys name, age, city and hobbies for a fictional person. Output only JSON.
+translate-de	Translate into German: "The meeting was moved to Thursday because the projector is broken."
+translate-hu	Translate into Hungarian: "Please send me the report before Friday noon."
+summary	Summarize in two sentences how photosynthesis works.
+regex	Give a regular expression that matches ISO dates like 2026-12-31 and explain each part.
+physics	Why does ice float on water? Explain for a ten-year-old.
+history	In which order did these happen: the fall of the Berlin Wall, the Moon landing, the end of World War II? Give the years.
+logic	All bloops are razzies and all razzies are lazzies. Are all bloops lazzies? Explain briefly.
+bash	Write a bash one-liner that counts the number of lines in all .log files in the current directory tree.
+email	Write a short polite email asking a colleague to review a pull request by tomorrow.
+story	Write the opening paragraph of a story about a lighthouse keeper who finds a message in a bottle.
+compare	Compare TCP and UDP in a small markdown table with four rows.
+algebra	Solve for x: 3(x - 4) + 2x = 5x - 2(x + 1) + 10. Show each step.
+chinese	请用三句话介绍长城的历史。
