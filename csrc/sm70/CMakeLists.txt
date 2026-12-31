@@ -33,6 +33,23 @@ endif()
 
 find_package(CUDAToolkit 12.0 REQUIRED)
 
+# Opt-in: also build sass-exempt/lib1cat_sm70.so, a copy with barrier `exempt` marks in its SASS control
+# codes (docs/design/sm70-sass-exempt.md). The normal library stays unpatched, but is built without PTX and
+# without compression, so that the copy holds nothing the driver could compile instead of the patched code.
+option(ONECAT_SASS_EXEMPT "Experiment, do not ship: build a second lib1cat_sm70.so with SASS exempt marks" OFF)
+set(ONECAT_LIB_ARCH "70")
+set(ONECAT_LIB_CUDA_FLAGS "")
+if(ONECAT_SASS_EXEMPT)
+  set(ONECAT_LIB_ARCH "70-real")
+  set(ONECAT_LIB_CUDA_FLAGS "-no-compress")
+  find_program(ONECAT_SASS_BIN NAMES onecat-sass
+    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../../crates/target/release"
+    DOC "onecat-sass patcher (cargo build --release -p onecat-sass)")
+  if(NOT ONECAT_SASS_BIN)
+    message(FATAL_ERROR "ONECAT_SASS_EXEMPT needs onecat-sass: cargo build --manifest-path crates/Cargo.toml --release -p onecat-sass")
+  endif()
+endif()
+
 # L0 Runtime sources
 set(ONECAT_RUNTIME_SRCS
   "${CMAKE_CURRENT_SOURCE_DIR}/runtime/error.cpp"
@@ -66,7 +83,7 @@ add_library(1cat_sm70 SHARED
 
 set_target_properties(1cat_sm70 PROPERTIES
   OUTPUT_NAME "1cat_sm70"
-  CUDA_ARCHITECTURES "70"
+  CUDA_ARCHITECTURES "${ONECAT_LIB_ARCH}"
   CUDA_SEPARABLE_COMPILATION OFF
   POSITION_INDEPENDENT_CODE ON
   BUILD_RPATH "\$ORIGIN"
@@ -83,7 +100,7 @@ target_include_directories(1cat_sm70
 # Strict numerical accuracy: NEVER enable --use_fast_math globally.
 target_compile_options(1cat_sm70 PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-O3 -fPIC -Wall -Wextra -Wno-unused-parameter>
-  $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
+  $<$<COMPILE_LANGUAGE:CUDA>:-O3 ${ONECAT_LIB_CUDA_FLAGS} -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>
 )
 
 # HARD INVARIANT: Link ONLY CUDA runtime, cuBLAS, cuBLASLt, rt, pthread, dl.
@@ -278,6 +295,43 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_idx_ws96.cu")
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
   set_target_properties(test_idx_ws96 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
   target_link_libraries(test_idx_ws96 PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
+# ---- Opt-in SASS exempt artifact, its hardware probe and its benchmark (manual, one GPU, lab lock) ----
+if(ONECAT_SASS_EXEMPT)
+  set(_sass_dir "${CMAKE_CURRENT_BINARY_DIR}/sass-exempt")
+  set(_sass_exempt "${ONECAT_SASS_BIN}" exempt --ptxas "${CUDAToolkit_BIN_DIR}/ptxas")
+  file(MAKE_DIRECTORY "${_sass_dir}")
+
+  add_custom_command(OUTPUT "${_sass_dir}/lib1cat_sm70.so"
+    COMMAND ${_sass_exempt} "$<TARGET_FILE:1cat_sm70>" "${_sass_dir}/lib1cat_sm70.so"
+            --json "${_sass_dir}/exempt.json"
+    COMMAND "${ONECAT_SASS_BIN}" diff "$<TARGET_FILE:1cat_sm70>" "${_sass_dir}/lib1cat_sm70.so"
+    DEPENDS 1cat_sm70 "${ONECAT_SASS_BIN}"
+    COMMENT "Marking sm_70 SASS (exempt)" VERBATIM)
+
+  # Four arms of one executable: as built, marked, and both again with BAR.SYNC made deferred.
+  add_executable(probe_sass_exempt "${CMAKE_CURRENT_SOURCE_DIR}/tests/probe_sass_exempt.cu")
+  set_target_properties(probe_sass_exempt PROPERTIES CUDA_ARCHITECTURES "70-real")
+  target_compile_options(probe_sass_exempt PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -no-compress -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  target_link_libraries(probe_sass_exempt PRIVATE CUDA::cudart)
+  set(_probe "${_sass_dir}/probe")
+  add_custom_command(OUTPUT "${_probe}-defer-exempt"
+    COMMAND ${_sass_exempt} --barriers all "$<TARGET_FILE:probe_sass_exempt>" "${_probe}-plain-exempt"
+    COMMAND "${ONECAT_SASS_BIN}" defer-probe "$<TARGET_FILE:probe_sass_exempt>" "${_probe}-defer"
+    COMMAND ${_sass_exempt} "${_probe}-defer" "${_probe}-defer-exempt"
+    DEPENDS probe_sass_exempt "${ONECAT_SASS_BIN}"
+    COMMENT "Marking the SASS probe" VERBATIM)
+  add_custom_target(sass_exempt ALL DEPENDS "${_sass_dir}/lib1cat_sm70.so" "${_probe}-defer-exempt")
+
+  add_executable(bench_sass_exempt "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_sass_exempt.cu")
+  target_include_directories(bench_sass_exempt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_compile_options(bench_sass_exempt PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets --expt-relaxed-constexpr>)
+  target_link_libraries(bench_sass_exempt PRIVATE 1cat_sm70 CUDA::cudart)
+  add_library(d2h_hash_preload MODULE "${CMAKE_CURRENT_SOURCE_DIR}/tests/d2h_hash_preload.cpp")
+  target_link_libraries(d2h_hash_preload PRIVATE CUDA::cudart dl)
 endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----

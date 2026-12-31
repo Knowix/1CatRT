@@ -12,6 +12,7 @@ members = [
     "onecat-engine",
     "onecat-serve",
     "onecat-cli",
+    "onecat-sass",
 ]
 
 [workspace.package]
