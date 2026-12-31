@@ -132,6 +132,13 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     OnecatSession sess, const OnecatMlaIndexInt8Desc* desc,
     OnecatStream stream);
 
+// OnecatMlaTopkLocalDesc.flags
+// DETERMINISTIC: never take the multi-CTA local top-k (num_rows <= 32 and score_stride > 4096). That path hands out
+// the output slots of above-pivot entries with a global atomicAdd, so their order in out_pairs_u64 depends on CTA
+// scheduling; after the DCP all-gather the merge breaks ties at its pivot by input order, so the selected set can
+// change from run to run. The single-CTA kernels scan in a fixed order.
+#define ONECAT_MLA_TOPK_FLAG_DETERMINISTIC 1
+
 typedef struct OnecatMlaTopkLocalDesc {
   const void* scores_fp16;         // [num_rows, score_stride] FP16
   const int32_t* token_to_seq;     // [num_rows]
@@ -149,6 +156,7 @@ typedef struct OnecatMlaTopkLocalDesc {
   int32_t elem_group_size;         // 1 (tokens) or 8 (8-tok candidate blocks)
   int32_t num_cand_blocks;         // Mode B count (0 in Mode A)
   int32_t topk;                    // 512 or 2048
+  int32_t flags;                   // ONECAT_MLA_TOPK_FLAG_* (0 = default)
 } OnecatMlaTopkLocalDesc;
 
 OnecatStatus onecat_attn_mla_index_topk_local(
@@ -206,6 +214,16 @@ OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,
                                       const OnecatMlaDcpInt8AttnDesc* desc,
                                       OnecatStream stream);
 
+// One head group against one key shard (prefill "local KV"): `desc->q_fp16` is
+// [num_tokens, 16, 512] (one group, not the all_gather layout), `out_local_fp16`
+// receives [num_tokens, 16, 512] and `lse_local_fp32` [num_tokens, 16];
+// peer_stride_bytes and workspace are unused. `dcp_rank` names the key shard.
+// Byte-identical to that group's slot of onecat_attn_mla_dcp_int8 on the same
+// inputs. Needs dcp_size 4 and num_tokens >= 16, else ONECAT_ERR_INVALID_ARG.
+OnecatStatus onecat_attn_mla_dcp_int8_one_group(OnecatSession sess,
+                                                const OnecatMlaDcpInt8AttnDesc* desc,
+                                                OnecatStream stream);
+
 // Direct-P2P fused DCP INT8 MLA attention: exchanges Q and O+LSE directly over
 // local full-mesh NVLink inside the kernel (zero AG Q / A2A O+LSE launches or
 // staging HBM traffic). `desc->q_fp16` is this rank's local Q slice;
@@ -234,6 +252,17 @@ typedef struct OnecatMlaDcpCombineDesc {
 
 OnecatStatus onecat_attn_mla_dcp_combine_invrope(
     const OnecatMlaDcpCombineDesc* desc, OnecatStream stream);
+
+// Pair-first DCP merge (ONECAT_DSV41_DCP_PAIRFIRST): per group g < `groups`
+// (1 or 2), merges the two shard partials at a_g and b_g into one partial at
+// o_g (o_g may alias b_g). Slot layout: [num_tokens, H, 512] FP16 O, then
+// [num_tokens, H] FP32 LSE at +lse_offset_bytes. No sink, no RoPE: the final
+// onecat_attn_mla_dcp_combine_invrope over the two pair partials adds them.
+OnecatStatus onecat_attn_mla_dcp_pair_merge(const void* a0, const void* b0, void* o0,
+                                            const void* a1, const void* b1, void* o1,
+                                            int64_t lse_offset_bytes, int32_t num_tokens,
+                                            int32_t num_q_heads, int32_t groups,
+                                            OnecatStream stream);
 
 // ---- DCP-Sharded Token-Sparse MQA/GQA Paged Attention + Exact FP32 LSE ----
 
