@@ -312,6 +312,40 @@ pub fn attn_mla_dcp_combine_invrope(
     Ok(())
 }
 
+/// Pair-first DCP merge of two shard partials per group (1 or 2 groups); see
+/// `onecat_attn_mla_dcp_pair_merge`. `groups[g] = (a, b, o)`, `o` may alias `b`.
+pub fn attn_mla_dcp_pair_merge(
+    groups: &[(DevicePtr, DevicePtr, DeviceMutPtr)],
+    lse_offset_bytes: i64,
+    num_tokens: i32,
+    num_q_heads: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    anyhow::ensure!(
+        matches!(groups.len(), 1 | 2),
+        "attn_mla_dcp_pair_merge: 1 or 2 groups, got {}",
+        groups.len()
+    );
+    let (a0, b0, o0) = groups[0];
+    let (a1, b1, o1) = groups.get(1).copied().unwrap_or(groups[0]);
+    check(unsafe {
+        ffi::onecat_attn_mla_dcp_pair_merge(
+            a0.as_ptr(),
+            b0.as_ptr(),
+            o0.as_mut_ptr(),
+            a1.as_ptr(),
+            b1.as_ptr(),
+            o1.as_mut_ptr(),
+            lse_offset_bytes,
+            num_tokens,
+            num_q_heads,
+            groups.len() as i32,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn layernorm_fp16(desc: &OnecatLayerNormDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_layernorm_fp16(desc, stream) })?;

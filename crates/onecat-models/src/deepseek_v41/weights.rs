@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — DeepSeek-V4.1 per-stage layer weight binding and SM70 QPN / QPN8 prepacking.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
-use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeMxfp4PrepackDesc, OnecatQuantLayout,
@@ -14,15 +14,120 @@ use onecat_weights::{
     SafetensorsSource, SourceDtype, WeightArena, WeightSource, bf16_to_f32, f16_to_f32,
 };
 
-use crate::LinearWeight;
+use onecat_exl3::exl3::{Exl3Linear, collect_linears};
+use onecat_exl3::expert_pack::RankSlice;
+use onecat_exl3::placement::{
+    PlacementMap, SourcePack, Sources, fnv64, open_sources, placement_bytes,
+};
+use onecat_exl3::plan::ExpertSplit;
+use onecat_exl3::st::ShardedSafetensors;
 
 use super::EngramChannel;
-use super::engram::load_engram_gpu_weights;
+use super::dense_fmt::DenseStore;
+use super::engram::{engram_prepack_wkv_qpn8, load_engram_gpu_weights};
+use super::moe_exl3::load_exl3_layer_experts;
 use super::types::{
     CompressorWeights, DSV41_CAND_SOURCE_LAYER, DeepseekV41Layer, MhcWeights, MlaIndexerWeights,
     MoeWeights, dsv41_compress_ratio, dsv41_is_index_source, dsv41_is_kv_source,
     dsv41_kv_source_of, dsv41_uses_cand_pruning, prepack_fp8_qpn8_in_place,
 };
+
+/// `ONECAT_EXL3_DIR`: an EXL3 checkpoint (index + shards) to read routed experts from.
+/// `ONECAT_EXL3_EXPERT_SPLIT=ep` selects whole-expert placement (required for TP4).
+/// `ONECAT_EXL3_EXPERT_TP=1` (W19, default off): every rank holds a slice of every routed expert
+/// over the FFN width in whole had128 blocks (TP4: 640/640/512/512, wide ranks rotating per
+/// layer; `onecat_exl3::inter_blocks`). It takes precedence over `ONECAT_EXL3_EXPERT_SPLIT` (the
+/// launchers pin `ep`) and is refused with `ONECAT_EXL3_PLACEMENT` (an EP map).
+/// `ONECAT_EXL3_PLACEMENT=<map>` (EP only): expert -> rank per layer instead of the LPT default
+/// (W9) and, optionally, other EXL3 checkpoints for some experts (W10, e.g. higher-K copies of
+/// hot experts; `onecat_exl3::placement`). Refused when a rank would hold more routed bytes than
+/// the fullest LPT rank plus `ONECAT_EXL3_PLACEMENT_SLACK_MIB` (default 0).
+pub(super) type Exl3Source = (
+    ShardedSafetensors,
+    BTreeMap<String, Exl3Linear>,
+    ExpertSplit,
+    Option<(PlacementMap, Vec<SourcePack>)>,
+);
+
+fn open_placement(
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    split: ExpertSplit,
+    tp_size: usize,
+) -> Result<Option<(PlacementMap, Vec<SourcePack>)>> {
+    let Some(path) = std::env::var_os("ONECAT_EXL3_PLACEMENT").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        split == ExpertSplit::ExpertParallel,
+        "ONECAT_EXL3_PLACEMENT needs ONECAT_EXL3_EXPERT_SPLIT=ep and no ONECAT_EXL3_EXPERT_TP=1"
+    );
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        anyhow::anyhow!("ONECAT_EXL3_PLACEMENT {}: {e}", Path::new(&path).display())
+    })?;
+    let map = PlacementMap::parse(&text)?;
+    anyhow::ensure!(
+        map.tp == tp_size,
+        "placement map is for tp {}, the engine runs tp {tp_size}",
+        map.tp
+    );
+    let base = Path::new(&path).parent().unwrap_or(Path::new("."));
+    let packs = open_sources(&map, base)?;
+    let src = Sources {
+        main_st: st,
+        main_lins: lins,
+        packs: &packs,
+    };
+    let pb = placement_bytes(&src, &map, 0..map.num_layers())?;
+    let slack_mib: u64 = match std::env::var("ONECAT_EXL3_PLACEMENT_SLACK_MIB") {
+        Ok(v) => v
+            .parse()
+            .map_err(|e| anyhow::anyhow!("ONECAT_EXL3_PLACEMENT_SLACK_MIB={v}: {e}"))?,
+        Err(_) => 0,
+    };
+    let mib = |b: &[u64]| -> Vec<f64> { b.iter().map(|&x| x as f64 / 1048576.0).collect() };
+    anyhow::ensure!(
+        pb.excess_over_lpt() <= slack_mib << 20,
+        "placement map puts {:.1} MiB more routed experts on a rank than the fullest LPT rank \
+         (map {:?} MiB, LPT {:?} MiB, slack {slack_mib} MiB)",
+        pb.excess_over_lpt() as f64 / 1048576.0,
+        mib(&pb.map),
+        mib(&pb.lpt)
+    );
+    tracing::info!(
+        path = %Path::new(&path).display(),
+        fnv64 = format!("{:016x}", fnv64(text.as_bytes())),
+        layers = map.num_layers(),
+        sources = ?packs.iter().map(|p| p.dir.display().to_string()).collect::<Vec<_>>(),
+        upgraded_experts = map.upgrades.len(),
+        map_mib = ?mib(&pb.map),
+        lpt_mib = ?mib(&pb.lpt),
+        "EXL3 routed experts: placement map loaded"
+    );
+    Ok(Some((map, packs)))
+}
+
+pub(super) fn open_exl3_source(tp_size: usize) -> Result<Option<Exl3Source>> {
+    let Some(dir) = std::env::var_os("ONECAT_EXL3_DIR").filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    // Text serving: a missing vision-only shard (Mia's vision.safetensors) is allowed.
+    let st = onecat_exl3::dsv41::open_dsv41_text(Path::new(&dir))?;
+    let lins = collect_linears(&st)?;
+    let split = onecat_exl3::inter_blocks::expert_split_from_env(
+        std::env::var("ONECAT_EXL3_EXPERT_SPLIT").ok().as_deref(),
+        std::env::var("ONECAT_EXL3_EXPERT_TP").ok().as_deref(),
+        tp_size,
+    )?;
+    if split == ExpertSplit::InterBlocks {
+        tracing::info!(
+            tp_size,
+            "ONECAT_EXL3_EXPERT_TP=1: routed experts split over the FFN width (W19)"
+        );
+    }
+    let placement = open_placement(&st, &lins, split, tp_size)?;
+    Ok(Some((st, lins, split, placement)))
+}
 
 pub(super) struct StageKvTopology {
     pub(super) comp_cache_ratios: Vec<i32>,
@@ -143,6 +248,7 @@ fn load_bias_vl_from_safetensors(
 pub(super) fn bind_stage_layers(
     sess: &Session,
     arena: &WeightArena,
+    dense: &DenseStore,
     model_dir: &Path,
     start_layer: usize,
     end_layer: usize,
@@ -152,6 +258,7 @@ pub(super) fn bind_stage_layers(
     num_experts: i32,
     moe_inter_local: i32,
     engram_channels: &[EngramChannel],
+    exl3_src: Option<&Exl3Source>,
     comp_cache_ratios: &mut Vec<i32>,
     kv_source_to_slot: &mut Vec<(usize, usize)>,
     stream: OnecatStream,
@@ -198,6 +305,7 @@ pub(super) fn bind_stage_layers(
                 &host.small_path,
                 l,
                 ch,
+                host.codec,
                 host.row_bias,
                 rank,
                 tp_size,
@@ -209,13 +317,10 @@ pub(super) fn bind_stage_layers(
         };
 
         let compressor = if dsv41_is_kv_source(l) {
-            let wkv_w =
-                DevicePtr::from_raw(arena.get(&format!("{lp}.attn.compressor.wkv.weight"))?.1);
+            let wkv_w = dense.raw_fp16(arena, &format!("{lp}.attn.compressor.wkv"))?;
             let norm_w =
                 DevicePtr::from_raw(arena.get(&format!("{lp}.attn.compressor.norm.weight"))?.1);
-            let wgate_w = arena
-                .get_opt(&format!("{lp}.attn.compressor.wgate.weight"))
-                .map(|(_, p)| DevicePtr::from_raw(p));
+            let wgate_w = dense.raw_fp16_opt(arena, &format!("{lp}.attn.compressor.wgate"))?;
             let c2_slot = if ratio == 2 {
                 let s = num_c2_states;
                 num_c2_states += 1;
@@ -245,14 +350,12 @@ pub(super) fn bind_stage_layers(
         });
 
         let indexer = if dsv41_is_index_source(l) {
-            if let Some(idx_wqb) =
-                LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b"))
-            {
+            if let Some(idx_wqb) = dense.resolve_opt(arena, &format!("{lp}.attn.indexer.wq_b")) {
                 let (wp_meta, wp_ptr) =
                     arena.get(&format!("{lp}.attn.indexer.weights_proj.weight"))?;
                 local_idx_heads = wp_meta.shape.first().copied().unwrap_or(8) as i32;
                 idx_dim = (idx_wqb.out_features() / local_idx_heads.max(1)).max(1);
-                let wk = LinearWeight::resolve_opt(arena, &format!("{lp}.attn.indexer.wk"));
+                let wk = dense.resolve_opt(arena, &format!("{lp}.attn.indexer.wk"));
                 let k_norm = arena
                     .get_opt(&format!("{lp}.attn.indexer.k_norm.weight"))
                     .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
@@ -285,12 +388,52 @@ pub(super) fn bind_stage_layers(
         } else {
             None
         };
-        let (w13_meta, w13_codes_raw) = arena.get(&format!("{lp}.ffn.experts.w13.weight"))?;
-        let w13_codes = DevicePtr::from_raw(w13_codes_raw);
-        let w13_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1);
-        let w2_codes = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1);
-        let w2_scales = DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1);
-        let can_qpn = w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
+        // EXL3 checkpoint: routed experts come straight from the safetensors shards.
+        let exl3 = match exl3_src {
+            Some((st, lins, split, placement)) => {
+                let slice = RankSlice {
+                    tp: tp_size,
+                    rank,
+                    split: *split,
+                };
+                let ne = num_experts as usize;
+                Some(match placement {
+                    // W9/W10: an explicit map (`ONECAT_EXL3_PLACEMENT`): owners and sources.
+                    Some((m, packs)) => super::moe_exl3::load_exl3_layer_experts_placed(
+                        sess,
+                        st,
+                        lins,
+                        l,
+                        ne,
+                        slice,
+                        Some((m, packs.as_slice())),
+                        stream,
+                    )?,
+                    None => load_exl3_layer_experts(sess, st, lins, l, ne, slice, stream)?,
+                })
+            }
+            None => None,
+        };
+        let (w13_layout, w13_codes, w13_scales, w2_codes, w2_scales) = if exl3.is_some() {
+            (
+                OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41,
+                DevicePtr::null(),
+                DevicePtr::null(),
+                DevicePtr::null(),
+                DevicePtr::null(),
+            )
+        } else {
+            let (w13_meta, w13_codes_raw) = arena.get(&format!("{lp}.ffn.experts.w13.weight"))?;
+            (
+                w13_meta.layout,
+                DevicePtr::from_raw(w13_codes_raw),
+                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w13.scale"))?.1),
+                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.weight"))?.1),
+                DevicePtr::from_raw(arena.get(&format!("{lp}.ffn.experts.w2.scale"))?.1),
+            )
+        };
+        let can_qpn = exl3.is_none()
+            && w13_layout == OnecatQuantLayout::ONECAT_LAYOUT_MXFP4_V41
             && (hidden_size % 64) == 0
             && (moe_inter_local % 64) == 0;
         let w13_gscales = if can_qpn {
@@ -315,15 +458,11 @@ pub(super) fn bind_stage_layers(
             w2_scales,
             w2_gscales,
             qpn_prepacked: can_qpn,
-            moe_layout: w13_meta.layout,
-            shared_gate_up: LinearWeight::resolve(
-                arena,
-                &format!("{lp}.ffn.shared_experts.gate_up_proj"),
-            )?,
-            shared_down: LinearWeight::resolve(
-                arena,
-                &format!("{lp}.ffn.shared_experts.down_proj"),
-            )?,
+            moe_layout: w13_layout,
+            shared_gate_up: dense
+                .resolve(arena, &format!("{lp}.ffn.shared_experts.gate_up_proj"))?,
+            shared_down: dense.resolve(arena, &format!("{lp}.ffn.shared_experts.down_proj"))?,
+            exl3,
         };
 
         layers.push(DeepseekV41Layer {
@@ -334,13 +473,13 @@ pub(super) fn bind_stage_layers(
             hc_attn,
             hc_ffn,
             engram,
-            wq_a: LinearWeight::resolve(arena, &format!("{lp}.attn.wq_a"))?,
+            wq_a: dense.resolve(arena, &format!("{lp}.attn.wq_a"))?,
             q_norm,
-            wq_b: LinearWeight::resolve(arena, &format!("{lp}.attn.wq_b"))?,
-            wkv: LinearWeight::resolve(arena, &format!("{lp}.attn.wkv"))?,
+            wq_b: dense.resolve(arena, &format!("{lp}.attn.wq_b"))?,
+            wkv: dense.resolve(arena, &format!("{lp}.attn.wkv"))?,
             kv_norm,
-            wo_a: LinearWeight::resolve(arena, &format!("{lp}.attn.wo_a"))?,
-            wo_b: LinearWeight::resolve(arena, &format!("{lp}.attn.wo_b"))?,
+            wo_a: dense.resolve(arena, &format!("{lp}.attn.wo_a"))?,
+            wo_b: dense.resolve(arena, &format!("{lp}.attn.wo_b"))?,
             attn_sink,
             compressor,
             indexer,
@@ -408,26 +547,10 @@ pub(super) fn prepack_stage_weights(
                 qpn8_prepacked_count += 1;
             }
         }
-        if let Some(engram) = &mut layer.engram {
-            let nbytes = (engram.local_cols as usize) * 6144;
-            if (engram.local_cols % 32) == 0 && nbytes > 0 && nbytes <= d_workspace.len() {
-                ops_moe::moe_fp8_qpn8_prepack(
-                    DevicePtr::from_buf(&engram.wkv_codes_fp8),
-                    DeviceMutPtr::from_buf(d_workspace),
-                    1,
-                    engram.local_cols,
-                    6144,
-                    stream,
-                )?;
-                ops_mem::memcpy_d2d_async(
-                    DeviceMutPtr::from_buf(&engram.wkv_codes_fp8),
-                    DevicePtr::from_buf(d_workspace),
-                    nbytes,
-                    stream,
-                )?;
-                engram.wkv_qpn8 = true;
-                qpn8_prepacked_count += 1;
-            }
+        if let Some(engram) = &mut layer.engram
+            && engram_prepack_wkv_qpn8(engram, d_workspace, stream)?
+        {
+            qpn8_prepacked_count += 1;
         }
         if layer.moe.qpn_prepacked {
             ops_moe::moe_mxfp4_qpn_prepack(
