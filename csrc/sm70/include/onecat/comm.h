@@ -39,6 +39,47 @@ int32_t onecat_comm_rank(OnecatComm comm);
 int32_t onecat_comm_world_size(OnecatComm comm);
 bool onecat_comm_has_nvlink_p2p(OnecatComm comm);
 
+// Switch-aware pair-first TP4 all_gather / all_to_all status (PCIe two-switch
+// boxes, ONECAT_HIER_GATHER). mode: 0 = off (flat path), 1 = cross hop via
+// pinned host RAM, 2 = cross hop via direct cross-switch P2P. position: 0..3
+// (pairs {0,1} and {2,3} share a switch), -1 when off. aborted: a spin timed out.
+OnecatStatus onecat_comm_hier_gather_status(OnecatComm comm, int32_t* out_mode,
+                                            int32_t* out_position,
+                                            uint32_t* out_aborted);
+
+// Pipelined pair-first TP4 bulk collectives for prefill-sized calls (PCIe
+// two-switch boxes, ONECAT_PREFILL_COMM). mode: 0 = off (flat path), 1 = host
+// (all hops via pinned host RAM), 2 = pair (in-pair push-only P2P, cross via
+// pinned host RAM). piece_bytes: message size per link. aborted: a spin timed out.
+OnecatStatus onecat_comm_prefill_comm_status(OnecatComm comm, int32_t* out_mode,
+                                             int32_t* out_piece_bytes,
+                                             uint32_t* out_aborted);
+
+// Switch-aware hierarchical TP4 AllReduce status (PCIe two-switch boxes).
+// mode: 0 = off (flat path), 1 = level 2 via pinned host RAM, 2 = level 2 via
+// direct cross-switch P2P. exact: FP32 pair partials. position: 0..3 (pairs
+// {0,1} and {2,3} share a switch), -1 when off. aborted: a spin timed out.
+OnecatStatus onecat_comm_hier_status(OnecatComm comm, int32_t* out_mode,
+                                         int32_t* out_exact,
+                                         int32_t* out_position,
+                                         uint32_t* out_aborted);
+
+// Pair-first DCP O+LSE hops on the switch-aware gather path (DeepSeek V4.1
+// TP4, ONECAT_DSV41_DCP_PAIRFIRST=1). cross == 0: send slots rank_q and rank_y
+// of `send_buf` (slots `stride_bytes` apart, `slice_bytes` used per slot) to
+// the in-pair partner, receive its slots for me and for my cross partner into
+// slots 0 and 1 of `recv_buf`. cross != 0: exchange slot 0 with the cross
+// partner. Returns ONECAT_ERR_UNSUPPORTED (no error text) when the path is off
+// or the call does not fit; the caller then keeps the all_to_all path.
+OnecatStatus onecat_comm_hier_pf_exchange(OnecatComm comm, const void* send_buf,
+                                          void* recv_buf, size_t slice_bytes,
+                                          size_t stride_bytes, int32_t cross,
+                                          OnecatStream stream);
+// In-pair partner, cross partner and diagonal ranks of this rank for the
+// pair-first hops; ONECAT_ERR_UNSUPPORTED when the gather path is off.
+OnecatStatus onecat_comm_hier_pf_peers(OnecatComm comm, int32_t* out_q,
+                                       int32_t* out_x, int32_t* out_y);
+
 // High-speed NVLink P2P / NCCL AllReduce (sum) in FP16 or FP32.
 OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,
@@ -60,6 +101,24 @@ OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
 OnecatStatus onecat_comm_all_to_all(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t slice_count,
                                     OnecatDtype dtype, OnecatStream stream);
+
+// Row-owned residual transports (ONECAT_DSV41_ROW_OWNED; comm/nvlink_row_owned.cuh). TP4 over host-mapped PCIe
+// only. The rows of a step are dealt out in groups of 16: row r belongs to rank (r / 16) % 4, which keeps it as row
+// (r / 64) * 16 + r % 16 of its `packed` buffer. Both calls take the rows [first_row, num_rows) of a step of num_rows rows
+// (multiples of 16, equal on every rank); `rows` points at row first_row, `packed` at the rank's packed row 0. Packed rows
+// of the step before first_row are not touched. The two buffers must not overlap.
+// `ready` = 1 when the calls may be used; the query also loads their kernels on this device.
+OnecatStatus onecat_comm_row_owned_ready(OnecatComm comm, int32_t* out_ready);
+
+// Writes the sum over all ranks of this rank's rows into `packed`. Same bits as onecat_comm_all_reduce of the whole step
+// for these rows. FP16 or FP32.
+OnecatStatus onecat_comm_reduce_scatter_rows(OnecatComm comm, const void* rows, void* packed, int64_t first_row,
+                                             int64_t num_rows, int64_t row_elems, OnecatDtype dtype,
+                                             OnecatStream stream);
+
+// Writes every rank's packed rows into `rows`, in step order.
+OnecatStatus onecat_comm_all_gather_rows(OnecatComm comm, const void* packed, void* rows, int64_t first_row,
+                                         int64_t num_rows, int64_t row_bytes, OnecatStream stream);
 
 // 1-hop bidirectional NVLink P2P pair exchange (`self <-> peer_rank`).
 // When `self_dst != NULL && self_dst != send_buf`, copies `send_buf` into

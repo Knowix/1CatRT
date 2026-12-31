@@ -89,6 +89,10 @@ impl PagedKvPool {
         gdn_snapshot_slot: usize,
         gdn_payload: Option<Vec<u8>>,
     ) -> bool {
+        if self.is_parked_layout() {
+            return gdn_payload.is_none()
+                && self.attach_parked_state(block_hash, gdn_snapshot_slot);
+        }
         let Some(ref mut l2) = self.hicache else {
             return false;
         };

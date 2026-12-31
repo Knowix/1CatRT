@@ -382,6 +382,19 @@ impl HybridPrefixCache {
         }
     }
 
+    /// Allocates a checkpoint slot only from the free list or by reclaiming an unpinned
+    /// `Superseded` snapshot; never evicts a live `Endpoint`, `Periodic` or fork checkpoint.
+    /// Used by optional snapshots that must not push out other requests' prompt snapshots.
+    pub fn alloc_checkpoint_slot_spare(&mut self) -> Option<i32> {
+        if let Some(slot) = self.free_gdn_slots.pop_front() {
+            return Some(slot);
+        }
+        self.evict_one_by_cost(|_, e| {
+            e.tier == CheckpointTier::Superseded && matches!(e.state, HybridStateKind::GdnSlot(_))
+        })?;
+        self.free_gdn_slots.pop_front()
+    }
+
     /// Returns an unused GDN checkpoint slot back to the checkpoint free-list.
     pub fn recycle_gdn_slot(&mut self, slot: i32) {
         self.push_free_gdn_slot(slot);
@@ -442,6 +455,20 @@ impl HybridPrefixCache {
             true
         } else {
             false
+        }
+    }
+
+    /// Demotes a live `Endpoint` snapshot to `Superseded` (evicted first) when nothing uses it:
+    /// not a shared fork, not pinned by a restore in flight. Returns whether it was demoted.
+    pub fn demote_unused_endpoint(&mut self, block_hash: u64) -> bool {
+        let clock = self.aging_clock;
+        match self.entries.get_mut(&block_hash) {
+            Some(e) if e.tier == CheckpointTier::Endpoint && !e.is_fork && e.ref_count == 0 => {
+                e.tier = CheckpointTier::Superseded;
+                e.cost_priority = clock;
+                true
+            }
+            _ => false,
         }
     }
 
