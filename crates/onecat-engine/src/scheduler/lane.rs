@@ -642,6 +642,7 @@ impl ContinuousScheduler {
             max_q_len: chunk_len as i32,
             max_kv_len: end as i32,
             is_pure_decode: false,
+            prompt_skip: Default::default(),
             mtp_shifted_tokens: job.req.prompt_tokens[start + 1..end + 1].to_vec(),
             mtp_seq_slots: vec![job.mtp_slot],
             mtp_produces_output: vec![false],

@@ -11,6 +11,7 @@ use onecat_kv::{
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
+use super::prompt_skip::prompt_skip_target_allowed;
 use super::vision_prefix::{common_multimodal_prefix_len, image_spans, last_block_hash_for_prefix};
 use super::{ContinuousScheduler, SchedulePolicy};
 
@@ -30,6 +31,44 @@ const MAX_CHECKPOINT_SLOTS_PER_PROMPT: usize = 16;
 /// or a detected shared-prefix split boundary (`>= 129`, preventing Mini-PD `< 129`-token
 /// tail chunks and avoiding wasted slots adjacent to existing boundaries).
 const MIN_PERIODIC_BOUNDARY_GAP_TOKENS: usize = 256;
+
+/// W28 switch `ONECAT_PREFIX_POINTS_DYNAMIC=1` (unset or `0` = today's rule): the snapshot slots are shared by
+/// the chats that are there, not by `MAX_CONC`. With 32 slots and MAX_CONC 5, today every prompt gets at most
+/// 6 restore points (32 / 5), even when it is the only chat: a 1M prompt then has points 262K apart, and a chat
+/// whose tail is evicted (two long chats above the pool) is read again from up to 262K back. With the switch a
+/// chat that is alone (or with one other) gets up to 16 points; with five chats it is today's 6.
+/// The points are on the same 8,192-token grid either way; only how many there are changes.
+const ENV_DYNAMIC_POINTS: &str = "ONECAT_PREFIX_POINTS_DYNAMIC";
+
+pub(super) fn dynamic_points_from_env() -> bool {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    super::prefill_order::env_switch(&ON, ENV_DYNAMIC_POINTS, |v| {
+        super::prefill_order::parse_on_off(ENV_DYNAMIC_POINTS, v)
+    }) == 1
+}
+
+/// How many chats share the snapshot slots when a prompt's restore points are planned.
+/// `observed_docs`: chats seen now (resident endpoints, running, waiting, this one).
+/// `dynamic` off = the rule of 8dcf42fa4, unchanged. On (and at least 8 slots): the chats seen, at least 1,
+/// at most today's value, so it never plans fewer points than today.
+pub(super) fn checkpoint_docs(
+    cap: usize,
+    max_concurrency: usize,
+    observed_docs: usize,
+    dynamic: bool,
+) -> usize {
+    let floor_docs = max_concurrency.max(4);
+    if dynamic && cap >= 8 {
+        return observed_docs.clamp(1, floor_docs);
+    }
+    if cap >= floor_docs.saturating_mul(2) && max_concurrency <= 8 {
+        floor_docs
+    } else if cap >= 8 {
+        observed_docs.clamp(4, floor_docs)
+    } else {
+        observed_docs.clamp(1, cap.max(1))
+    }
+}
 
 pub(super) struct AdmittedPrefixPlan {
     pub(super) cached_tokens: usize,
@@ -225,6 +264,13 @@ impl ContinuousScheduler {
     pub fn enable_hicache(&mut self, max_bytes: usize, bytes_per_block: usize) {
         if self.allow_prefix_reuse && max_bytes > 0 && bytes_per_block > 0 {
             self.kv_pool.enable_hicache(max_bytes, bytes_per_block);
+        }
+    }
+
+    /// Enables the L2 host tier with the exact park layout (`onecat_kv::ParkLayout`).
+    pub fn enable_park(&mut self, layout: onecat_kv::ParkLayout, bytes_per_block: usize) {
+        if self.allow_prefix_reuse && bytes_per_block > 0 {
+            self.kv_pool.enable_park(layout, bytes_per_block);
         }
     }
 
@@ -470,6 +516,12 @@ impl ContinuousScheduler {
             );
             (kv_blocks, 0, kv_blocks)
         }
+    }
+
+    /// Prompt tokens an admission of `req` could restore now (GPU or host tier).
+    pub(super) fn reusable_prefix_tokens(&self, req: &GenerateRequest) -> usize {
+        let (l1, l2, _) = self.waiting_lpm_score(req);
+        (l1 + l2) * self.kv_pool.block_size()
     }
 
     /// Selects the next waiting queue index to admit using configured [`SchedulePolicy`]
@@ -732,18 +784,17 @@ impl ContinuousScheduler {
             let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
-                if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
-                    if let Ok(p_idx) = peer.periodic_checkpoints.binary_search(&aligned) {
-                        peer.periodic_checkpoints.remove(p_idx);
-                    }
-                    if peer.checkpoint_targets.binary_search(&aligned).is_err() {
-                        peer.checkpoint_targets.push(aligned);
-                        peer.checkpoint_targets.sort_unstable();
-                    }
-                    if peer.split_checkpoints.binary_search(&aligned).is_err() {
-                        peer.split_checkpoints.push(aligned);
-                        peer.split_checkpoints.sort_unstable();
-                    }
+                if has_hybrid
+                    && peer.prompt_processed < aligned
+                    && aligned < peer_prompt.len()
+                    && prompt_skip_target_allowed(
+                        &self.prompt_skip_exact_from,
+                        peer.req.id,
+                        aligned,
+                        "split target",
+                    )
+                {
+                    peer.add_split_target(aligned);
                 }
             }
         }
@@ -762,6 +813,7 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Result<AdmittedPrefixPlan> {
+        self.prompt_skip_forget(seq_id);
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
 
@@ -1027,14 +1079,12 @@ impl ContinuousScheduler {
             .endpoint_count()
             .saturating_add(usize::from(cached_tokens == 0))
             .max(self.running.len() + self.lane.jobs.len() + self.waiting.len() + 1);
-        let floor_docs = self.max_concurrency.max(4);
-        let effective_conc = if cap >= floor_docs.saturating_mul(2) && self.max_concurrency <= 8 {
-            floor_docs
-        } else if cap >= 8 {
-            observed_docs.clamp(4, floor_docs)
-        } else {
-            observed_docs.clamp(1, cap.max(1))
-        };
+        let effective_conc = checkpoint_docs(
+            cap,
+            self.max_concurrency,
+            observed_docs,
+            dynamic_points_from_env(),
+        );
         plan_multiscale_boundaries_with_roles(
             prompt_len,
             bs,
@@ -1105,6 +1155,9 @@ impl ContinuousScheduler {
         {
             return;
         }
+        if !self.prompt_skip_save_allowed(seq_idx, end_len) {
+            return;
+        }
         let tier = if self.running[seq_idx]
             .periodic_checkpoints
             .binary_search(&end_len)
@@ -1143,6 +1196,7 @@ impl ContinuousScheduler {
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
+            super::prompt_skip::log_snapshot_save(seq_id, end_len, dst_prefix_slot);
         }
     }
 
