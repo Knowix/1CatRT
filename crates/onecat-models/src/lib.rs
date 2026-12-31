@@ -88,6 +88,12 @@ pub struct StepInput {
     pub max_q_len: i32,
     pub max_kv_len: i32,
     pub is_pure_decode: bool,
+    /// Long-prompt skip hint (opt-in, `ONECAT_DSV41_PROMPT_SKIP=1`; always `0` = run every layer otherwise):
+    /// every row of this step is an intermediate prompt row whose outputs at this layer and above no later
+    /// step reads, so a model that supports it may run layers below it in full, write only this layer's KV
+    /// and stop (DeepSeek-V4.1: 20; 21..=38 only with `ONECAT_DSV41_PROMPT_SKIP_LAYERED=1`).
+    /// Set only by the single-stage prefill scheduler; models that do not support it ignore it.
+    pub prompt_skip_cut: u8,
     /// Shifted input tokens `[t_1..t_L]` for MTP prefill KV sync (`len == num_tokens` on prefill).
     pub mtp_shifted_tokens: Vec<i32>,
     /// Stable per-sequence MTP hidden/draft0 slot index (`len == num_seqs` when MTP is active).
@@ -331,6 +337,9 @@ pub trait ModelRunner: Send {
     /// Releases physical recurrent-state slots owned by finished, cancelled, or preempted
     /// logical active slots back to the decoupled physical GDN pool.
     fn release_gdn_slots(&mut self, _slots: &[i32]) {}
+
+    /// The prompt tokens that follow this eager prefill step (empty unless `ONECAT_DSV41_ENGRAM_READAHEAD=1`).
+    fn prompt_lookahead(&self, _next: &[deepseek_v41::PromptLookahead]) {}
 
     /// Active acceleration profile resolved for this model runner.
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
