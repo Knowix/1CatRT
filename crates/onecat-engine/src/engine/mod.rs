@@ -10,6 +10,7 @@ mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
+mod spec_extra_capture;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
@@ -24,7 +25,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::PoolingStrategy;
+use onecat_models::{GraphKvLimits, PoolingStrategy};
 use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
@@ -299,11 +300,7 @@ impl OnecatEngine {
         let gdn_prefix_slot_start = reports
             .first()
             .map_or((usable_gdn_slots + 1) as i32, |r| r.gdn_prefix_slot_start);
-        let graph_max_kv_len = reports
-            .iter()
-            .map(|r| r.graph_max_kv_len)
-            .min()
-            .unwrap_or(0);
+        let graph_max_kv_len = GraphKvLimits::min_over(reports.iter().map(|r| r.graph_max_kv_len));
         let kv_host_bytes_per_block = reports
             .iter()
             .map(|r| r.kv_host_bytes_per_block)
@@ -341,8 +338,9 @@ impl OnecatEngine {
         }));
 
         // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and
-        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available.
-        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
+        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available;
+        // a model with such state and 0 slots runs without any prefix reuse (`build`).
+        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
         let uses_ngram_drafter =
             plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
         let sched_cfg = SchedulerRebuildConfig {
