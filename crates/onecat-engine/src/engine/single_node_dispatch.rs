@@ -357,6 +357,7 @@ pub(super) fn dispatch_work(
                 hicache_evict_ops: scheduled.hicache_evict_ops.clone(),
                 hicache_prefetch_ops: scheduled.hicache_prefetch_ops.clone(),
                 ngram_prefix_seeds: scheduled.ngram_prefix_seeds.clone(),
+                prompt_lookahead: scheduled.prompt_lookahead.clone(),
                 token_masks,
                 use_restricted_stream,
                 cancel_gate,
