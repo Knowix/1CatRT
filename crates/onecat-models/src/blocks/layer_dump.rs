@@ -3,8 +3,9 @@
 //
 // `ONECAT_DEBUG_LAYER_DUMP=<dir>` writes, for the last token of every sequence in each step,
 // `<dir>/rank<r>.jsonl` (checksum, L2, max-abs) and the raw FP16 row in `<dir>/rank<r>.bin`.
-// `ONECAT_DEBUG_LAYER_DUMP_OPS=logits,o_partial` limits the ops. Compare two directories with
-// `cargo run --example layer_dump_diff -- <a> <b>`. Unset: one `Option` check per hook.
+// `ONECAT_DEBUG_LAYER_DUMP_OPS=logits,o_partial` limits the ops. To compare TP1 with TP4,
+// concatenate `q`, `k`, `v`, `attn_out`, `mlp_mid` and `logits` over ranks and sum `o_partial` and
+// `down_partial`; every other op is replicated. Unset: one `Option` check per hook.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
