@@ -37,7 +37,9 @@ fn parse_values() {
     }
     assert_eq!(parse_spec_multi(Some("2")).unwrap(), 2);
     assert_eq!(parse_spec_multi(Some(" 3")).unwrap(), 3);
-    for bad in ["4", "5", "on", "two", "-1", "2.0"] {
+    assert_eq!(parse_spec_multi(Some("4")).unwrap(), 4);
+    assert_eq!(MULTI_MAX_WRITERS * 2, MULTI_MAX_ROWS);
+    for bad in ["5", "8", "on", "two", "-1", "2.0"] {
         assert!(parse_spec_multi(Some(bad)).is_err(), "{bad}");
     }
 }
@@ -169,7 +171,9 @@ fn spec_state_carries_the_switch() {
     let on = build("3", 3).unwrap();
     assert_eq!((on.multi.writers, on.window.multi), (3, 3));
     assert!(build("3", 2).is_err(), "MAX_CONC 2 < 3 writers");
-    assert!(build("4", 5).is_err());
+    assert_eq!(build("4", 5).unwrap().window.multi, 4);
+    assert!(build("4", 3).is_err(), "MAX_CONC 3 < 4 writers");
+    assert!(build("5", 5).is_err(), "5 chats need 10 rows");
 }
 
 #[test]
@@ -194,6 +198,15 @@ fn common_width_prefers_wide_rounds_on_sure_drafts() {
     assert_eq!(common_width(&sure[..8], 2, 4, 1, all), Some(3));
     // 3 chats: only w = 1 fits in 8 rows (w = 2 would be 9).
     assert_eq!(common_width(&sure, 3, 4, 1, all), Some(1));
+    // 4 chats: one draft each fills the 8 rows.
+    assert_eq!(common_width(&[1.0f32; 16], 4, 4, 1, all), Some(1));
+    // No round size allowed by the switch can leave the budget, whatever the drafts look like.
+    for b in 2..=MULTI_MAX_WRITERS {
+        for p in [0.1f32, 0.6, 1.0] {
+            let w = common_width(&vec![p; b * 4], b, 4, 1, all).unwrap();
+            assert!(b * (w + 1) <= MULTI_MAX_ROWS, "{b} chats, width {w}");
+        }
+    }
     // A width without a graph is never picked.
     assert_eq!(common_width(&sure[..8], 2, 4, 1, |w| w != 3), Some(2));
     assert_eq!(common_width(&sure[..8], 2, 4, 1, |_| false), None);
@@ -305,6 +318,7 @@ fn lean_plain_steps_of_writers_keep_their_ctx() {
             rows <= 4,
             "3 rows ride bucket 4"
         );
+        assert_eq!(step_commits_ctx_multi(lean, true, rows, 4), rows <= 4);
         assert_eq!(step_commits_ctx_multi(lean, true, rows, 2), rows <= 2);
         assert!(
             step_commits_ctx_multi(lean, false, rows, 3),
@@ -337,6 +351,7 @@ fn engine_side_helpers() {
     assert!(keep(s(3), 1, 3, 4), "solo rounds keep every width");
     assert!(keep(s(3), 2, 3, 4) && keep(s(3), 3, 1, 4));
     assert!(!keep(s(3), 3, 2, 4) && !keep(s(3), 3, 3, 4));
+    assert!(keep(s(4), 4, 1, 4) && !keep(s(4), 4, 2, 4));
     assert!(
         keep(s(3), 3, 4, 4),
         "full K stays (the round's graph set needs it)"

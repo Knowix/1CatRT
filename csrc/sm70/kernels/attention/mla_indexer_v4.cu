@@ -5,9 +5,14 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 
 #include "mla_common.cuh"
+#include "mla_kv_fp4_load.cuh"
 #include <atomic>
 
 namespace {
+
+using onecat::mla_detail::idx_dequant_i8x8_fast;
+using onecat::mla_detail::idx_key_decode8;
+using onecat::mla_detail::idx_key_load16;
 
 __host__ __device__ __forceinline__ int32_t idx_dcp_pow2_shift(int32_t x) {
   int32_t s = 0;
@@ -27,61 +32,6 @@ __device__ __forceinline__ int32_t idx_dcp_filter_block(
   if (dcp_mask == 0) return vb;
   if ((vb & dcp_mask) == dcp_rank) return vb >> dcp_shift;
   return -1;
-}
-
-__device__ __forceinline__ uint4 idx_dequant_i8x8_to_h2x4(uint2 raw8,
-                                                          float scale) {
-  const int32_t w0 = static_cast<int32_t>(raw8.x);
-  const int32_t w1 = static_cast<int32_t>(raw8.y);
-  const half2 h0 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>(w0 & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w0 >> 8) & 0xFF)) * scale);
-  const half2 h1 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>((w0 >> 16) & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w0 >> 24) & 0xFF)) * scale);
-  const half2 h2 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>(w1 & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w1 >> 8) & 0xFF)) * scale);
-  const half2 h3 = __floats2half2_rn(
-      static_cast<float>(static_cast<int8_t>((w1 >> 16) & 0xFF)) * scale,
-      static_cast<float>(static_cast<int8_t>((w1 >> 24) & 0xFF)) * scale);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
-}
-
-// Fast zero-I2F PRMT + FP16 HADD2/HMUL2 dequant of 8 signed int8s -> 4x half2.
-// Exact for all int8 in [-128, 127]: (u8 ^ 0x80) placed into FP16 1024.0 mantissa,
-// minus 1152.0 (0xE480), times FP16 scale. Extreme scales fall back to FP32 path.
-__device__ __forceinline__ uint4 idx_dequant_i8x8_fast(uint2 raw8,
-                                                       float scale) {
-  const float asc = fabsf(scale);
-  if (asc >= 1e-4f && asc <= 511.75f) {
-    const uint32_t u0 = raw8.x ^ 0x80808080u;
-    const uint32_t u1 = raw8.y ^ 0x80808080u;
-    const uint32_t exp1024 = 0x64006400u;
-    uint32_t p0, p1, p2, p3;
-    asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p0) : "r"(u0), "r"(exp1024));
-    asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p1) : "r"(u0), "r"(exp1024));
-    asm("prmt.b32 %0, %1, %2, 0x7170;" : "=r"(p2) : "r"(u1), "r"(exp1024));
-    asm("prmt.b32 %0, %1, %2, 0x7372;" : "=r"(p3) : "r"(u1), "r"(exp1024));
-    const half2 bias = __half2half2(__ushort_as_half(0xE480u));
-    const half2 sc2 = __float2half2_rn(scale);
-    const half2 h0 =
-        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p0), bias), sc2);
-    const half2 h1 =
-        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p1), bias), sc2);
-    const half2 h2 =
-        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p2), bias), sc2);
-    const half2 h3 =
-        __hmul2(__hadd2(*reinterpret_cast<const half2*>(&p3), bias), sc2);
-    return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                      *reinterpret_cast<const uint32_t*>(&h1),
-                      *reinterpret_cast<const uint32_t*>(&h2),
-                      *reinterpret_cast<const uint32_t*>(&h3));
-  }
-  return idx_dequant_i8x8_to_h2x4(raw8, scale);
 }
 
 __device__ __forceinline__ __half idx_neg_inf_half() {
@@ -168,7 +118,8 @@ __global__ __launch_bounds__(1024, 1) void mla_dcp_compact_blocks_kernel(
 //    Supports q_is_ag_layout: 0=flat, 1=separate AG Q/W, 2=packed Q+W AG.
 // ============================================================================
 
-template <int kH, bool EmitBlkMax>
+// PackedFp4: keys in ONECAT_MLA_KV_FP4_E8M0_G32; only the key load and decode differ.
+template <int kH, bool EmitBlkMax, bool PackedFp4 = false>
 __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
     const __half* __restrict__ q_idx_fp16,
     const int8_t* __restrict__ k_idx_cache_i8,
@@ -394,9 +345,7 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
               const int c = (i & 7) << 4;
               const int64_t ridx = (j < loaded_valid_cols) ? s_row_idx[j] : -1;
               if (ridx >= 0) {
-                raw_buf[u] = __ldg(reinterpret_cast<const uint4*>(
-                    k_idx_cache_i8 + ridx * kD + c));
-                sc_buf[u] = __ldg(k_idx_scales_fp32 + ridx * 2 + (c >> 6));
+                idx_key_load16<PackedFp4>(k_idx_cache_i8, k_idx_scales_fp32, ridx, c, raw_buf[u], sc_buf[u]);
                 ok_buf[u] = true;
               } else {
                 raw_buf[u] = make_uint4(0u, 0u, 0u, 0u);
@@ -410,10 +359,10 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_kernel(
               const int j = i >> 3;
               const int c = (i & 7) << 4;
               if (ok_buf[u]) {
-                *reinterpret_cast<uint4*>(&ks[j][c]) = idx_dequant_i8x8_fast(
-                    make_uint2(raw_buf[u].x, raw_buf[u].y), sc_buf[u]);
-                *reinterpret_cast<uint4*>(&ks[j][c + 8]) = idx_dequant_i8x8_fast(
-                    make_uint2(raw_buf[u].z, raw_buf[u].w), sc_buf[u]);
+                *reinterpret_cast<uint4*>(&ks[j][c]) =
+                    idx_key_decode8<PackedFp4>(raw_buf[u], sc_buf[u], 0);
+                *reinterpret_cast<uint4*>(&ks[j][c + 8]) =
+                    idx_key_decode8<PackedFp4>(raw_buf[u], sc_buf[u], 1);
               } else {
                 *reinterpret_cast<uint4*>(&ks[j][c]) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(&ks[j][c + 8]) = make_uint4(0u, 0u, 0u, 0u);
@@ -966,7 +915,7 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_a_h4_kernel(
 //    2x uint4 16B loads + zero-I2F PRMT dequant + packed Q+W AG support.
 // ============================================================================
 
-template <int kH>
+template <int kH, bool PackedFp4 = false>
 __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
     const __half* __restrict__ q_idx_fp16,
     const int8_t* __restrict__ k_idx_cache_i8,
@@ -1159,9 +1108,7 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
                   (p_shift >= 0) ? (gcol & p_mask) : (gcol % page_size_comp);
               const int64_t row_idx =
                   static_cast<int64_t>(s_own_pb[bi_loc]) * page_size_comp + rib;
-              raw_buf[u] = __ldg(reinterpret_cast<const uint4*>(
-                  k_idx_cache_i8 + row_idx * kD + c));
-              sc_buf[u] = __ldg(k_idx_scales_fp32 + row_idx * 2 + (c >> 6));
+              idx_key_load16<PackedFp4>(k_idx_cache_i8, k_idx_scales_fp32, row_idx, c, raw_buf[u], sc_buf[u]);
               ok_buf[u] = true;
             }
           }
@@ -1170,10 +1117,10 @@ __global__ __launch_bounds__(256, 2) void mla_index_score_int8_mode_b_kernel(
         for (int u = 0; u < 2; ++u) {
           const int i = tid + u * 256, j = i >> 3, c = (i & 7) << 4;
           if (ok_buf[u]) {
-            *reinterpret_cast<uint4*>(&ks[j][c]) = idx_dequant_i8x8_fast(
-                make_uint2(raw_buf[u].x, raw_buf[u].y), sc_buf[u]);
-            *reinterpret_cast<uint4*>(&ks[j][c + 8]) = idx_dequant_i8x8_fast(
-                make_uint2(raw_buf[u].z, raw_buf[u].w), sc_buf[u]);
+            *reinterpret_cast<uint4*>(&ks[j][c]) =
+                idx_key_decode8<PackedFp4>(raw_buf[u], sc_buf[u], 0);
+            *reinterpret_cast<uint4*>(&ks[j][c + 8]) =
+                idx_key_decode8<PackedFp4>(raw_buf[u], sc_buf[u], 1);
           } else {
             *reinterpret_cast<uint4*>(&ks[j][c]) = make_uint4(0u, 0u, 0u, 0u);
             *reinterpret_cast<uint4*>(&ks[j][c + 8]) = make_uint4(0u, 0u, 0u, 0u);
@@ -1306,6 +1253,13 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     return ONECAT_ERR_INVALID_ARG;
   }
 
+  const bool fp4 = desc->kv_format == ONECAT_MLA_KV_FP4_E8M0_G32;
+  if (desc->kv_format != ONECAT_MLA_KV_INT8_G64 && (!fp4 || desc->idx_heads != 32)) {
+    onecat::detail::set_last_error(
+        "onecat_attn_mla_index_score_int8_dcp: the 4-bit key format needs idx_heads 32");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+
   const int target_dev = (sess != nullptr)
                              ? onecat::detail::unwrap_device(sess)
                              : onecat::detail::unwrap_stream_device(stream);
@@ -1339,7 +1293,9 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
           dcp_shift, desc->dcp_rank, desc->virtual_dummy_block,
           desc->phys_dummy_block, q_layout);
     };
-    if (desc->idx_heads == 32) {
+    if (fp4) {
+      launch_b(mla_index_score_int8_mode_b_kernel<32, true>);
+    } else if (desc->idx_heads == 32) {
       launch_b(mla_index_score_int8_mode_b_kernel<32>);
     } else if (desc->idx_heads == 8) {
       launch_b(mla_index_score_int8_mode_b_kernel<8>);
@@ -1389,6 +1345,12 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<4, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<32, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_kernel<32, false, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
     (void)cudaFuncSetAttribute(mla_index_score_int8_mode_a_h4_kernel<true>,
                                cudaFuncAttributePreferredSharedMemoryCarveout,
                                cudaSharedmemCarveoutMaxShared);
@@ -1431,7 +1393,10 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
         desc->phys_dummy_block, q_layout, t_tile);
   };
   auto* bm_h = static_cast<__half*>(desc->out_blk_max_fp16);
-  if (desc->idx_heads == 32) {
+  if (fp4) {
+    if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<32, true, true>, bm_h);
+    else launch_a(mla_index_score_int8_mode_a_kernel<32, false, true>, nullptr);
+  } else if (desc->idx_heads == 32) {
     if (emit_bm) launch_a(mla_index_score_int8_mode_a_kernel<32, true>, bm_h);
     else launch_a(mla_index_score_int8_mode_a_kernel<32, false>, nullptr);
   } else if (desc->idx_heads == 8) {

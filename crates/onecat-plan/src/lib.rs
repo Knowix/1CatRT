@@ -6,6 +6,7 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+pub mod dsv41_kv_format;
 pub mod dsv41_nodcp;
 mod graph_rows;
 pub mod inkling2_layout;
@@ -26,6 +27,7 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use config::{EngineConfig, KvCodecKind};
+pub use dsv41_kv_format::Dsv41KvFormat;
 pub use graph_rows::is_exact_rows_bucket;
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};

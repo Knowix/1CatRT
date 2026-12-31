@@ -282,3 +282,87 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
         "got: {int8_err}"
     );
 }
+
+/// The plan of the DeepSeek-V4.1 test model with the packed-KV switches given.
+fn dsv41_kv_plan(
+    cfg: &EngineConfig,
+    dcp: bool,
+    latent_fp4: bool,
+    key_fp4: bool,
+) -> anyhow::Result<SM70ExecutionPlan> {
+    SM70ExecutionPlan::resolve_with_kv_format(
+        cfg,
+        &full_mesh_v100s(cfg.tp_size),
+        &deepseek_v41_cfg(),
+        dcp,
+        crate::SchedulerPolicyConfig::default(),
+        crate::Dsv41KvFormat {
+            latent_fp4,
+            key_fp4,
+        },
+    )
+}
+
+/// Issue #89: the packed format changes the block bytes and the manifest, at every TP and DCP width.
+#[test]
+fn dsv41_packed_kv_scales_the_block_bytes_and_is_named_in_the_plan() {
+    let mut planned = Vec::new();
+    for (tp_size, pp_size) in [(2usize, 1usize), (4, 1), (4, 4), (8, 1), (8, 4)] {
+        for dcp in [false, true] {
+            let cfg = EngineConfig {
+                tp_size,
+                pp_size,
+                ..EngineConfig::default()
+            };
+            let plan = |l, k| dsv41_kv_plan(&cfg, dcp, l, k);
+            let Ok(int8) = plan(false, false) else {
+                continue; // the model does not fit this mesh, whatever the KV format
+            };
+            let (latent, both) = (plan(true, false).unwrap(), plan(true, true).unwrap());
+            let rows = if pp_size >= 4 { 16 } else { 40 };
+            let bytes = |row: u64| (rows * row).div_ceil(int8.dcp_size as u64);
+            assert_eq!(int8.vram.kv_block_bytes, bytes(680));
+            assert_eq!(latent.vram.kv_block_bytes, bytes(424));
+            assert_eq!(both.vram.kv_block_bytes, bytes(356));
+            assert!(latent.vram.num_kv_blocks > int8.vram.num_kv_blocks);
+            assert!(both.vram.num_kv_blocks > latent.vram.num_kv_blocks);
+            assert_eq!(latent.kernels.attention, "flash_v100_mla_dcp_fp4_sm70");
+            assert!(
+                both.manifest_string()
+                    .contains("fp4_e4m3_g16 + fp4_e8m0_g32 index")
+            );
+            // Off: not even the JSON of the plan changes.
+            let json = serde_json::to_value(&int8).unwrap();
+            assert!(json.get("dsv41_kv").is_none());
+            planned.push((tp_size, int8.dcp_size));
+        }
+    }
+    assert!(
+        planned.contains(&(4, 1)) && planned.contains(&(4, 4)),
+        "{planned:?}"
+    );
+}
+
+/// `--max-context 786432 --max-concurrency 4`, and any other slot count: accepted when the ranks report a pool of
+/// one full context, refused one block below.
+#[test]
+fn dsv41_786k_context_needs_a_pool_of_one_full_chat_for_any_slot_count() {
+    const CTX: usize = 786_432;
+    for slots in [1usize, 2, 4, 8] {
+        let cfg = EngineConfig {
+            max_concurrency: slots,
+            max_context: CTX,
+            ..dsv41_pp4_tp4_cfg()
+        };
+        let mut plan = dsv41_kv_plan(&cfg, true, true, true).unwrap();
+        assert_eq!((plan.max_concurrency, plan.max_context), (slots, CTX));
+        let blocks = CTX / plan.block_size;
+        plan.reconcile_context(&cfg, blocks).unwrap();
+        assert_eq!(plan.max_context, CTX);
+        let err = plan
+            .reconcile_context(&cfg, blocks - 1)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("max_context=786432"), "{err}");
+    }
+}

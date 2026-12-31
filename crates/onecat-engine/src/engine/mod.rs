@@ -420,6 +420,7 @@ impl OnecatEngine {
             world_size,
             plan.dcp_size,
             plan.block_size,
+            plan.dsv41_kv.as_str(),
             plan.max_context,
             usable_kv_blocks,
             model_cfg.vocab_size,

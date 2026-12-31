@@ -21,7 +21,7 @@ constexpr int kDynSmem64 = static_cast<int>(
 //   - SplitK=true partitions total_keys across up to 8 splits so M=1..40 fills
 //     1 full Volta wave (<=80 CTAs) while reading each KV row ONCE across 64H!
 //   - 93.4 KiB total SMEM <= 96 KiB, 16 warps/SM, <=128 regs, lmem == 0B!
-template <bool DirectP2p, bool SplitK>
+template <bool DirectP2p, bool SplitK, bool PackedFp4 = false>
 __global__ __launch_bounds__(512, 1) void mla_dcp_int8_fused64_hmma_kernel(
     const __half* __restrict__ q_fp16, MlaP2pPeers4 peers,
     const __half* __restrict__ win_ring_fp16,
@@ -193,11 +193,7 @@ __global__ __launch_bounds__(512, 1) void mla_dcp_int8_fused64_hmma_kernel(
           dst[u] = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = s_comp_rows[ki - lwin];
-          const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
-              comp_cache_i8 + static_cast<int64_t>(row) * D + c));
-          const float sc =
-              __ldg(comp_scales_fp32 + static_cast<int64_t>(row) * 8 + (c >> 6));
-          dst[u] = dequant_i8x8_to_h2x4(raw8, sc);
+          dst[u] = mla_load_latent8<PackedFp4>(comp_cache_i8, comp_scales_fp32, row, c);
         }
       } else {
         dst[u] = make_uint4(0u, 0u, 0u, 0u);
@@ -556,14 +552,13 @@ OnecatStatus launch_mla_dcp_fused64_local(
     const OnecatMlaDcpInt8AttnDesc* desc, int target_dev, int32_t dcp_size,
     int32_t dcp_mask, int32_t dcp_shift, cudaStream_t cu_stream) {
   static std::atomic<uint32_t> smem_mask_f64{0u};
+  static std::atomic<uint32_t> smem_mask_f64_fp4{0u};
   const uint32_t dev_bit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<false, false>,
-                      smem_mask_f64, dev_bit, kDynSmem64);
   const MlaP2pPeers4 empty_peers{};
-  mla_dcp_int8_fused64_hmma_kernel<false, false>
-      <<<static_cast<unsigned int>(desc->num_tokens), 512, kDynSmem64,
-         cu_stream>>>(
+  const auto launch = [&](auto fn, std::atomic<uint32_t>& smem_mask) {
+    mla_ensure_max_smem(fn, smem_mask, dev_bit, kDynSmem64);
+    fn<<<static_cast<unsigned int>(desc->num_tokens), 512, kDynSmem64, cu_stream>>>(
           static_cast<const __half*>(desc->q_fp16), empty_peers,
           static_cast<const __half*>(desc->win_ring_fp16),
           static_cast<const __half*>(desc->kv_normed_fp16),
@@ -577,6 +572,11 @@ OnecatStatus launch_mla_dcp_fused64_local(
           dcp_size, dcp_mask, dcp_shift, desc->dcp_rank,
           desc->virtual_dummy_block, desc->phys_dummy_block,
           desc->softmax_scale, 1);
+  };
+  if (desc->kv_format == ONECAT_MLA_KV_FP4_E4M3_G16)
+    launch(mla_dcp_int8_fused64_hmma_kernel<false, false, true>, smem_mask_f64_fp4);
+  else
+    launch(mla_dcp_int8_fused64_hmma_kernel<false, false>, smem_mask_f64);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_dcp_int8(fused64)");
 }
@@ -602,18 +602,31 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
   }
   static std::atomic<uint32_t> smem_mask_p2p{0u};
   static std::atomic<uint32_t> smem_mask_p2p_sk{0u};
+  static std::atomic<uint32_t> smem_mask_p2p_fp4{0u};
+  static std::atomic<uint32_t> smem_mask_p2p_sk_fp4{0u};
   const uint32_t dev_bit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
+  const bool fp4 = desc->kv_format == ONECAT_MLA_KV_FP4_E4M3_G16;
+  const auto ensure_smem = [&] {
+    if (fp4) {
+      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, true>, smem_mask_p2p_fp4,
+                          dev_bit, kDynSmem64);
+      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, true>, smem_mask_p2p_sk_fp4,
+                          dev_bit, kDynSmem64);
+    } else {
+      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false>, smem_mask_p2p, dev_bit,
+                          kDynSmem64);
+      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>, smem_mask_p2p_sk, dev_bit,
+                          kDynSmem64);
+    }
+  };
 
   // num_tokens == 0 with (comm, q_fp16, out_local_fp16): pre-register & pin
   // peer pointers + preload SMEM attrs so CUDA Graph capture has ZERO CPU sync!
   if (desc->num_tokens <= 0) {
     if (comm != nullptr && desc->q_fp16 != nullptr &&
         desc->out_local_fp16 != nullptr) {
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false>,
-                          smem_mask_p2p, dev_bit, kDynSmem64);
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>,
-                          smem_mask_p2p_sk, dev_bit, kDynSmem64);
+      ensure_smem();
       onecat::mla_detail::preload_mla_dcp_hmma_p2p_smem(target_dev);
       const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
       void* o_arr[onecat::comm::kMaxP2PRanks] = {};
@@ -636,7 +649,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
       desc->local_q_heads != 16 || desc->head_dim != 512 ||
       desc->dcp_size != 4 || desc->dcp_rank < 0 || desc->dcp_rank >= 4 ||
       desc->block_size <= 0 || desc->window_size <= 0 ||
-      desc->win_ring_len <= 0 ||
+      desc->win_ring_len <= 0 || !mla_latent_format_ok(desc->kv_format) ||
       (desc->ratio != 0 && desc->ratio != 1 && desc->ratio != 2) ||
       (desc->ratio > 0 &&
        (!desc->block_table || desc->max_blocks_per_seq <= 0))) {
@@ -652,10 +665,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
        cap_st != cudaStreamCaptureStatusNone);
 
   // Set SMEM attributes BEFORE any cross-GPU barrier (no-op if pre-registered).
-  mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false>,
-                      smem_mask_p2p, dev_bit, kDynSmem64);
-  mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>,
-                      smem_mask_p2p_sk, dev_bit, kDynSmem64);
+  ensure_smem();
 
   const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
   void* o_arr[onecat::comm::kMaxP2PRanks] = {};
@@ -733,8 +743,8 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
     auto* split_o = reinterpret_cast<__half*>(ws + lse_bytes);
     const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                     static_cast<unsigned int>(num_splits));
-    mla_dcp_int8_fused64_hmma_kernel<true, true>
-        <<<grid, 512, kDynSmem64, cu_stream>>>(
+    const auto launch = [&](auto fn) {
+      fn<<<grid, 512, kDynSmem64, cu_stream>>>(
             nullptr, peers, static_cast<const __half*>(desc->win_ring_fp16),
             static_cast<const __half*>(desc->kv_normed_fp16),
             static_cast<const int8_t*>(desc->comp_cache_i8),
@@ -746,6 +756,9 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
             desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
             desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
             desc->softmax_scale, num_splits);
+    };
+    if (fp4) launch(mla_dcp_int8_fused64_hmma_kernel<true, true, true>);
+    else launch(mla_dcp_int8_fused64_hmma_kernel<true, true>);
     st = onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_dcp_int8_p2p(splitk)");
     if (st != ONECAT_OK) return st;
@@ -757,9 +770,8 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
                                     "onecat_attn_mla_dcp_int8_p2p(reduce)");
     if (st != ONECAT_OK) return st;
   } else {
-    mla_dcp_int8_fused64_hmma_kernel<true, false>
-        <<<static_cast<unsigned int>(desc->num_tokens), 512, kDynSmem64,
-           cu_stream>>>(
+    const auto launch = [&](auto fn) {
+      fn<<<static_cast<unsigned int>(desc->num_tokens), 512, kDynSmem64, cu_stream>>>(
             nullptr, peers, static_cast<const __half*>(desc->win_ring_fp16),
             static_cast<const __half*>(desc->kv_normed_fp16),
             static_cast<const int8_t*>(desc->comp_cache_i8),
@@ -771,6 +783,9 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
             desc->window_size, desc->win_ring_len, desc->topk, 4, 3, 2,
             desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
             desc->softmax_scale, 1);
+    };
+    if (fp4) launch(mla_dcp_int8_fused64_hmma_kernel<true, false, true>);
+    else launch(mla_dcp_int8_fused64_hmma_kernel<true, false>);
     st = onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_dcp_int8_p2p");
     if (st != ONECAT_OK) return st;

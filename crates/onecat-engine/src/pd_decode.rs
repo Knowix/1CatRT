@@ -15,7 +15,7 @@ use crate::engine::types::ControlCmd;
 use crate::pd_disagg::{PdClientConfig, PdOrchestrator};
 use crate::pd_wire::{
     PdControlCmd, PdHandshakeRequest, PdPrefillRequest, PdReleaseRequest, PdSamplingWire,
-    PdSendRequest, PdVisionImageWire, current_preferred_prefill_peer,
+    PdSendRequest, PdVisionImageWire, check_peer_kv_format, current_preferred_prefill_peer,
 };
 use crate::request::{
     CancellationToken, FinishReason, GenerateRequest, TokenLogprobInfo, TokenOutput,
@@ -149,6 +149,7 @@ impl PdOrchestrator {
             tp_size: self.tp_size,
             dcp_size: self.dcp_size,
             block_size: self.block_size,
+            kv_format: self.kv_format.to_string(),
             model_name: self.model_name.clone(),
             stage_nccl_uids: stage_uids_wire,
         };
@@ -162,6 +163,8 @@ impl PdOrchestrator {
         local_res
             .context("PD Decode connect_peer task panicked")?
             .with_context(|| format!("PD Decode IB connect_peer to {peer_url} failed"))?;
+        // A prefill node that predates the field accepts any request: its answer is checked here.
+        check_peer_kv_format(self.kv_format, &remote_resp.kv_format)?;
         *peer.connected_prefill_instance_id.write() = Some(remote_resp.prefill_instance_id);
         Ok(peer.peer_id)
     }

@@ -22,6 +22,7 @@ use super::engram_full::alloc_engram_full;
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::engram_late::EngramLateRank;
 use super::exl3_dense::for_each_exl3_dense_fp16;
+use super::kv_fp4_store::PoolCapacity;
 use super::localidx::LocalIdx;
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
@@ -380,6 +381,11 @@ impl DeepseekV41Rank {
         let (window_rope_cache, compressed_rope_cache) =
             super::rope_host::build_rope_tables(sess, rank, max_rope_pos, stream)?;
 
+        let has_indexer = layers.iter().any(|l| l.indexer.is_some());
+        let idx_heads = has_indexer.then_some(local_idx_heads as usize * dcp_size);
+        let kv_emul = super::kv_fp4_emul::KvEmul::from_env(rank)?;
+        let kv_fmt = plan.dsv41_kv; // issue #89 (kv_fp4_store.rs)
+        let kv_emul = super::kv_fp4_store::init(rank, kv_fmt, kv_emul, (local_q_heads, idx_heads))?;
         // Allocate scratch buffers BEFORE KV caches so we can size KV caches to actual free VRAM!
         let d_hidden_fp32 =
             sess.alloc_buffer(max_step_tokens * (hc_count as usize) * (hidden_size as usize) * 4)?;
@@ -759,6 +765,7 @@ impl DeepseekV41Rank {
             dcp_size,
             pp_size,
             max_blocks_per_seq_cap,
+            kv_fmt,
             stream,
         )?;
         let (lb_b, cnt_b) = (d_idx_owned_lb.len(), d_idx_owned_counts.len());
@@ -771,6 +778,7 @@ impl DeepseekV41Rank {
             dcp_rank,
             lb_b,
             cnt_b,
+            kv_fmt,
             stream,
         )?;
         let mut localcopy = super::localcopy::LocalCopy::init(
@@ -793,10 +801,13 @@ impl DeepseekV41Rank {
             std::env::var("ONECAT_DSV41_PREFIX_SNAPSHOTS").map_or(true, |v| v.trim() != "0");
         // DSpark reserve active: prefix slots leave one full context of KV, rings pooled (win_rings.rs).
         let ring_pooled = drafter_reserve.total() > 0;
-        let bytes_per_phys_block = kv_bytes_per_phys_block(&comp_cache_ratios, block_size as usize);
-        let kv_floor = kv_floor_for(ring_pooled || nodcp, plan, dcp_size, bytes_per_phys_block);
-        let num_prefix_slots = prefix_snapshots_on as usize
-            * resolve_dsv41_prefix_snapshot_slots(
+        let block_bytes = |f| kv_bytes_per_phys_block(&comp_cache_ratios, block_size as usize, f);
+        let bytes_per_phys_block = block_bytes(kv_fmt);
+        let kv_gate = ring_pooled || nodcp || kv_fmt.is_packed();
+        let floor_of = |f| kv_floor_for(kv_gate, plan, dcp_size, block_bytes(f));
+        let kv_floor = floor_of(kv_fmt);
+        let slots_with_floor = |kv_floor| {
+            resolve_dsv41_prefix_snapshot_slots(
                 plan.enable_prefix_cache && plan.scheduler.pd_role != onecat_plan::PdRole::Decode,
                 pre_ring_info.free_vram_bytes,
                 headroom_bytes + kv_floor,
@@ -804,7 +815,10 @@ impl DeepseekV41Rank {
                 layers.len(),
                 num_c2_states,
                 plan.scheduler.prefix_state_vram_ratio,
-            );
+            )
+        };
+        let num_prefix_slots = prefix_snapshots_on as usize
+            * super::kv_fp4_store::prefix_slots(kv_fmt, floor_of, slots_with_floor);
         let total_state_slots = active_state_slots + num_prefix_slots;
         let mut c2_partial_states = Vec::with_capacity(num_c2_states);
         for _ in 0..num_c2_states {
@@ -848,6 +862,9 @@ impl DeepseekV41Rank {
             usable_kv_blocks as i32,
         )?;
         super::nodcp::check_pool(rank, nodcp, usable_kv_blocks, block_size, plan.max_context)?;
+        let (bs, ctx) = (block_size as usize, plan.max_context);
+        let pool = PoolCapacity::new(bytes_per_phys_block, bs, dcp_size, usable_kv_blocks, ctx);
+        super::kv_fp4_store::check_pool(rank, kv_fmt, pool, ctx, max_batch)?;
         onecat_plan::VramBudget::require_blocks(usable_kv_blocks + 1, 16)?;
         let dummy_kv_block = usable_kv_blocks as i32;
         localcopy.finish_init(
@@ -901,6 +918,7 @@ impl DeepseekV41Rank {
             &comp_cache_ratios,
             block_size as usize,
             phys_usable_blocks,
+            kv_fmt,
             stream,
         )?;
         let super::spec_lend_vmm::KvTensors {
@@ -1045,7 +1063,8 @@ impl DeepseekV41Rank {
             h_kv_copy_src,
             h_kv_copy_dst,
             verify_save_c2: false,
-            kv_emul: super::kv_fp4_emul::KvEmul::from_env(rank)?,
+            kv_emul,
+            kv_fmt,
             dspark: None,
             spec,
             d_hidden_fp32,

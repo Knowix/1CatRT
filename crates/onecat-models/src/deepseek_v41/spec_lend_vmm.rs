@@ -19,6 +19,7 @@ use anyhow::{Result, bail, ensure};
 use onecat_ops::{
     DeviceBuffer, OnecatStream, PinnedBuf, Session, SubAlloc, VmmChunk, VmmRange, vmm_granularity,
 };
+use onecat_plan::Dsv41KvFormat;
 use tracing::{info, warn};
 
 use super::dspark_reserve::DsparkReserve;
@@ -39,14 +40,9 @@ pub(super) struct KvTensors {
     pub k_idx_scales: Vec<DeviceBuffer>,
 }
 
-/// Bytes per block of the four tensors of one KV source (`comp_bs` rows of 512 + 8x4 + 128 + 2x4 bytes).
-fn source_block_bytes(comp_bs: usize) -> [usize; 4] {
-    [
-        comp_bs * 512,
-        comp_bs * 8 * 4,
-        comp_bs * 128,
-        comp_bs * 2 * 4,
-    ]
+/// Bytes per block of the four tensors of one KV source (`comp_bs` rows each).
+fn source_block_bytes(comp_bs: usize, fmt: Dsv41KvFormat) -> [usize; 4] {
+    fmt.row_bytes().map(|row| comp_bs * row)
 }
 
 /// The switch for this load (`None` = off; refused without dspark + `SPEC_SOLO=lean`, with DCP or stages).
@@ -109,6 +105,7 @@ pub(super) fn alloc_kv(
     comp_cache_ratios: &[i32],
     block_size: usize,
     pool_blocks: usize,
+    fmt: Dsv41KvFormat,
     stream: OnecatStream,
 ) -> Result<(KvTensors, Option<LendState>)> {
     let total_phys_blocks = pool_blocks + 1;
@@ -122,14 +119,12 @@ pub(super) fn alloc_kv(
     let Some(mode) = lend else {
         for &r in comp_cache_ratios {
             let comp_bs = block_size / (r.max(1) as usize);
-            kv.comp_kv_i8
-                .push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 512, stream)?);
-            kv.comp_kv_scales
-                .push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 8 * 4, stream)?);
-            kv.k_idx_i8
-                .push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 128, stream)?);
-            kv.k_idx_scales
-                .push(sess.alloc_zeroed(total_phys_blocks * comp_bs * 2 * 4, stream)?);
+            let [kv_b, kvs_b, ik_b, iks_b] =
+                source_block_bytes(comp_bs, fmt).map(|b| total_phys_blocks * b);
+            kv.comp_kv_i8.push(sess.alloc_zeroed(kv_b, stream)?);
+            kv.comp_kv_scales.push(sess.alloc_zeroed(kvs_b, stream)?);
+            kv.k_idx_i8.push(sess.alloc_zeroed(ik_b, stream)?);
+            kv.k_idx_scales.push(sess.alloc_zeroed(iks_b, stream)?);
         }
         return Ok((kv, None));
     };
@@ -137,7 +132,7 @@ pub(super) fn alloc_kv(
     let gran = vmm_granularity(dev)?;
     let sizes: Vec<usize> = comp_cache_ratios
         .iter()
-        .flat_map(|&r| source_block_bytes(block_size / (r.max(1) as usize)))
+        .flat_map(|&r| source_block_bytes(block_size / (r.max(1) as usize), fmt))
         .collect();
     let plan = LendPlan::new(&sizes, pool_blocks, gran, usize::try_from(need_bytes)?)?;
     let region = VmmRange::reserve(dev, plan.region_bytes)?;

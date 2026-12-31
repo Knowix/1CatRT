@@ -335,6 +335,7 @@ impl DeepseekV41Rank {
                 },
                 num_seqs,
                 num_rows: rows as i32,
+                kv_format: self.kv_fmt.key_kernel_format(),
                 idx_heads: total_idx_heads,
                 page_size_comp,
                 max_blocks_per_seq,
@@ -656,6 +657,7 @@ impl DeepseekV41Rank {
                             virtual_dummy_block: self.dummy_kv_block,
                             phys_dummy_block: self.phys_dummy_kv_block,
                             softmax_scale,
+                            kv_format: self.kv_fmt.latent_kernel_format(),
                         },
                         stream,
                     )?;
@@ -770,6 +772,7 @@ impl DeepseekV41Rank {
                     virtual_dummy_block: self.dummy_kv_block,
                     phys_dummy_block: phys_dummy,
                     softmax_scale,
+                    kv_format: self.kv_fmt.latent_kernel_format(),
                 },
                 stream,
             )?;

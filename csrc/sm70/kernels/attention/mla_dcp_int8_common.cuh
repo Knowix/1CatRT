@@ -6,6 +6,7 @@
 
 #include "comm/comm_internal.hpp"
 #include "mla_common.cuh"
+#include "mla_kv_fp4_load.cuh"
 
 namespace onecat::mla_detail {
 
@@ -22,24 +23,6 @@ static __device__ __forceinline__ int32_t mla_dcp_filter_block(
   if (vb == virtual_dummy_block) return phys_dummy_block;
   if (dcp_mask == 0) return vb;
   return ((vb & dcp_mask) == dcp_rank) ? (vb >> dcp_shift) : -1;
-}
-
-static __device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8,
-                                                             float sc) {
-  const int32_t w0 = static_cast<int32_t>(raw8.x),
-                w1 = static_cast<int32_t>(raw8.y);
-  const half2 h0 = __floats2half2_rn(float(int8_t(w0 & 0xFF)) * sc,
-                                     float(int8_t((w0 >> 8) & 0xFF)) * sc);
-  const half2 h1 = __floats2half2_rn(float(int8_t((w0 >> 16) & 0xFF)) * sc,
-                                     float(int8_t((w0 >> 24) & 0xFF)) * sc);
-  const half2 h2 = __floats2half2_rn(float(int8_t(w1 & 0xFF)) * sc,
-                                     float(int8_t((w1 >> 8) & 0xFF)) * sc);
-  const half2 h3 = __floats2half2_rn(float(int8_t((w1 >> 16) & 0xFF)) * sc,
-                                     float(int8_t((w1 >> 24) & 0xFF)) * sc);
-  return make_uint4(*reinterpret_cast<const uint32_t*>(&h0),
-                    *reinterpret_cast<const uint32_t*>(&h1),
-                    *reinterpret_cast<const uint32_t*>(&h2),
-                    *reinterpret_cast<const uint32_t*>(&h3));
 }
 
 static __device__ __forceinline__ void mla_dcp_compact_keys(
@@ -173,6 +156,15 @@ static inline void mla_ensure_max_smem(KernelFn fn, std::atomic<uint32_t>& mask,
                          cudaSharedmemCarveoutMaxShared);
     if (bit != 0u) mask.fetch_or(bit, std::memory_order_relaxed);
   }
+}
+
+/// 4-bit write (desc->kv_format != 0); the caller has checked the arguments and holds the device.
+OnecatStatus launch_mla_paged_latent_write_fp4(const OnecatPagedLatentInt8WriteDesc* desc,
+                                               int32_t dcp_size, cudaStream_t cu_stream);
+
+/// Formats the attention kernels read as compressed latent rows.
+static inline bool mla_latent_format_ok(int32_t kv_format) {
+  return kv_format == ONECAT_MLA_KV_INT8_G64 || kv_format == ONECAT_MLA_KV_FP4_E4M3_G16;
 }
 
 OnecatStatus launch_mla_dcp_fused64_local(

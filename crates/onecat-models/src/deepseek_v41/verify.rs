@@ -384,16 +384,17 @@ impl DeepseekV41Rank {
                             stream,
                         )
                     };
-                    copy_buf(DeviceMutPtr::from_buf(&self.comp_kv_i8[i]), comp_bs * 512)?;
-                    copy_buf(
-                        DeviceMutPtr::from_buf(&self.comp_kv_scales[i]),
-                        comp_bs * 8 * 4,
-                    )?;
-                    copy_buf(DeviceMutPtr::from_buf(&self.k_idx_i8[i]), comp_bs * 128)?;
-                    copy_buf(
-                        DeviceMutPtr::from_buf(&self.k_idx_scales[i]),
-                        comp_bs * 2 * 4,
-                    )?;
+                    for (buf, row) in [
+                        &self.comp_kv_i8[i],
+                        &self.comp_kv_scales[i],
+                        &self.k_idx_i8[i],
+                        &self.k_idx_scales[i],
+                    ]
+                    .into_iter()
+                    .zip(self.kv_fmt.row_bytes())
+                    {
+                        copy_buf(DeviceMutPtr::from_buf(buf), comp_bs * row as i32)?;
+                    }
                 }
                 off += chunk;
             }
@@ -410,10 +411,8 @@ impl DeepseekV41Rank {
                 let dst_pb = (dvb as usize) / dcp;
                 for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
                     let comp_bs = (self.block_size / ratio.max(1)) as usize;
-                    let b_kv = comp_bs * 512;
-                    let b_kvs = comp_bs * 8 * 4;
-                    let b_ik = comp_bs * 128;
-                    let b_iks = comp_bs * 2 * 4;
+                    let [b_kv, b_kvs, b_ik, b_iks] =
+                        self.kv_fmt.row_bytes().map(|row| comp_bs * row);
                     let total_b = b_kv + b_kvs + b_ik + b_iks;
                     if self.dcp_rank == src_rank {
                         let mut o = 0usize;

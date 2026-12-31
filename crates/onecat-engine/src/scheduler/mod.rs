@@ -1424,6 +1424,9 @@ mod prefill_order_tests;
 mod spec_solo_tests;
 
 #[cfg(test)]
+#[path = "kv_slots_tests.rs"]
+mod kv_slots_tests;
+#[cfg(test)]
 #[path = "spec_multi_tests.rs"]
 mod spec_multi_tests;
 

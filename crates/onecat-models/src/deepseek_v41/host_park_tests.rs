@@ -8,6 +8,20 @@ use super::*;
 /// Compressed caches of the 40-layer model: KV sources 2, 8, 14 (ratio 2) and 20 (ratio 1).
 const RATIOS: [i32; 4] = [2, 2, 2, 1];
 const LAYERS: usize = 40;
+/// INT8, packed latent, packed index key, both packed.
+const FMTS: [Dsv41KvFormat; 4] = [
+    Dsv41KvFormat::INT8,
+    fmt(true, false),
+    fmt(false, true),
+    fmt(true, true),
+];
+
+const fn fmt(latent_fp4: bool, key_fp4: bool) -> Dsv41KvFormat {
+    Dsv41KvFormat {
+        latent_fp4,
+        key_fp4,
+    }
+}
 
 struct Rng(u64);
 impl Rng {
@@ -59,13 +73,15 @@ fn assert_packed(segments: &[Segment]) {
 #[test]
 fn sizes_match_the_load_log() {
     // `bytes_per_phys_block=27200` (sf9-r2 load log); 40 rings + 3 compressor states per snapshot.
-    let kv = block_segments(&RATIOS, 16, 3);
-    assert_packed(&kv);
-    assert_eq!(total_bytes(&kv), 27_200);
-    assert_eq!(
-        total_bytes(&kv),
-        super::super::win_rings::kv_bytes_per_phys_block(&RATIOS, 16)
-    );
+    for (fmt, bytes) in FMTS.into_iter().zip([27_200, 16_960, 24_480, 14_240]) {
+        let kv = block_segments(&RATIOS, 16, fmt, 3);
+        assert_packed(&kv);
+        assert_eq!(total_bytes(&kv), bytes);
+        assert_eq!(
+            total_bytes(&kv),
+            super::super::win_rings::kv_bytes_per_phys_block(&RATIOS, 16, fmt)
+        );
+    }
     let st = state_segments(LAYERS, 3, 1);
     assert_packed(&st);
     assert_eq!(total_bytes(&st), 40 * 147_456 + 3 * 4_096);
@@ -74,10 +90,10 @@ fn sizes_match_the_load_log() {
 #[test]
 fn device_ranges_tile_each_buffer_in_block_and_slot_order() {
     // KV row `block * 16 + i` lives at compressed row `(block * 16 + i) / ratio`: no gap, no overlap.
-    for n in 0..5 {
-        for (a, b) in block_segments(&RATIOS, 16, n)
+    for (fmt, n) in FMTS.into_iter().flat_map(|f| (0..5).map(move |n| (f, n))) {
+        for (a, b) in block_segments(&RATIOS, 16, fmt, n)
             .iter()
-            .zip(block_segments(&RATIOS, 16, n + 1))
+            .zip(block_segments(&RATIOS, 16, fmt, n + 1))
             .chain(
                 state_segments(LAYERS, 3, n)
                     .iter()
@@ -95,7 +111,7 @@ fn device_ranges_tile_each_buffer_in_block_and_slot_order() {
 fn a_conversation_restored_into_other_blocks_is_byte_identical() {
     const POOL: usize = 48;
     const N: usize = 11;
-    for dcp in [1usize, 4] {
+    for (fmt, dcp) in FMTS.into_iter().flat_map(|f| [(f, 1usize), (f, 4)]) {
         let mut rng = Rng(0x9E37_79B9 + dcp as u64);
         let src = rng.pick(N, POOL);
         // Restores keep the shard of a block (`alloc_block_for_dcp_shard`).
@@ -110,15 +126,15 @@ fn a_conversation_restored_into_other_blocks_is_byte_identical() {
         assert_ne!(src, dst);
         let mut owners = [0; N];
         for rank in 0..dcp {
-            let mut dev: Vec<Vec<u8>> = block_segments(&RATIOS, 16, 0)
+            let mut dev: Vec<Vec<u8>> = block_segments(&RATIOS, 16, fmt, 0)
                 .iter()
                 .map(|s| rng.fill(s.bytes * POOL / dcp))
                 .collect();
             let before = dev.clone();
-            let mut host = vec![vec![0u8; 27_200]; N];
+            let mut host = vec![vec![0u8; 40 * fmt.comp_row_bytes()]; N];
             for (i, &vb) in src.iter().enumerate() {
                 if let Some(p) = owned_block(vb, dcp, rank) {
-                    to_host(&dev, &mut host[i], &block_segments(&RATIOS, 16, p));
+                    to_host(&dev, &mut host[i], &block_segments(&RATIOS, 16, fmt, p));
                     owners[i] += 1;
                 }
             }
@@ -129,17 +145,17 @@ fn a_conversation_restored_into_other_blocks_is_byte_identical() {
             let noise = dev.clone();
             for (i, &vb) in dst.iter().enumerate() {
                 if let Some(p) = owned_block(vb, dcp, rank) {
-                    from_host(&mut dev, &host[i], &block_segments(&RATIOS, 16, p));
+                    from_host(&mut dev, &host[i], &block_segments(&RATIOS, 16, fmt, p));
                 }
             }
             for phys in 0..POOL / dcp {
                 let vb = phys * dcp + rank;
-                let now = block_segments(&RATIOS, 16, phys);
+                let now = block_segments(&RATIOS, 16, fmt, phys);
                 let (want, at) = match dst.iter().position(|&d| d == vb) {
                     Some(i) => (&before, src[i] / dcp),
                     None => (&noise, phys),
                 };
-                for (n, w) in now.iter().zip(block_segments(&RATIOS, 16, at)) {
+                for (n, w) in now.iter().zip(block_segments(&RATIOS, 16, fmt, at)) {
                     assert_eq!(
                         dev[n.buf][n.device_off..n.device_off + n.bytes],
                         want[w.buf][w.device_off..w.device_off + w.bytes],

@@ -228,6 +228,26 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_kv_quant_emul.cu")
   target_link_libraries(test_kv_quant_emul PRIVATE 1cat_sm70 CUDA::cudart pthread m)
 endif()
 
+# Packed 4-bit compressed KV (ONECAT_DSV41_KV_FP4). test_kv_fp4_codec: host codec test, a CTest that needs no GPU.
+# bench_kv_fp4_layouts: host layout comparison. Neither links the kernel library or CUDA.
+foreach(kv_fp4_host_prog test_kv_fp4_codec bench_kv_fp4_layouts)
+  add_executable(${kv_fp4_host_prog} "${CMAKE_CURRENT_SOURCE_DIR}/tests/${kv_fp4_host_prog}.cpp")
+  target_include_directories(${kv_fp4_host_prog} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(${kv_fp4_host_prog} PRIVATE -O2 -Wall -Wextra)
+endforeach()
+add_test(NAME test_kv_fp4_codec COMMAND test_kv_fp4_codec)
+
+# Manual single-GPU bit test of the 4-bit write, attention and index kernels (not a CTest: needs a V100).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_kv_fp4.cu")
+  add_executable(test_mla_kv_fp4 "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_kv_fp4.cu")
+  target_include_directories(test_mla_kv_fp4 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(test_mla_kv_fp4 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(test_mla_kv_fp4 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(test_mla_kv_fp4 PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
 # Manual programs of ONECAT_DSV41_ROW_OWNED (not CTests: GPU, lab lock + pre-flight). test_row_owned_bits: one GPU,
 # mHC update of all rows against four calls of 128 packed rows. bench_row_owned, test_row_owned_chain: four GPUs over host memory,
 # the transports alone and between the flat collectives.

@@ -10276,6 +10276,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatPagedLatentInt8WriteDesc, phys_dummy_block),
     ),
     (
+        "OnecatPagedLatentInt8WriteDesc",
+        Some("kv_format"),
+        offset_of!(ffi::OnecatPagedLatentInt8WriteDesc, kv_format),
+    ),
+    (
         "OnecatMlaIndexInt8Desc",
         None,
         size_of::<ffi::OnecatMlaIndexInt8Desc>(),
@@ -10414,6 +10419,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMlaIndexInt8Desc",
         Some("q_is_ag_layout"),
         offset_of!(ffi::OnecatMlaIndexInt8Desc, q_is_ag_layout),
+    ),
+    (
+        "OnecatMlaIndexInt8Desc",
+        Some("kv_format"),
+        offset_of!(ffi::OnecatMlaIndexInt8Desc, kv_format),
     ),
     (
         "OnecatMlaTopkLocalDesc",
@@ -10699,6 +10709,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         "OnecatMlaDcpInt8AttnDesc",
         Some("softmax_scale"),
         offset_of!(ffi::OnecatMlaDcpInt8AttnDesc, softmax_scale),
+    ),
+    (
+        "OnecatMlaDcpInt8AttnDesc",
+        Some("kv_format"),
+        offset_of!(ffi::OnecatMlaDcpInt8AttnDesc, kv_format),
     ),
     (
         "OnecatMlaDcpCombineDesc",

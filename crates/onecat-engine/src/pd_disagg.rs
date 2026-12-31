@@ -16,7 +16,8 @@ use crate::engine::types::{ControlCmd, SharedState};
 use crate::pd_wire::{
     PdControlCmd, PdHandshakeRequest, PdHandshakeResponse, PdLogprobWire, PdPrefillRequest,
     PdPrefillResponse, PdPrefillTransport, PdReleaseRequest, PdSendRequest, PdSendResponse,
-    PdStatusSnapshot, StaticFirstTokenMask, generate_instance_id, parse_stage_nccl_uids,
+    PdStatusSnapshot, StaticFirstTokenMask, check_peer_kv_format, generate_instance_id,
+    parse_stage_nccl_uids,
 };
 use crate::pp_worker::PdClusterTransport;
 use crate::request::{CancellationToken, GenerateRequest, TokenMaskProvider};
@@ -57,6 +58,8 @@ pub struct PdOrchestrator {
     pub(crate) tp_size: usize,
     pub(crate) dcp_size: usize,
     pub(crate) block_size: usize,
+    /// `Dsv41KvFormat::as_str`: both nodes must store KV blocks in the same format.
+    pub(crate) kv_format: &'static str,
     pub(crate) max_context: usize,
     pub(crate) total_kv_blocks: usize,
     pub(crate) vocab_size: usize,
@@ -82,6 +85,7 @@ impl PdOrchestrator {
         tp_size: usize,
         dcp_size: usize,
         block_size: usize,
+        kv_format: &'static str,
         max_context: usize,
         total_kv_blocks: usize,
         vocab_size: usize,
@@ -98,6 +102,7 @@ impl PdOrchestrator {
             tp_size: tp_size.max(1),
             dcp_size: dcp_size.max(1),
             block_size: block_size.max(1),
+            kv_format,
             max_context,
             total_kv_blocks,
             vocab_size,
@@ -271,6 +276,7 @@ impl PdOrchestrator {
                 self.block_size
             );
         }
+        check_peer_kv_format(self.kv_format, &req.kv_format)?;
         let stage_uids = parse_stage_nccl_uids(&req.stage_nccl_uids, self.pp_size, self.tp_size)?;
         let peer_id = req.decode_instance_id;
         let has_dspark = tr.has_dspark();
@@ -292,6 +298,7 @@ impl PdOrchestrator {
             tp_size: self.tp_size,
             dcp_size: self.dcp_size,
             block_size: self.block_size,
+            kv_format: self.kv_format.to_string(),
             has_dspark,
         })
     }

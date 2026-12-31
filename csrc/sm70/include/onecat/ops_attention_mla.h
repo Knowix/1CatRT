@@ -70,6 +70,16 @@ OnecatStatus onecat_dsv41_kv_quant_emul_fp16(const OnecatKvQuantEmulDesc* desc,
 
 // ---- Per-64-Group Symmetric INT8 Paged Latent Write & Byte Block Copy ----
 
+// Storage format of the compressed latent and index-key rows. 0 is today's INT8 store. The 4-bit formats
+// keep the same two arrays with other row sizes: codes, low nibble = even element, then one scale
+// byte per group. The cache and scale pointers of the descriptors below then address
+// packed bytes, whatever their C type says.
+typedef enum OnecatMlaKvFormat {
+  ONECAT_MLA_KV_INT8_G64 = 0,       // dim B + dim/64 FP32 scales
+  ONECAT_MLA_KV_FP4_E4M3_G16 = 1,   // latent, dim 512: 256 B E2M1 + 32 B E4M3 scales
+  ONECAT_MLA_KV_FP4_E8M0_G32 = 2    // index key, dim 128: 64 B E2M1 + 4 B E8M0 scales
+} OnecatMlaKvFormat;
+
 typedef struct OnecatPagedLatentInt8WriteDesc {
   const void* src_fp16;            // [num_tokens, dim] FP16
   void* kv_cache_i8;               // [phys_blocks, comp_bs, dim] INT8
@@ -86,6 +96,7 @@ typedef struct OnecatPagedLatentInt8WriteDesc {
   int32_t dcp_rank;                // [0, dcp_size)
   int32_t virtual_dummy_block;
   int32_t phys_dummy_block;
+  int32_t kv_format;               // OnecatMlaKvFormat
 } OnecatPagedLatentInt8WriteDesc;
 
 OnecatStatus onecat_attn_paged_latent_write_int8(
@@ -145,6 +156,7 @@ typedef struct OnecatMlaIndexInt8Desc {
   int32_t virtual_dummy_block;
   int32_t phys_dummy_block;
   int32_t q_is_ag_layout;          // 0: [num_rows, H, 128]; 1: [dcp_size, num_rows, H/dcp, 128]
+  int32_t kv_format;               // OnecatMlaKvFormat: 0 or ONECAT_MLA_KV_FP4_E8M0_G32 (idx_heads 32)
 } OnecatMlaIndexInt8Desc;
 
 OnecatStatus onecat_attn_mla_index_score_int8_dcp(
@@ -227,6 +239,7 @@ typedef struct OnecatMlaDcpInt8AttnDesc {
   int32_t virtual_dummy_block;
   int32_t phys_dummy_block;
   float softmax_scale;
+  int32_t kv_format;               // OnecatMlaKvFormat: 0 or ONECAT_MLA_KV_FP4_E4M3_G16
 } OnecatMlaDcpInt8AttnDesc;
 
 OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,

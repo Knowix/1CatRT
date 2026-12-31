@@ -16,6 +16,8 @@
 
 use std::collections::HashSet;
 
+use onecat_plan::Dsv41KvFormat;
+
 /// `ONECAT_PREFILL_LOCALKV` switch (default off).
 pub(super) const LOCALKV_ENV: &str = "ONECAT_PREFILL_LOCALKV";
 /// `ONECAT_PREFILL_LOCALKV_MIB` shadow buffer size per rank (default 102 MiB).
@@ -28,14 +30,15 @@ pub(super) const LOCALKV_GROUP_ENV: &str = "ONECAT_PREFILL_LOCALKV_GROUP";
 pub(super) const LOCALKV_VERIFY_ENV: &str = "ONECAT_DSV41_L3_VERIFY_LAYERS";
 /// Steps with `max_q_len <= 16` write the window ring directly (decode / verify path): never local KV.
 pub(super) const LOCALKV_MIN_Q_LEN: i32 = 17;
-/// INT8 compressed-KV row (512 B) + 8 FP32 group scales, per compressed row.
-pub(super) const COMP_ROW_BYTES: usize = 512 + 8 * 4;
-
 /// Bytes of one shadow block slot across all compressed caches of this rank.
-pub(super) fn shadow_slot_bytes(comp_cache_ratios: &[i32], block_size: i32) -> usize {
+pub(super) fn shadow_slot_bytes(
+    comp_cache_ratios: &[i32],
+    block_size: i32,
+    fmt: Dsv41KvFormat,
+) -> usize {
     comp_cache_ratios
         .iter()
-        .map(|&r| ((block_size / r.max(1)).max(1) as usize) * COMP_ROW_BYTES)
+        .map(|&r| ((block_size / r.max(1)).max(1) as usize) * fmt.latent_row_bytes())
         .sum()
 }
 

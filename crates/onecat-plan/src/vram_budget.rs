@@ -9,6 +9,7 @@ use tracing::info;
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy, probe_onecw_pack};
 use crate::capacity::VramBudget;
 use crate::config::{EngineConfig, KvCodecKind};
+use crate::dsv41_kv_format::KvSplit;
 use crate::lane::PrefillLanePlan;
 use crate::mistral5_config::evaluate_mistral5_single;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
@@ -97,7 +98,7 @@ pub(crate) fn resolve_budget_and_concurrency(
     first_gpu: &DeviceInfo,
     nvlink_full_mesh: bool,
     spec_budget: (SpecAccelPolicy, usize),
-    dcp_size: usize,
+    kv_split: KvSplit,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
 ) -> Result<BudgetResolution> {
@@ -115,7 +116,7 @@ pub(crate) fn resolve_budget_and_concurrency(
             first_gpu,
             nvlink_full_mesh,
             spec_budget,
-            dcp_size,
+            kv_split,
             total_vram_bytes,
             free_vram_bytes,
             pack_probe,
@@ -139,7 +140,7 @@ pub(crate) fn resolve_budget_and_concurrency(
         first_gpu,
         nvlink_full_mesh,
         spec_budget,
-        dcp_size,
+        kv_split,
         total_vram_bytes,
         free_vram_bytes,
         pack_probe,
@@ -175,7 +176,7 @@ pub(crate) fn resolve_budget_and_concurrency(
                 first_gpu,
                 nvlink_full_mesh,
                 spec_budget,
-                dcp_size,
+                kv_split,
                 total_vram_bytes,
                 free_vram_bytes,
                 pack_probe,
@@ -243,7 +244,7 @@ fn evaluate_for_concurrency(
     first_gpu: &DeviceInfo,
     nvlink_full_mesh: bool,
     spec_budget: (SpecAccelPolicy, usize),
-    dcp_size: usize,
+    kv_split: KvSplit,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
     pack_probe: Option<OnecwPackProbe>,
@@ -263,7 +264,7 @@ fn evaluate_for_concurrency(
         first_gpu,
         nvlink_full_mesh,
         spec_budget,
-        dcp_size,
+        kv_split,
         resolved_chunk,
         total_vram_bytes,
         free_vram_bytes,
@@ -277,7 +278,7 @@ fn evaluate_for_concurrency(
             first_gpu,
             nvlink_full_mesh,
             spec_budget,
-            dcp_size,
+            kv_split,
             next_chunk,
             total_vram_bytes,
             free_vram_bytes,
@@ -300,7 +301,7 @@ fn evaluate_single(
     first_gpu: &DeviceInfo,
     nvlink_full_mesh: bool,
     spec_budget: (SpecAccelPolicy, usize),
-    dcp_size: usize,
+    kv_split: KvSplit,
     prefill_chunk: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -313,7 +314,7 @@ fn evaluate_single(
             first_gpu,
             nvlink_full_mesh,
             spec_budget,
-            dcp_size,
+            kv_split.dcp_size,
             prefill_chunk,
             total_vram_bytes,
             free_vram_bytes,
@@ -327,14 +328,15 @@ fn evaluate_single(
             total_vram_bytes,
             free_vram_bytes,
         );
-        let args = (spec_budget.0, spec_budget.1, dcp_size, prefill_chunk);
+        let (dcp, (policy, steps)) = (kv_split.dcp_size, spec_budget);
+        let args = (policy, steps, dcp, prefill_chunk);
         return evaluate_mistral5_single(config, model_cfg, hw, args, pack_probe);
     }
     let vram = compute_generic_vram_budget(
         config,
         model_cfg,
         spec_budget,
-        dcp_size,
+        kv_split,
         prefill_chunk,
         total_vram_bytes,
         free_vram_bytes,
@@ -483,7 +485,7 @@ fn compute_generic_vram_budget(
     config: &EngineConfig,
     model_cfg: &ModelConfig,
     spec_budget: (SpecAccelPolicy, usize),
-    dcp_size: usize,
+    kv_split: KvSplit,
     prefill_chunk: usize,
     total_vram_bytes: u64,
     free_vram_bytes: u64,
@@ -596,7 +598,7 @@ fn compute_generic_vram_budget(
     let local_q = (model_cfg.num_attention_heads / config.tp_size).max(1);
     let dcp_scratch_bytes = estimate_dcp_scratch_bytes(
         config.tp_size,
-        dcp_size,
+        kv_split.dcp_size,
         max_tokens as usize,
         local_q,
         model_cfg.head_dim,
@@ -656,12 +658,10 @@ fn compute_generic_vram_budget(
     } else {
         0
     };
-    let dcp_div = dcp_size.max(1) as u64;
+    let dcp_div = kv_split.dcp_size.max(1) as u64;
     let (eff_kv_bytes, swa_fixed_bytes, kv_block_bytes) =
         if model_cfg.family == ModelFamily::DeepseekV41 {
-            // Per-64-group symmetric INT8 compressed KV (512B + 32B scales = 544B/row) +
-            // INT8 indexer K (128B + 8B scales = 136B/row) = 680B/comp_row, sharded across DCP.
-            // The 128-token FP16 sliding window lives in a fixed ~185 MiB ring (0 bytes/KV-block).
+            // Rows of `Dsv41KvFormat` split by DCP; the FP16 window is a fixed ~185 MiB ring (0 bytes/KV-block).
             // On PP=4 (10,10,10,10), every stage owns 1.0 comp_row/token (2x ratio-2 or 1x ratio-1);
             // single-stage PP=1 owns 2.5 comp_rows/token (3x ratio-2 + 1x ratio-1).
             let comp_rows_per_block = if config.pp_size >= 4 && model_cfg.num_hidden_layers == 40 {
@@ -672,7 +672,7 @@ fn compute_generic_vram_budget(
             (
                 kv_cache_bytes,
                 0u64,
-                (comp_rows_per_block * 680).div_ceil(dcp_div),
+                (comp_rows_per_block * kv_split.dsv41.comp_row_bytes() as u64).div_ceil(dcp_div),
             )
         } else if model_cfg.family == ModelFamily::Inkling2 && local_full_layers > 8 {
             let global_main = (local_full_layers / 6).max(1);

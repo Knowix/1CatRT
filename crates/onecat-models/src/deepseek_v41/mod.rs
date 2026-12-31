@@ -38,6 +38,7 @@ mod forward;
 mod host_park;
 mod init;
 mod kv_fp4_emul;
+mod kv_fp4_store;
 mod layer_probe;
 mod lm_head_main;
 mod localcopy;
@@ -241,9 +242,9 @@ pub struct DeepseekV41Rank {
     window_rope_cache: rope_host::RopeTable, // [max_pos, 64] FP32 (base=10k); VRAM or host (ONECAT_DSV41_ROPE_HOST)
     compressed_rope_cache: rope_host::RopeTable, // [max_pos, 64] FP32 (base=160k YaRN)
     win_ring_caches: WinRings, // per layer: [total_slots, 144, 512] FP16 (win_rings.rs)
-    comp_kv_i8: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 512] INT8
+    comp_kv_i8: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 512] INT8 (row bytes: `kv_fmt`)
     comp_kv_scales: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 8] FP32
-    k_idx_i8: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 128] INT8
+    k_idx_i8: Vec<DeviceBuffer>,   // per KV source/mirror: [phys_blocks, comp_bs, 128] INT8
     k_idx_scales: Vec<DeviceBuffer>, // per KV source/mirror: [phys_blocks, comp_bs, 2] FP32
     comp_cache_ratios: Vec<i32>,
     c2_partial_states: Vec<DeviceBuffer>, // per ratio-2 compressor: [total_slots, 2, 512] FP32
@@ -255,6 +256,7 @@ pub struct DeepseekV41Rank {
     h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     verify_save_c2: bool,
     kv_emul: kv_fp4_emul::KvEmul, // ONECAT_DSV41_KV_FP4_EMUL (T1, default off)
+    kv_fmt: onecat_plan::Dsv41KvFormat, // ONECAT_DSV41_KV_FP4 / _INDEXER (#89, default INT8)
     dspark: Option<DsparkDrafter>,
     /// Single-node speculative decoding (`ONECAT_DSV41_SPEC`, off by default).
     spec: Option<spec::Dsv41Spec>,

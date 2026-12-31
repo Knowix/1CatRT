@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1CatRT optb/w30-multi-draft — drafting while 2 or 3 chats write at once (W30, off by default).
+// 1CatRT optb/w30-multi-draft — drafting while several chats write at once (W30, off by default).
 //
 // `ONECAT_DSV41_SPEC_MULTI` (needs `ONECAT_DSV41_SPEC=dspark`, `ONECAT_DSV41_SPEC_SOLO`, spec graphs and a window
 // `ONECAT_DSV41_SPEC_WINDOW`, whose drafter probabilities it reads):
 //   unset / `0` / `off` / `1`  today's behaviour (W27 solo drafting: rounds only while one chat writes).
-//   `2` / `3`                  up to that many writing chats share one draft round. Every chat in the round verifies
+//   `N` >= 2                   up to N writing chats share one draft round. Every chat in the round verifies
 //                              the same number of drafts `w` (one common width), chosen from all chats' drafter
 //                              probabilities so that the round gives the most expected tokens per ms, with at most
 //                              `MULTI_MAX_ROWS` (8) verify rows in all (the largest size whose sums stay on the audited
-//                              P2P launches). A wider round is never chosen; `w >= 1`.
+//                              P2P launches). A wider round is never chosen; `w >= 1`, so a chat costs at least 2 rows
+//                              and N is at most `MULTI_MAX_WRITERS` = 8 / 2. More writers than N (any MAX_CONC): one
+//                              plain batched step for all of them; no chat waits for a round.
 //   anything else              the load stops.
 //
 // What else changes with MULTI on (nothing of it runs with the switch unset):
@@ -34,8 +36,8 @@ pub const ENV_SPEC_MULTI: &str = "ONECAT_DSV41_SPEC_MULTI";
 
 /// Most verify rows of a shared round: 8 rows keep every sum on audited P2P launches (CONC-CAPS, ROWS5).
 pub const MULTI_MAX_ROWS: usize = crate::SpecSolo::MULTI_MAX_ROWS;
-/// Most chats in a shared round.
-pub const MULTI_MAX_WRITERS: usize = 3;
+/// Most chats in a shared round, from the row budget.
+pub const MULTI_MAX_WRITERS: usize = crate::SpecSolo::MULTI_MAX_WRITERS;
 
 /// The switch: `writers` = 1 is off (solo drafting as W27 built it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,13 +54,18 @@ impl SpecMulti {
     }
 }
 
-/// `1` = off. Anything but off / 1 / 2 / 3 is refused.
+/// `1` = off. Anything but off or a chat count that fits the verify rows is refused.
 pub fn parse_spec_multi(v: Option<&str>) -> Result<usize> {
-    match v.map(str::trim) {
-        None | Some("" | "0" | "off" | "1") => Ok(1),
-        Some("2") => Ok(2),
-        Some("3") => Ok(3),
-        Some(x) => bail!("{ENV_SPEC_MULTI}={x}: expected off, 2 or 3"),
+    let x = match v.map(str::trim) {
+        None | Some("" | "0" | "off" | "1") => return Ok(1),
+        Some(x) => x,
+    };
+    match x.parse::<usize>() {
+        Ok(n) if (2..=MULTI_MAX_WRITERS).contains(&n) => Ok(n),
+        _ => bail!(
+            "{ENV_SPEC_MULTI}={x}: expected off or 2..={MULTI_MAX_WRITERS} (a round verifies at most \
+             {MULTI_MAX_ROWS} rows, 2 or more per chat; more writers than that decode in plain batched steps)"
+        ),
     }
 }
 

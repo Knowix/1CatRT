@@ -31,10 +31,7 @@ use super::localcopy_plan::{
     LOCALCOPY_MIB_ENV, LOCALCOPY_VERIFY_ENV, Planner, Row, fetch_rounds, graph_reserve,
     parse_switch,
 };
-use super::localkv_plan::{COMP_ROW_BYTES, shadow_cap_blocks, shadow_slot_bytes};
-
-const I8_ROW_BYTES: usize = 512;
-const SCALE_ROW_BYTES: usize = COMP_ROW_BYTES - I8_ROW_BYTES;
+use super::localkv_plan::{shadow_cap_blocks, shadow_slot_bytes};
 
 struct Pending {
     fetch: Vec<(i32, i32)>,
@@ -120,17 +117,19 @@ impl LocalCopy {
             "{LOCALCOPY_ENV}=1 needs CUDA graphs: the copies are used by captured decode steps only"
         );
         let mib = env_number(LOCALCOPY_MIB_ENV, LOCALCOPY_DEFAULT_MIB as u64)? as usize;
-        let slot_bytes = shadow_slot_bytes(comp_cache_ratios, plan.block_size as i32);
+        let slot_bytes =
+            shadow_slot_bytes(comp_cache_ratios, plan.block_size as i32, plan.dsv41_kv);
         let cap_blocks = shadow_cap_blocks(mib, slot_bytes);
         ensure!(
             cap_blocks > 0,
             "{LOCALCOPY_MIB_ENV}={mib} holds no copy block ({slot_bytes} B per block)"
         );
+        let [code_b, scale_b, ..] = plan.dsv41_kv.row_bytes();
         let (mut copy_i8, mut copy_sc) = (Vec::new(), Vec::new());
         for &r in comp_cache_ratios {
             let rows = (cap_blocks + 1) * comp_rows(plan.block_size as i32, r);
-            copy_i8.push(sess.alloc_zeroed(rows * I8_ROW_BYTES, stream)?);
-            copy_sc.push(sess.alloc_zeroed(rows * SCALE_ROW_BYTES, stream)?);
+            copy_i8.push(sess.alloc_zeroed(rows * code_b, stream)?);
+            copy_sc.push(sess.alloc_zeroed(rows * scale_b, stream)?);
         }
         let buckets = plan.graph_buckets.iter().filter(|&&b| b <= max_batch);
         Ok(Self(Some(Box::new(Active {
@@ -505,10 +504,11 @@ impl DeepseekV41Rank {
             list,
             stream,
         )?;
+        let [code_b, scale_b, ..] = self.kv_fmt.row_bytes();
         let mut off = 0usize;
         for (i, &ratio) in self.comp_cache_ratios.iter().enumerate() {
             let rows = comp_rows(self.block_size, ratio);
-            for (buf, row_bytes) in [(&kv[i], I8_ROW_BYTES), (&scales[i], SCALE_ROW_BYTES)] {
+            for (buf, row_bytes) in [(&kv[i], code_b), (&scales[i], scale_b)] {
                 ops_mla::kv_block_transfer_bytes(
                     &OnecatKvBlockTransferDesc {
                         cache_bytes: buf.as_mut_ptr(),
@@ -562,11 +562,12 @@ impl DeepseekV41Rank {
                 max_blocks_per_seq,
                 block_size: self.block_size,
                 ratio,
-                dim: I8_ROW_BYTES as i32,
+                dim: 512,
                 dcp_size: 1,
                 dcp_rank: 0,
                 virtual_dummy_block: self.dummy_kv_block,
                 phys_dummy_block: v.phys_dummy,
+                kv_format: self.kv_fmt.latent_kernel_format(),
             },
             stream,
         )

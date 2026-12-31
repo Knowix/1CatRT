@@ -80,6 +80,14 @@ pub enum OnecatKvCodec {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+pub enum OnecatMlaKvFormat {
+    ONECAT_MLA_KV_INT8_G64 = 0,
+    ONECAT_MLA_KV_FP4_E4M3_G16 = 1,
+    ONECAT_MLA_KV_FP4_E8M0_G32 = 2,
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum OnecatQuantLayout {
     ONECAT_LAYOUT_ROW_MAJOR = 0,
     ONECAT_LAYOUT_NVFP4_RAW = 1,
@@ -5448,6 +5456,7 @@ pub struct OnecatPagedLatentInt8WriteDesc {
     pub dcp_rank: i32,
     pub virtual_dummy_block: i32,
     pub phys_dummy_block: i32,
+    pub kv_format: i32,
 }
 
 impl Default for OnecatPagedLatentInt8WriteDesc {
@@ -5468,6 +5477,7 @@ impl Default for OnecatPagedLatentInt8WriteDesc {
             dcp_rank: 0,
             virtual_dummy_block: -1,
             phys_dummy_block: -1,
+            kv_format: 0,
         }
     }
 }
@@ -5502,6 +5512,7 @@ pub struct OnecatMlaIndexInt8Desc {
     pub virtual_dummy_block: i32,
     pub phys_dummy_block: i32,
     pub q_is_ag_layout: i32,
+    pub kv_format: i32,
 }
 
 impl Default for OnecatMlaIndexInt8Desc {
@@ -5534,6 +5545,7 @@ impl Default for OnecatMlaIndexInt8Desc {
             virtual_dummy_block: -1,
             phys_dummy_block: -1,
             q_is_ag_layout: 0,
+            kv_format: 0,
         }
     }
 }
@@ -5648,6 +5660,7 @@ pub struct OnecatMlaDcpInt8AttnDesc {
     pub virtual_dummy_block: i32,
     pub phys_dummy_block: i32,
     pub softmax_scale: f32,
+    pub kv_format: i32,
 }
 
 impl Default for OnecatMlaDcpInt8AttnDesc {
@@ -5684,6 +5697,7 @@ impl Default for OnecatMlaDcpInt8AttnDesc {
             virtual_dummy_block: -1,
             phys_dummy_block: -1,
             softmax_scale: 0.0,
+            kv_format: 0,
         }
     }
 }
