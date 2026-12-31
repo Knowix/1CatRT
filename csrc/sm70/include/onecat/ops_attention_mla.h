@@ -132,6 +132,13 @@ OnecatStatus onecat_attn_mla_index_score_int8_dcp(
     OnecatSession sess, const OnecatMlaIndexInt8Desc* desc,
     OnecatStream stream);
 
+// OnecatMlaTopkLocalDesc.flags
+// DETERMINISTIC: never take the multi-CTA local top-k (num_rows <= 32 and score_stride > 4096). That path hands out
+// the output slots of above-pivot entries with a global atomicAdd, so their order in out_pairs_u64 depends on CTA
+// scheduling; after the DCP all-gather the merge breaks ties at its pivot by input order, so the selected set can
+// change from run to run. The single-CTA kernels scan in a fixed order.
+#define ONECAT_MLA_TOPK_FLAG_DETERMINISTIC 1
+
 typedef struct OnecatMlaTopkLocalDesc {
   const void* scores_fp16;         // [num_rows, score_stride] FP16
   const int32_t* token_to_seq;     // [num_rows]
@@ -149,6 +156,7 @@ typedef struct OnecatMlaTopkLocalDesc {
   int32_t elem_group_size;         // 1 (tokens) or 8 (8-tok candidate blocks)
   int32_t num_cand_blocks;         // Mode B count (0 in Mode A)
   int32_t topk;                    // 512 or 2048
+  int32_t flags;                   // ONECAT_MLA_TOPK_FLAG_* (0 = default)
 } OnecatMlaTopkLocalDesc;
 
 OnecatStatus onecat_attn_mla_index_topk_local(
