@@ -328,6 +328,8 @@ pub(super) struct StepBudgetController {
     seconds_per_token: Option<f64>,
     cost_from_full_step: bool,
     decode_due: bool,
+    /// Switch B (`prefill_order.rs`): decode time owed to the writing chats, 0 percent = off.
+    pub(super) share: super::prefill_order::DecodeShare,
     ordinary_due: bool,
     pp_stages: usize,
     burst_phase: BurstPhase,
@@ -349,6 +351,7 @@ impl Default for StepBudgetController {
             seconds_per_token: None,
             cost_from_full_step: false,
             decode_due: false,
+            share: super::prefill_order::DecodeShare::default(),
             ordinary_due: false,
             pp_stages: 0,
             burst_phase: BurstPhase::DecodeCoalescing,
@@ -397,6 +400,7 @@ impl StepBudgetController {
 
     pub(super) fn reset_turns(&mut self) {
         self.decode_due = false;
+        self.share.clear();
         self.ordinary_due = false;
         self.burst_phase = BurstPhase::DecodeCoalescing;
         self.pp_tail_hold_steps = 0;
@@ -412,6 +416,7 @@ impl StepBudgetController {
 
     pub(super) fn clear_prefill_turn(&mut self) {
         self.decode_due = false;
+        self.share.clear();
         self.burst_phase = BurstPhase::DecodeCoalescing;
     }
 
@@ -432,6 +437,7 @@ impl StepBudgetController {
 
     #[inline]
     pub(super) fn observe_step_timing(&mut self, is_decode: bool, step_us: u64) {
+        self.share.observe(is_decode, step_us);
         if is_decode {
             self.decode_time_us = self.decode_time_us.saturating_add(step_us);
         } else {
@@ -510,7 +516,7 @@ impl StepBudgetController {
             self.decode_due = coalesce;
             return coalesce;
         }
-        std::mem::take(&mut self.decode_due)
+        std::mem::take(&mut self.decode_due) || self.share.owed()
     }
 
     fn should_coalesce_in_decode_pp(
@@ -804,7 +810,7 @@ impl ContinuousScheduler {
         if self.mtp_steps == 0
             || !seq.mtp_ready
             || seq.mtp_slot < 0
-            || seq.mtp_slot as usize >= self.mtp_max_batch
+            || seq.mtp_slot as usize >= self.mtp_slot_cap()
             || !Self::supports_spec_request(&seq.req)
         {
             return false;
@@ -824,6 +830,7 @@ impl ContinuousScheduler {
             self.mtp_steps
         };
         seq.kv_len.saturating_add(min_width + 1) <= self.max_context
+            && self.solo_kv_fits(seq.kv_len, min_width)
             && seq
                 .req
                 .sampling
@@ -901,7 +908,9 @@ impl ContinuousScheduler {
             let mut available = self.kv_pool.free_blocks();
             for &idx in rows {
                 let seq = &self.running[idx];
-                if seq.kv_len.saturating_add(k + 1) > self.max_context {
+                if seq.kv_len.saturating_add(k + 1) > self.max_context
+                    || !self.solo_kv_fits(seq.kv_len, k)
+                {
                     return false;
                 }
                 let need = self.extra_kv_blocks_needed(seq.req.id, seq.kv_len, k + 1);
@@ -926,6 +935,11 @@ impl ContinuousScheduler {
             } else {
                 ordinary.push(idx);
             }
+        }
+        // W27 solo drafting: two or more writers share one plain step; their draft state stays (spec_solo.rs).
+        if let Some(rows) = self.solo_plain_rows(&draft, &ordinary) {
+            self.policy.ordinary_due = false;
+            return self.build_decode_step(&rows).map(ScheduledWork::Standard);
         }
         // Do not advance ordinary tokens on synchronized rows alongside an incompatible
         // request: that would irreversibly invalidate their draft state.
