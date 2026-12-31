@@ -23,7 +23,8 @@ use super::stage_worker::LocalPpStagePool;
 use super::wire::{
     PpStepWire, PpWireFrame, PrefixControlDelta, StageReadyReport, StageStepReply,
     TAG_CLUSTER_READY, TAG_HELLO, TAG_NCCL_INIT, TAG_SHUTDOWN, TAG_STAGE_READY, TAG_STEP,
-    TAG_TOKENS, WireReader, WireWriter, parse_master_port, read_frame, write_frame,
+    TAG_TOKENS, WireReader, WireWriter, master_bind_addr, parse_master_port, read_frame,
+    write_frame,
 };
 
 #[derive(Debug, Clone)]
@@ -103,8 +104,8 @@ impl PpCoordinator {
         }
 
         let bind_port = parse_master_port(config.pp_master.as_deref())?;
-        let bind_addr = format!("0.0.0.0:{bind_port}");
-        let listener = TcpListener::bind(&bind_addr)
+        let bind_addr = master_bind_addr(config.pp_master.as_deref(), bind_port);
+        let listener = TcpListener::bind(bind_addr)
             .with_context(|| format!("Stage 0 failed to bind PP master TCP socket {bind_addr}"))?;
         let pd_listener = if plan.scheduler.pd_role.is_disaggregated() {
             Some(PdClusterTransport::bind_listener(

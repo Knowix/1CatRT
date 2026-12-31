@@ -6,6 +6,8 @@
 // across 4 cluster nodes over 56G FDR IB.
 
 mod adaptive_verify;
+#[cfg(test)]
+mod bind_tests;
 mod block_table_sync;
 mod coordinator;
 mod dspark;

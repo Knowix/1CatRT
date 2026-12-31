@@ -172,6 +172,21 @@ pub(super) const DSPARK_META_I32_LEN: usize = 2 * DSPARK_META_MAX_DT + 3 * DSPAR
 // DeepSeek-V4.1 Layer Schedule Constants (40-layer checkpoint contract)
 // ============================================================================
 
+/// The MLA decode/verify kernels (`onecat_attn_mla_dcp_int8` and its P2P / DSpark variants)
+/// process exactly one 16-head query group per rank, i.e. the 64-head model runs only at TP4.
+/// Checked at rank init so a non-TP4 pack fails with the real cause instead of an
+/// "invalid args" during CUDA Graph capture.
+pub(super) fn ensure_tp4_head_group(local_q_heads: i32, tp_size: usize) -> anyhow::Result<()> {
+    if local_q_heads != 16 {
+        anyhow::bail!(
+            "DeepseekV41Rank: {local_q_heads} local query heads at tp={tp_size}; the SM70 MLA \
+             attention kernels require exactly 16 per rank, so DeepSeek-V4.1 runs only at TP4 \
+             (PP x TP4 for pipeline parallelism)"
+        );
+    }
+    Ok(())
+}
+
 #[inline]
 pub(super) fn dsv41_compress_ratio(layer: usize) -> i32 {
     if layer < 2 {
