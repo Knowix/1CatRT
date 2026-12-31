@@ -140,7 +140,8 @@ pub(crate) fn prepare_anthropic_prompt(
         && input.parallel_tool_calls.unwrap_or(true);
     let parse_tools = has_tools && tool_choice != ToolChoice::None;
 
-    let mut tmpl_msgs = try_anthropic_to_template_messages(input.system, input.messages)?;
+    let system = crate::anthropic_billing::maybe_drop_billing_line(input.system);
+    let mut tmpl_msgs = try_anthropic_to_template_messages(system, input.messages)?;
     validate_tool_result_references(&tmpl_msgs)?;
     if let Some(ref c) = constraint {
         inject_constraint_instruction(&mut tmpl_msgs, &c.system_instruction());

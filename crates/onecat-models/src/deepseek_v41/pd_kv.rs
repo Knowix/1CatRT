@@ -235,10 +235,8 @@ impl DeepseekV41Rank {
                 comp_bs: (self.block_size / ratio.max(1)) as usize,
             })
             .collect();
-        let win_ring_caches = self
-            .win_ring_caches
-            .iter()
-            .map(DeviceMutPtr::from_buf)
+        let win_ring_caches = (0..self.win_ring_caches.len())
+            .map(|layer| self.win_ring_caches.dev_mut(layer, 0))
             .collect();
         let c2_partial_states = self
             .c2_partial_states
