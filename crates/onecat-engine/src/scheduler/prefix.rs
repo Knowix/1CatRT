@@ -11,6 +11,7 @@ use onecat_kv::{
 
 use crate::request::{GenerateRequest, VisionImageInput};
 
+use super::prompt_skip::prompt_skip_target_allowed;
 use super::vision_prefix::{common_multimodal_prefix_len, image_spans, last_block_hash_for_prefix};
 use super::{ContinuousScheduler, SchedulePolicy};
 
@@ -732,7 +733,16 @@ impl ContinuousScheduler {
             let aligned = (common_toks.min(prompt_tokens.len() - 1) / bs) * bs;
             if aligned >= bs.saturating_mul(2) {
                 splits.push(aligned);
-                if has_hybrid && peer.prompt_processed < aligned && aligned < peer_prompt.len() {
+                if has_hybrid
+                    && peer.prompt_processed < aligned
+                    && aligned < peer_prompt.len()
+                    && prompt_skip_target_allowed(
+                        &self.prompt_skip_exact_from,
+                        peer.req.id,
+                        aligned,
+                        "split target",
+                    )
+                {
                     if let Ok(p_idx) = peer.periodic_checkpoints.binary_search(&aligned) {
                         peer.periodic_checkpoints.remove(p_idx);
                     }
@@ -762,6 +772,7 @@ impl ContinuousScheduler {
         images: &[VisionImageInput],
         tenant: u64,
     ) -> Result<AdmittedPrefixPlan> {
+        self.prompt_skip_forget(seq_id);
         self.prefix_cache_lookups += 1;
         self.prefix_cache_total_prompt_tokens += prompt_tokens.len() as u64;
 
@@ -1105,6 +1116,9 @@ impl ContinuousScheduler {
         {
             return;
         }
+        if !self.prompt_skip_save_allowed(seq_idx, end_len) {
+            return;
+        }
         let tier = if self.running[seq_idx]
             .periodic_checkpoints
             .binary_search(&end_len)
@@ -1143,6 +1157,7 @@ impl ContinuousScheduler {
         if let Some(dst_prefix_slot) = allocated {
             save_gdn_copies.push((src_gdn_slot, dst_prefix_slot));
             pending_gdn_saves.push((seq_id, end_len, dst_prefix_slot, boundary_hash, tier));
+            super::prompt_skip::log_snapshot_save(seq_id, end_len, dst_prefix_slot);
         }
     }
 
