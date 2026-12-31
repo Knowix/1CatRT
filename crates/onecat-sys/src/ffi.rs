@@ -583,6 +583,61 @@ impl Default for OnecatGemmFp8Desc {
     }
 }
 
+/// Opt-in M = 1..8 FP8-QPN8 balanced GEMV (`onecat_gemm_fp8_qpn8_m8x_sm70`); see `ops_gemm.h`.
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatGemmFp8M8xDesc {
+    pub input: *const c_void,
+    pub w_codes: *const *const c_void,
+    pub w_scales: *const *const c_void,
+    pub outputs: *const *mut c_void,
+    pub w_n_list: *const i32,
+    pub out_n_list: *const i32,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub counters: *mut u32,
+    pub counters_len: i32,
+    pub num_weights: i32,
+    pub num_outs: i32,
+    pub m: i32,
+    pub k: i32,
+    pub block_n: i32,
+    pub block_k: i32,
+    pub grouped2: i32,
+    pub silu_inter: i32,
+    pub silu_limit: f32,
+    pub ctas: i32,
+    pub depth: i32,
+}
+
+impl Default for OnecatGemmFp8M8xDesc {
+    fn default() -> Self {
+        Self {
+            input: std::ptr::null(),
+            w_codes: std::ptr::null(),
+            w_scales: std::ptr::null(),
+            outputs: std::ptr::null(),
+            w_n_list: std::ptr::null(),
+            out_n_list: std::ptr::null(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            counters: std::ptr::null_mut(),
+            counters_len: 0,
+            num_weights: 0,
+            num_outs: 0,
+            m: 0,
+            k: 0,
+            block_n: 0,
+            block_k: 0,
+            grouped2: 0,
+            silu_inter: 0,
+            silu_limit: 0.0,
+            ctas: 0,
+            depth: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatQuantizeNvfp4Desc {
@@ -3533,6 +3588,154 @@ impl Default for OnecatMoeWna16Desc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3GemvDesc {
+    pub trellis: *const c_void,
+    pub expert_offsets: *const i64,
+    pub expert_k2: *const i32,
+    pub slot_expert: *const i32,
+    pub group_expert: *const i32,
+    pub group_rows: *const i32,
+    pub x: *const c_void,
+    pub y: *mut f32,
+    pub num_slots: i32,
+    pub num_groups: i32,
+    pub k: i32,
+    pub n: i32,
+    pub ksplit: i32,
+    pub uniform_k2: i32,
+    pub codebook: i32,
+}
+
+impl Default for OnecatMoeExl3GemvDesc {
+    fn default() -> Self {
+        Self {
+            trellis: std::ptr::null(),
+            expert_offsets: std::ptr::null(),
+            expert_k2: std::ptr::null(),
+            slot_expert: std::ptr::null(),
+            group_expert: std::ptr::null(),
+            group_rows: std::ptr::null(),
+            x: std::ptr::null(),
+            y: std::ptr::null_mut(),
+            num_slots: 0,
+            num_groups: 0,
+            k: 0,
+            n: 0,
+            ksplit: 0,
+            uniform_k2: 0,
+            codebook: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3Desc {
+    pub hidden_states: *const c_void,
+    pub expert_ids: *const i32,
+    pub expert_weights: *const f32,
+    pub w1_trellis: *const c_void,
+    pub w3_trellis: *const c_void,
+    pub w2_trellis: *const c_void,
+    pub w13_offsets: *const i64,
+    pub w13_k2: *const i32,
+    pub w2_offsets: *const i64,
+    pub w2_k2: *const i32,
+    pub w1_suh: *const c_void,
+    pub w1_svh: *const c_void,
+    pub w3_suh: *const c_void,
+    pub w3_svh: *const c_void,
+    pub w2_suh: *const c_void,
+    pub w2_svh: *const c_void,
+    pub output: *mut f32,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub ksplit: i32,
+    pub uniform_k2: i32,
+    pub codebook: i32,
+    pub swiglu_limit: f32,
+}
+
+impl Default for OnecatMoeExl3Desc {
+    fn default() -> Self {
+        Self {
+            hidden_states: std::ptr::null(),
+            expert_ids: std::ptr::null(),
+            expert_weights: std::ptr::null(),
+            w1_trellis: std::ptr::null(),
+            w3_trellis: std::ptr::null(),
+            w2_trellis: std::ptr::null(),
+            w13_offsets: std::ptr::null(),
+            w13_k2: std::ptr::null(),
+            w2_offsets: std::ptr::null(),
+            w2_k2: std::ptr::null(),
+            w1_suh: std::ptr::null(),
+            w1_svh: std::ptr::null(),
+            w3_suh: std::ptr::null(),
+            w3_svh: std::ptr::null(),
+            w2_suh: std::ptr::null(),
+            w2_svh: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_experts: 0,
+            top_k: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            ksplit: 0,
+            uniform_k2: 0,
+            codebook: 0,
+            swiglu_limit: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDequantExl3Desc {
+    pub trellis: *const c_void,
+    pub suh: *const c_void,
+    pub svh: *const c_void,
+    pub out_fp16: *mut c_void,
+    pub scratch: *mut f32,
+    pub k: i32,
+    pub n_total: i32,
+    pub n_start: i32,
+    pub n_count: i32,
+    pub ldo: i32,
+    pub k2: i32,
+    pub codebook: i32,
+    pub apply_hadamard: bool,
+}
+
+impl Default for OnecatDequantExl3Desc {
+    fn default() -> Self {
+        Self {
+            trellis: std::ptr::null(),
+            suh: std::ptr::null(),
+            svh: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            scratch: std::ptr::null_mut(),
+            k: 0,
+            n_total: 0,
+            n_start: 0,
+            n_count: 0,
+            ldo: 0,
+            k2: 0,
+            codebook: 0,
+            apply_hadamard: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeGgufDesc {
     pub hidden_states: *const c_void,
     pub w13_weight: *const c_void,
@@ -5322,7 +5525,14 @@ pub struct OnecatMlaTopkLocalDesc {
     pub elem_group_size: i32,
     pub num_cand_blocks: i32,
     pub topk: i32,
+    pub flags: i32,
 }
+
+/// `OnecatMlaTopkLocalDesc::flags`: never take the multi-CTA local top-k (see ops_attention_mla.h).
+pub const ONECAT_MLA_TOPK_FLAG_DETERMINISTIC: i32 = 1;
+
+/// `onecat_moe_exl3_forward2` / `_gemv2` flags: decode each expert once for up to 8 of its slots.
+pub const ONECAT_MOE_EXL3_F2_GROUP: i32 = 1;
 
 impl Default for OnecatMlaTopkLocalDesc {
     fn default() -> Self {
@@ -5343,6 +5553,7 @@ impl Default for OnecatMlaTopkLocalDesc {
             elem_group_size: 1,
             num_cand_blocks: 0,
             topk: 512,
+            flags: 0,
         }
     }
 }
@@ -6298,6 +6509,25 @@ unsafe extern "C" {
     pub fn onecat_comm_rank(comm: OnecatComm) -> i32;
     pub fn onecat_comm_world_size(comm: OnecatComm) -> i32;
     pub fn onecat_comm_has_nvlink_p2p(comm: OnecatComm) -> bool;
+    pub fn onecat_comm_hier_gather_status(
+        comm: OnecatComm,
+        out_mode: *mut i32,
+        out_position: *mut i32,
+        out_aborted: *mut u32,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_prefill_comm_status(
+        comm: OnecatComm,
+        out_mode: *mut i32,
+        out_piece_bytes: *mut i32,
+        out_aborted: *mut u32,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_hier_status(
+        comm: OnecatComm,
+        out_mode: *mut i32,
+        out_exact: *mut i32,
+        out_position: *mut i32,
+        out_aborted: *mut u32,
+    ) -> OnecatStatus;
     pub fn onecat_comm_all_reduce(
         comm: OnecatComm,
         send_buf: *const c_void,
@@ -6451,6 +6681,11 @@ unsafe extern "C" {
     pub fn onecat_gemm_fp8_grouped2_sm70(
         sess: OnecatSession,
         desc: *const OnecatGemmFp8Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_gemm_fp8_qpn8_m8x_sm70(
+        sess: OnecatSession,
+        desc: *const OnecatGemmFp8M8xDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_fp16_absmax(
@@ -6878,6 +7113,12 @@ unsafe extern "C" {
         out_fp16: *mut c_void,
         num_rows: i32,
         row_bias: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_ngram_embed_decode_rows_q5k_fp16(
+        raw_rows: *const u8,
+        out_fp16: *mut c_void,
+        num_rows: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_ngram_embed_gate_fp32(
@@ -7455,6 +7696,47 @@ unsafe extern "C" {
     pub fn onecat_moe_wna16_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeWna16Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_gemv(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3GemvDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_workspace_size(
+        desc: *const OnecatMoeExl3Desc,
+        out_bytes: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward2(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        expert_map: *const i32,
+        flags: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_gemv2(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3GemvDesc,
+        expert_map: *const i32,
+        flags: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_grouped_workspace_size(
+        desc: *const OnecatMoeExl3Desc,
+        out_bytes: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward_grouped(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dequant_exl3_to_fp16(
+        desc: *const OnecatDequantExl3Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_moe_gguf_forward(

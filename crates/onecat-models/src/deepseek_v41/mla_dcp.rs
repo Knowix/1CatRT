@@ -17,10 +17,11 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::dense_gemv::GemvLane;
 use super::types::{
     DSV41_CAND_SOURCE_LAYER, DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_SLIDING_WINDOW,
-    DSV41_WIN_RING_LEN, DeepseekV41Layer, MlaIndexerWeights, dsv41_uses_cand_pruning,
-    linear_forward_fast,
+    DSV41_WIN_RING_LEN, DeepseekV41Layer, MlaIndexerWeights, dsv41_cand_merge_sort_ascending,
+    dsv41_cand_prune_active, dsv41_max_comp_len, dsv41_uses_cand_pruning,
 };
 
 impl DeepseekV41Rank {
@@ -43,7 +44,7 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
 
         if !idx_q_precomputed {
-            linear_forward_fast(
+            self.dense_fwd(
                 &idx.wq_b,
                 sess,
                 DevicePtr::from_buf(&self.d_q_latent),
@@ -51,6 +52,7 @@ impl DeepseekV41Rank {
                 num_tokens,
                 ws_ptr,
                 ws_bytes,
+                GemvLane::Main,
                 stream,
             )?;
         }
@@ -73,12 +75,12 @@ impl DeepseekV41Rank {
         let ratio = layer.ratio.max(1);
         let page_size_comp = self.block_size / ratio;
         let max_pages_cap = max_blocks_per_seq * page_size_comp;
-        let max_comp_len = ((max_kv_len + ratio - 1) / ratio).min(max_pages_cap).max(1);
+        let max_comp_len = dsv41_max_comp_len(max_kv_len, ratio, max_pages_cap);
 
         // Enable Layer-20 candidate-block pruning (`2048 x 8 = 16,384` keys) whenever compressed
         // KV exceeds 16K so Layers 24/28/32/36 avoid O(N^2) Mode-A score writes & top-k scans on
         // 32K..1M prefill and decode. Depends solely on `max_comp_len` for Stage 2/3 lockstep.
-        let cand_prune_active = max_comp_len > 16_384;
+        let cand_prune_active = dsv41_cand_prune_active(max_comp_len);
         let use_cand_prune = cand_prune_active && dsv41_uses_cand_pruning(layer.global_id);
         let is_cand_source = cand_prune_active && layer.global_id == DSV41_CAND_SOURCE_LAYER;
         let dcp = self.dcp_size.max(1);
@@ -393,6 +395,7 @@ impl DeepseekV41Rank {
                     page_size_comp,
                     ratio,
                     elem_group_size: 1,
+                    flags: self.idx_topk_flags,
                     num_cand_blocks: if use_cand_prune {
                         DSV41_CAND_TOPK_BLOCKS
                     } else {
@@ -457,6 +460,7 @@ impl DeepseekV41Rank {
                         page_size_comp,
                         ratio,
                         elem_group_size: 8,
+                        flags: self.idx_topk_flags,
                         num_cand_blocks: 0,
                         topk: DSV41_CAND_TOPK_BLOCKS,
                     },
@@ -479,7 +483,8 @@ impl DeepseekV41Rank {
                             num_rows: rows as i32,
                             dcp_size: dcp as i32,
                             topk: DSV41_CAND_TOPK_BLOCKS,
-                            sort_ascending: 0,
+                            // Same candidate set; ascending (fixed) order under the deterministic top-k flag.
+                            sort_ascending: dsv41_cand_merge_sort_ascending(self.idx_topk_flags),
                         },
                         stream,
                     )?;
@@ -590,7 +595,7 @@ impl DeepseekV41Rank {
                         tp_comm,
                         &OnecatMlaDcpInt8AttnDesc {
                             q_fp16: q_chunk.as_ptr(),
-                            win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
+                            win_ring_fp16: self.win_ring_caches.ptr(layer.win_cache_slot),
                             kv_normed_fp16: kv_normed_ptr,
                             comp_cache_i8: comp_i8_ptr.as_ptr(),
                             comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),
@@ -702,7 +707,7 @@ impl DeepseekV41Rank {
                 sess,
                 &OnecatMlaDcpInt8AttnDesc {
                     q_fp16: q_for_attn.as_ptr(),
-                    win_ring_fp16: self.win_ring_caches[layer.win_cache_slot].as_ptr(),
+                    win_ring_fp16: self.win_ring_caches.ptr(layer.win_cache_slot),
                     kv_normed_fp16: kv_normed_ptr,
                     comp_cache_i8: comp_i8_ptr.as_ptr(),
                     comp_scales_fp32: comp_sc_ptr.as_typed_ptr::<f32>(),

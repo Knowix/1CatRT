@@ -2,7 +2,6 @@
 // 1Cat-vLLM 2.0.0 — Node-shared CPU Engram host (TP4 deduped async prefetch & DSpark5 history rollback).
 
 use std::collections::VecDeque;
-use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
@@ -15,12 +14,13 @@ use tracing::info;
 use crate::StepInput;
 
 use super::engram_io::{
-    EngramPreadPool, EngramRowRamCache, engram_paths, fill_engram_rows_cached, open_engram_rows,
+    EngramPreadPool, EngramRowRamCache, EngramRows, engram_cache_bits, engram_paths,
+    fill_engram_rows_cached, open_engram_rows,
 };
 use super::engram_peer::EngramRamPool;
 use super::types::{
     DSV41_ENGRAM_HEADS, DSV41_ENGRAM_PAD_TOKEN_ID, DSV41_ENGRAM_PREAD_THREADS,
-    DSV41_ENGRAM_ROW_BYTES, DSV41_IMAGE_TOKEN_ID,
+    DSV41_IMAGE_TOKEN_ID, EngramRowCodec,
 };
 
 const DSV41_ENGRAM_PINNED_TOKENS: usize = 4096;
@@ -139,7 +139,8 @@ pub(super) struct SharedEngramHost {
     pad_compressed: i64,
     sources: Arc<ModelSources>,
     channel: usize,
-    row_file: Arc<File>,
+    rows: Arc<EngramRows>,
+    pub(super) codec: EngramRowCodec,
     pub(super) row_bias: i32,
     pub(super) small_path: PathBuf,
     pread_pool: Arc<EngramPreadPool>,
@@ -213,9 +214,10 @@ pub(super) fn load_shared_engram_host(
                 .context("Engram row count overflow")?,
         );
     }
-    let (row_file, row_bias) = open_engram_rows(&row_path, layer, rows as u64)?;
+    let row_src = open_engram_rows(&row_path, layer, rows as u64)?;
+    let (codec, row_bias) = (row_src.codec, row_src.row_bias);
     let slots_cap = max_slots.max(128) + 8;
-    let pinned_bytes = DSV41_ENGRAM_PINNED_TOKENS * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES;
+    let pinned_bytes = DSV41_ENGRAM_PINNED_TOKENS * DSV41_ENGRAM_HEADS * codec.row_bytes();
     let mut pinned_slots = Vec::with_capacity(DSV41_ENGRAM_PINNED_SLOTS);
     for _ in 0..DSV41_ENGRAM_PINNED_SLOTS {
         if let Ok(b) = PinnedBuf::filled(pinned_bytes, 0u8) {
@@ -235,8 +237,18 @@ pub(super) fn load_shared_engram_host(
         next_pinned_slot: 0,
         pinned_slots,
     });
-    let ram_pool = Arc::new(EngramRamPool::from_env(layer, &row_path, rows as u64));
-    info!(layer, row_bias, rows, path = %row_path.display(), "loaded DeepSeek-V4.1 Engram");
+    let ram_pool = Arc::new(EngramRamPool::from_env(layer, &row_src, rows as u64));
+    let cache_bits = engram_cache_bits();
+    info!(
+        layer,
+        row_bias,
+        rows,
+        ?codec,
+        cache_bits,
+        path = %row_src.path.display(),
+        offset = row_src.base,
+        "loaded DeepSeek-V4.1 Engram"
+    );
     let host = Arc::new(SharedEngramHost {
         token_map,
         primes,
@@ -245,16 +257,68 @@ pub(super) fn load_shared_engram_host(
         pad_compressed,
         sources: Arc::clone(sources),
         channel,
-        row_file,
+        rows: Arc::new(row_src),
+        codec,
         row_bias,
         small_path,
         cache,
         pread_pool: Arc::new(EngramPreadPool::new(DSV41_ENGRAM_PREAD_THREADS)?),
-        ram_cache: Arc::new(Mutex::new(EngramRowRamCache::new())),
+        ram_cache: Arc::new(Mutex::new(EngramRowRamCache::new(
+            codec.row_bytes(),
+            cache_bits,
+        ))),
         ram_pool,
     });
     hosts.push(Arc::downgrade(&host));
     Ok(host)
+}
+
+/// Rows (in the layer's own table) of the 24 Engram heads for each token of one sequence
+/// chunk, as DeepSeek's `inference/engram.py` (`NgramHashState.forward`) computes them:
+/// head `8 * (n - 2) + j` hashes the n-gram ending at the token (n = 2, 3, 4) as the XOR of
+/// `compressed_id * multiplier[lag]` over its tokens, `% primes[h] + offsets[h]`.
+/// `comp` holds the chunk's compressed ids, `hist` the three before it (oldest first); `-1`
+/// (sequence start, image token) blocks the look-back there and in front of it, and blocked
+/// tokens hash as `pad_c`. Writes `comp.len() * 24` rows into `out`.
+pub(super) fn engram_row_ids(
+    comp: &[i64],
+    hist: [i64; 3],
+    pad_c: i64,
+    mults: &[i64; 4],
+    primes: &[i64; DSV41_ENGRAM_HEADS],
+    offsets: &[i64; DSV41_ENGRAM_HEADS],
+    out: &mut [u64],
+) {
+    debug_assert_eq!(out.len(), comp.len() * DSV41_ENGRAM_HEADS);
+    for (i, tok_out) in out.chunks_exact_mut(DSV41_ENGRAM_HEADS).enumerate() {
+        let mut blocked = false;
+        let mut prods = [0i64; 4];
+        for lag in 0..4usize {
+            let at = (i as isize) - (lag as isize);
+            let cur = if at >= 0 {
+                comp[at as usize]
+            } else if at >= -3 {
+                hist[(at + 3) as usize]
+            } else {
+                -1
+            };
+            if cur == -1 {
+                blocked = true;
+            }
+            let eff = if blocked { pad_c } else { cur };
+            prods[lag] = eff.wrapping_mul(mults[lag]);
+        }
+        for (h, r) in tok_out.iter_mut().enumerate() {
+            let mut val = prods[0] ^ prods[1];
+            if h >= 8 {
+                val ^= prods[2];
+            }
+            if h >= 16 {
+                val ^= prods[3];
+            }
+            *r = (val.rem_euclid(primes[h]) + offsets[h]) as u64;
+        }
+    }
 }
 
 impl SharedEngramHost {
@@ -362,37 +426,15 @@ impl SharedEngramHost {
                     guard.verify_comp[su][..seq_n].copy_from_slice(&comp[..seq_n]);
                 }
 
-                for i in 0..seq_n {
-                    let mut blocked = false;
-                    let mut prods = [0i64; 4];
-                    for lag in 0..4usize {
-                        let at = (i as isize) - (lag as isize);
-                        let cur = if at >= 0 {
-                            comp[at as usize]
-                        } else if at >= -3 {
-                            hist[(at + 3) as usize]
-                        } else {
-                            -1
-                        };
-                        if cur == -1 {
-                            blocked = true;
-                        }
-                        let eff = if blocked { pad_c } else { cur };
-                        prods[lag] = eff.wrapping_mul(mults[lag]);
-                    }
-                    let tok_base = (first + i) * DSV41_ENGRAM_HEADS;
-                    for h in 0..DSV41_ENGRAM_HEADS {
-                        let mut val = prods[0] ^ prods[1];
-                        if h >= 8 {
-                            val ^= prods[2];
-                        }
-                        if h >= 16 {
-                            val ^= prods[3];
-                        }
-                        let r = (val.rem_euclid(primes[h]) + offsets[h]) as u64;
-                        row_ids[tok_base + h] = r;
-                    }
-                }
+                engram_row_ids(
+                    &comp,
+                    hist,
+                    pad_c,
+                    mults,
+                    primes,
+                    offsets,
+                    &mut row_ids[first * DSV41_ENGRAM_HEADS..end * DSV41_ENGRAM_HEADS],
+                );
 
                 if slot >= 0 && (slot as usize) < guard.histories.len() {
                     let new_hist: [i64; 3] = std::array::from_fn(|col| {
@@ -409,7 +451,7 @@ impl SharedEngramHost {
                 }
             }
 
-            let total_bytes = total_tokens * DSV41_ENGRAM_HEADS * DSV41_ENGRAM_ROW_BYTES;
+            let total_bytes = total_tokens * DSV41_ENGRAM_HEADS * self.codec.row_bytes();
             let pinned_slot =
                 if !guard.pinned_slots.is_empty() && total_bytes <= guard.pinned_slots[0].len() {
                     let n_slots = guard.pinned_slots.len();
@@ -432,7 +474,7 @@ impl SharedEngramHost {
             let pread_pool = Arc::clone(&self.pread_pool);
             let ram_cache = Arc::clone(&self.ram_cache);
             let ram_pool = Arc::clone(&self.ram_pool);
-            let file_c = Arc::clone(&self.row_file);
+            let rows_c = Arc::clone(&self.rows);
             let ticket_c = Arc::clone(&ticket);
 
             let run_fill = move || {
@@ -443,7 +485,7 @@ impl SharedEngramHost {
                         &pread_pool,
                         &ram_cache,
                         &ram_pool,
-                        &file_c,
+                        &rows_c,
                         &row_ids,
                         dst,
                     )
@@ -457,7 +499,7 @@ impl SharedEngramHost {
                         &pread_pool,
                         &ram_cache,
                         &ram_pool,
-                        &file_c,
+                        &rows_c,
                         &row_ids,
                         &mut raw,
                     )
@@ -550,10 +592,74 @@ impl SharedEngramHost {
     }
 }
 
+impl SharedEngramHost {
+    /// Rows of `tokens[s]` as the first token of the next step on state slot `slots[s]`, from
+    /// the slot's committed history: the spec verify's row 0 (the last accepted token). Read-only;
+    /// slots out of range are skipped.
+    pub(super) fn first_row_ids(&self, slots: &[i32], tokens: &[i32]) -> Vec<u64> {
+        let Ok(guard) = self.cache.lock() else {
+            return Vec::new();
+        };
+        let mut ids = Vec::with_capacity(tokens.len() * DSV41_ENGRAM_HEADS);
+        for (&slot, &tid) in slots.iter().zip(tokens) {
+            if slot < 0 || (slot as usize) >= guard.histories.len() {
+                continue;
+            }
+            let c = match usize::try_from(tid) {
+                Ok(t) if t < self.token_map.len() => i64::from(self.token_map[t]),
+                _ => self.pad_compressed,
+            };
+            let mut out = [0u64; DSV41_ENGRAM_HEADS];
+            engram_row_ids(
+                &[c],
+                guard.histories[slot as usize],
+                self.pad_compressed,
+                &self.multipliers,
+                &self.primes,
+                &self.offsets,
+                &mut out,
+            );
+            ids.extend_from_slice(&out);
+        }
+        ids
+    }
+
+    /// `ONECAT_DSV41_SPEC_ENGRAM_PREFETCH=1`: warms the RAM row cache with [`Self::first_row_ids`]
+    /// on the pread pool and returns at once. Only the cache changes (exact rows read from the
+    /// table); no ticket, history or step row is touched, so a step's rows are the same bytes.
+    pub(super) fn prewarm_first_rows(&self, slots: &[i32], tokens: &[i32]) {
+        let ids = self.first_row_ids(slots, tokens);
+        if ids.is_empty() {
+            return;
+        }
+        let pool = Arc::clone(&self.pread_pool);
+        let (ram_cache, ram_pool) = (Arc::clone(&self.ram_cache), Arc::clone(&self.ram_pool));
+        let rows = Arc::clone(&self.rows);
+        self.pread_pool.spawn(move || {
+            let _ = warm_engram_rows(&pool, &ram_cache, &ram_pool, &rows, &ids);
+        });
+    }
+}
+
+/// Reads `ids` through the cached fill into a scratch buffer: disk-read rows land in the RAM cache.
+pub(super) fn warm_engram_rows(
+    pool: &EngramPreadPool,
+    ram_cache: &Mutex<EngramRowRamCache>,
+    ram_pool: &EngramRamPool,
+    rows: &EngramRows,
+    ids: &[u64],
+) -> Result<()> {
+    let mut scratch = vec![0u8; ids.len() * rows.row_bytes()];
+    fill_engram_rows_cached(pool, ram_cache, ram_pool, rows, ids, &mut scratch)
+}
+
+/// `unlock_before_copy` (ONECAT_DSV41_HOSTGAP=1): clone the ready payload (an `Arc`) and release the ticket lock
+/// before the H2D copy, so the TP ranks sharing one ticket upload in parallel instead of one after another.
 pub(super) fn wait_engram_ticket_and_upload(
     ticket: &EngramTicket,
     d_engram_raw: &DeviceBuffer,
     dma_ring: &EngramDmaRing,
+    unlock_before_copy: bool,
     stream: OnecatStream,
 ) -> Result<()> {
     // Non-blockingly release completed pinned host payloads without stalling CPU behind GPU compute.
@@ -570,11 +676,12 @@ pub(super) fn wait_engram_ticket_and_upload(
                     .map_err(|_| anyhow::anyhow!("Engram ticket condvar poisoned"))?;
             }
             EngramTicketState::Ready(payload) => {
-                d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
-                if matches!(payload, EngramPayload::Pinned { .. }) {
-                    dma_ring.record_pinned(payload, stream)?;
+                if unlock_before_copy {
+                    let payload = payload.clone();
+                    drop(guard);
+                    return upload_engram_payload(&payload, d_engram_raw, dma_ring, stream);
                 }
-                return Ok(());
+                return upload_engram_payload(payload, d_engram_raw, dma_ring, stream);
             }
             EngramTicketState::Err(msg) => {
                 bail!("Engram async fetch failed: {msg}");
@@ -583,171 +690,18 @@ pub(super) fn wait_engram_ticket_and_upload(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct TempFileGuard(PathBuf);
-    impl Drop for TempFileGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+fn upload_engram_payload(
+    payload: &EngramPayload,
+    d_engram_raw: &DeviceBuffer,
+    dma_ring: &EngramDmaRing,
+    stream: OnecatStream,
+) -> Result<()> {
+    d_engram_raw.copy_from_host_slice(payload.as_slice(), stream)?;
+    if matches!(payload, EngramPayload::Pinned { .. }) {
+        dma_ring.record_pinned(payload, stream)?;
     }
-
-    fn make_single_token_step(token_id: i32, pos: i32, slot: i32) -> StepInput {
-        StepInput {
-            token_ids: vec![token_id],
-            positions: vec![pos],
-            slot_mapping: vec![0],
-            block_table: vec![0],
-            max_blocks_per_seq: 1,
-            seq_lens: vec![pos + 1],
-            query_start_loc: vec![0, 1],
-            state_slots: vec![slot],
-            reset_state_slots: Vec::new(),
-            logit_token_indices: vec![0],
-            num_seqs: 1,
-            num_tokens: 1,
-            max_q_len: 1,
-            max_kv_len: pos + 1,
-            is_pure_decode: pos > 0,
-            mtp_shifted_tokens: Vec::new(),
-            mtp_seq_slots: Vec::new(),
-            mtp_produces_output: Vec::new(),
-            engram_prefix_seeds: Vec::new(),
-            vision_inputs: Vec::new(),
-            mrope_positions: None,
-            rope_pos_deltas: Vec::new(),
-            lora_adapter_ids: Vec::new(),
-        }
-    }
-
-    fn make_synthetic_host(tag: &str) -> (SharedEngramHost, TempFileGuard) {
-        let num_rows = 64usize;
-        let mut raw = vec![0u8; num_rows * DSV41_ENGRAM_ROW_BYTES];
-        for r in 0..num_rows {
-            let off = r * DSV41_ENGRAM_ROW_BYTES;
-            raw[off..off + 8].copy_from_slice(&(r as u64).to_le_bytes());
-            raw[off + 8] = (r as u8) ^ 0xA5;
-        }
-        let path = std::env::temp_dir().join(format!(
-            "onecat_engram_fifo_test_{}_{tag}.rows",
-            std::process::id()
-        ));
-        std::fs::write(&path, &raw).unwrap();
-        let file = File::open(&path).unwrap();
-        let host = SharedEngramHost {
-            token_map: (0..16).collect(),
-            primes: [31; DSV41_ENGRAM_HEADS],
-            offsets: [0; DSV41_ENGRAM_HEADS],
-            multipliers: [1, 3, 5, 7],
-            pad_compressed: 2,
-            sources: Arc::new(ModelSources {
-                model_dir: PathBuf::new(),
-                pack_dir: PathBuf::new(),
-            }),
-            channel: 0,
-            row_file: Arc::new(file),
-            row_bias: 0,
-            small_path: PathBuf::new(),
-            pread_pool: Arc::new(EngramPreadPool::new(2).unwrap()),
-            ram_cache: Arc::new(Mutex::new(EngramRowRamCache::new())),
-            ram_pool: Arc::new(EngramRamPool {
-                local_slab: None,
-                peer: None,
-            }),
-            cache: Mutex::new(EngramChannelCache {
-                base_seq: 0,
-                rank_seq: [0u64; 8],
-                commit_seq: 0,
-                rank_commit_seq: [0u64; 8],
-                pending: VecDeque::new(),
-                histories: vec![[-1i64; 3]; 16],
-                verify_prev_hist: vec![[-1i64; 3]; 16],
-                verify_comp: vec![[-1i64; 8]; 16],
-                verify_len: vec![0usize; 16],
-                next_pinned_slot: 0,
-                pinned_slots: Vec::new(),
-            }),
-        };
-        (host, TempFileGuard(path))
-    }
-
-    fn read_ticket_bytes(ticket: &EngramTicket) -> Vec<u8> {
-        let (mu, cv) = &**ticket;
-        let mut st = mu.lock().unwrap();
-        loop {
-            match &*st {
-                EngramTicketState::Pending => st = cv.wait(st).unwrap(),
-                EngramTicketState::Ready(p) => return p.as_slice().to_vec(),
-                EngramTicketState::Err(e) => panic!("unexpected Engram ticket error: {e}"),
-            }
-        }
-    }
-
-    #[test]
-    fn fifo_queue_prevents_tp_desync_when_rank0_runs_next_microbatch_before_rank3() {
-        let (host, _guard) = make_synthetic_host("ooo_tp4");
-        let tp = 4usize;
-
-        let step0 = make_single_token_step(4, 0, 0);
-        let step1 = make_single_token_step(9, 1, 0);
-        let step2 = make_single_token_step(13, 2, 0);
-
-        // Micro-batch N (seq 0): ranks 0, 1, 2 arrive first.
-        let t0_r0 = host.start_fetch_for_step(0, tp, &step0, 1, false).unwrap();
-        let t0_r1 = host.start_fetch_for_step(1, tp, &step0, 1, false).unwrap();
-        let t0_r2 = host.start_fetch_for_step(2, tp, &step0, 1, false).unwrap();
-        assert!(Arc::ptr_eq(&t0_r0, &t0_r1));
-        assert!(Arc::ptr_eq(&t0_r0, &t0_r2));
-
-        // Out-of-order skew: Rank 0 already starts micro-batch N+1 (and N+2!) BEFORE Rank 3
-        // arrives for micro-batch N. Previously, single-slot `seen_ranks_mask` returned stale t0!
-        let t1_r0 = host.start_fetch_for_step(0, tp, &step1, 1, false).unwrap();
-        let t2_r0 = host.start_fetch_for_step(0, tp, &step2, 1, false).unwrap();
-        assert!(!Arc::ptr_eq(&t1_r0, &t0_r0));
-        assert!(!Arc::ptr_eq(&t2_r0, &t1_r0));
-        {
-            let st = host.cache.lock().unwrap();
-            assert_eq!(st.base_seq, 0);
-            assert_eq!(st.pending.len(), 3);
-            assert_eq!(st.rank_seq[0], 3);
-            assert_eq!(st.rank_seq[3], 0);
-        }
-
-        // Rank 3 finally arrives for micro-batch N: MUST receive exact t0 and pop front.
-        let t0_r3 = host.start_fetch_for_step(3, tp, &step0, 1, false).unwrap();
-        assert!(Arc::ptr_eq(&t0_r3, &t0_r0));
-        {
-            let st = host.cache.lock().unwrap();
-            assert_eq!(st.base_seq, 1);
-            assert_eq!(st.pending.len(), 2);
-        }
-
-        // Ranks 1, 2, 3 complete micro-batch N+1 and N+2; all ranks share exact tickets & payloads.
-        let t1_r1 = host.start_fetch_for_step(1, tp, &step1, 1, false).unwrap();
-        let t1_r2 = host.start_fetch_for_step(2, tp, &step1, 1, false).unwrap();
-        let t1_r3 = host.start_fetch_for_step(3, tp, &step1, 1, false).unwrap();
-        assert!(Arc::ptr_eq(&t1_r0, &t1_r1));
-        assert!(Arc::ptr_eq(&t1_r0, &t1_r2));
-        assert!(Arc::ptr_eq(&t1_r0, &t1_r3));
-
-        let t2_r1 = host.start_fetch_for_step(1, tp, &step2, 1, false).unwrap();
-        let t2_r2 = host.start_fetch_for_step(2, tp, &step2, 1, false).unwrap();
-        let t2_r3 = host.start_fetch_for_step(3, tp, &step2, 1, false).unwrap();
-        assert!(Arc::ptr_eq(&t2_r0, &t2_r1));
-        assert!(Arc::ptr_eq(&t2_r0, &t2_r2));
-        assert!(Arc::ptr_eq(&t2_r0, &t2_r3));
-
-        let b0 = read_ticket_bytes(&t0_r0);
-        let b1 = read_ticket_bytes(&t1_r0);
-        let b2 = read_ticket_bytes(&t2_r0);
-        assert_ne!(b0, b1);
-        assert_ne!(b1, b2);
-
-        let st = host.cache.lock().unwrap();
-        assert_eq!(st.base_seq, 3);
-        assert!(st.pending.is_empty());
-        assert_eq!(&st.rank_seq[..tp], [3, 3, 3, 3].as_slice());
-    }
+    Ok(())
 }
+
+#[cfg(test)]
+mod tests;

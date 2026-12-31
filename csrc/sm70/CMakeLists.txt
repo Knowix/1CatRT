@@ -130,6 +130,30 @@ function(onecat_add_test_if_exists target_name base_relpath)
   endif()
 endfunction()
 
+# Manual 4-GPU pair-first TP4 all_gather / all_to_all harness (not a CTest:
+# needs four PCIe-switch V100s, the lab GPU lock and the GATE 3 watcher).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_gather.cu")
+  add_executable(bench_hier_gather "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_gather.cu")
+  target_include_directories(bench_hier_gather PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_hier_gather PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(bench_hier_gather PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_hier_gather PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
+# Manual 4-GPU hierarchical TP4 AllReduce harness (not a CTest: needs four
+# PCIe-switch V100s, the lab GPU lock and AER watch; see its header).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_tp4.cu")
+  add_executable(bench_hier_tp4 "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_hier_tp4.cu")
+  target_include_directories(bench_hier_tp4 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_hier_tp4 PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(bench_hier_tp4 PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_hier_tp4 PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
@@ -142,6 +166,38 @@ onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
 onecat_add_test_if_exists(test_gdp_kernel "tests/test_gdp_kernel")
 onecat_add_test_if_exists(test_wide_res_router "tests/test_wide_res_router")
 onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
+onecat_add_test_if_exists(test_hier_gather_plan "tests/test_hier_gather_plan")
+onecat_add_test_if_exists(test_exl3_moe "tests/test_exl3_moe")
+onecat_add_test_if_exists(test_exl3_decode2 "tests/test_exl3_decode2")
+onecat_add_test_if_exists(test_prefill_comm_plan "tests/test_prefill_comm_plan")
+onecat_add_test_if_exists(test_exl3_layout "tests/test_exl3_layout")
+
+# Manual 4-GPU prefill bulk comm harness (not a CTest: needs four PCIe-switch V100s,
+# the lab GPU lock and the GATE 3 watcher; see lab-notes optb/prefill-comm).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_prefill_comm.cu")
+  add_executable(bench_prefill_comm "${CMAKE_CURRENT_SOURCE_DIR}/tests/bench_prefill_comm.cu")
+  target_include_directories(bench_prefill_comm PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(bench_prefill_comm PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(bench_prefill_comm PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(bench_prefill_comm PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
+onecat_add_test_if_exists(test_hier_tp4_cap "tests/test_hier_tp4_cap")
+onecat_add_test_if_exists(test_hier_multirow_plan "tests/test_hier_multirow_plan")
+onecat_add_test_if_exists(test_hier_bigchunk_plan "tests/test_hier_bigchunk_plan")
+
+# Manual single-GPU lever-3 kernel test (auditor L3-2; not a CTest: it uses a GPU and runs only
+# under the lab GPU lock with the pre-flight; see lab-notes optb/prefill-comm/LEVER3-RUNLIST.md).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_dcp_localkv.cu")
+  add_executable(test_mla_dcp_localkv "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mla_dcp_localkv.cu")
+  target_include_directories(test_mla_dcp_localkv PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_compile_options(test_mla_dcp_localkv PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -Wno-deprecated-gpu-targets -Xcompiler=-fPIC --expt-relaxed-constexpr>)
+  set_target_properties(test_mla_dcp_localkv PROPERTIES CUDA_ARCHITECTURES "70" BUILD_RPATH "\$ORIGIN")
+  target_link_libraries(test_mla_dcp_localkv PRIVATE 1cat_sm70 CUDA::cudart pthread m)
+endif()
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
