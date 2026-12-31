@@ -493,6 +493,42 @@ pub fn optimize_layer(
     best.map(|(_, o)| o).unwrap_or_else(|| init.to_vec())
 }
 
+/// Minimizes the pair surrogate alone over `cfg.restarts` starts (`stats.co` may hold any
+/// non-negative pair weights, see `ep_balance`). `init` is the LPT placement, also the first start.
+pub fn optimize_pairs(
+    stats: &CoStats,
+    tp: usize,
+    bytes: &[u64],
+    init: &[usize],
+    cfg: &OptConfig,
+) -> Vec<usize> {
+    let mut rng = Rng(cfg.seed);
+    let mut best: Option<(f64, Vec<usize>)> = None;
+    let mut cap = vec![0u64; tp];
+    for (&b, &r) in bytes.iter().zip(init) {
+        cap[r] += b;
+    }
+    let cap = cap.iter().copied().max().unwrap_or(0)
+        + match cfg.budget {
+            Budget::Exact => 0,
+            Budget::Slack(s) => s,
+        };
+    for start in 0..cfg.restarts.max(1) {
+        let owner = if start == 0 {
+            init.to_vec()
+        } else {
+            shuffle_within_classes(init, bytes, &mut rng)
+        };
+        let mut s = Sur::new(stats, tp, bytes, cap, cfg, owner);
+        s.descend(cfg.max_passes);
+        let j: f64 = (0..stats.e).map(|e| s.w[e * tp + s.owner[e]]).sum();
+        if best.as_ref().is_none_or(|(b, _)| j < *b - 1e-12) {
+            best = Some((j, s.owner));
+        }
+    }
+    best.map(|(_, o)| o).unwrap_or_else(|| init.to_vec())
+}
+
 /// Held-out style metrics of one placement on one layer's routes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LayerEval {

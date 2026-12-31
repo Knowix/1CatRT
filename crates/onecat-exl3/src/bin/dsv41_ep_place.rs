@@ -7,6 +7,16 @@
 //                  [--batch 1] [--slack-mib 0] [--restarts 8] [--passes 30] [--refine 16]
 //                  [--seed 1] [--threads 4] [--cost-us 16.4,103.8,...]
 //                  [--placement in.map] [--freq-csv freq.csv]
+//                  [--objective slots|barrier] [--folds 8] [--same-text 16-21,22-25]
+//                  [--gate-prior 0.5] [--min-cut-pct 0]
+//
+// --objective barrier (#90, `ep_balance`): places experts for the shortest predicted wait in the
+// MoE all-reduce at 1-4 rows per step, for any --tp, always with every rank's LPT bytes. Every
+// prompt is scored once by a map fitted without it (--folds; --same-text names inclusive ranges
+// of logged prompts that share text, which stay in one fold). --out is refused unless the
+// held-out cut is at least --min-cut-pct at every row count under both cost models. Uses
+// --restarts (default 100 here), --passes and --seed; --holdout, --batch, --refine, --cost-us
+// and --slack-mib belong to the default objective (slots of single tokens).
 //
 // RUN_DIR holds the engine's `route_r<rank>.bin` (ONECAT_DSV41_ROUTE_LOG_DIR). Every rank's log is
 // compared with the lowest rank's (the router runs on every rank: ids must match); the lowest
@@ -42,6 +52,10 @@ use onecat_exl3::placement::{
 use onecat_exl3::plan::{expert_linears, place_experts_lpt};
 use onecat_exl3::route_log::{LayerRoutes, parse_log};
 
+#[path = "dsv41_ep_place/barrier.rs"]
+mod barrier;
+use barrier::{Barrier, fit_barrier};
+
 const MIB: f64 = (1u64 << 20) as f64;
 
 struct Args {
@@ -61,6 +75,7 @@ struct Args {
     slack_mib: Option<u64>,
     cfg: OptConfig,
     cost: CostModel,
+    barrier: Option<Barrier>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -101,6 +116,11 @@ fn parse_args() -> Result<Args> {
         "cost-us",
         "placement",
         "freq-csv",
+        "objective",
+        "folds",
+        "same-text",
+        "gate-prior",
+        "min-cut-pct",
     ];
     if let Some(k) = kv.keys().find(|k| !known.contains(&k.as_str())) {
         bail!("unknown option --{k}");
@@ -133,7 +153,36 @@ fn parse_args() -> Result<Args> {
         refine_candidates: num("refine", 16)? as usize,
         seed: num("seed", 1)?,
     };
+    let only = |bad: &[&str], why: &str| match bad.iter().find(|k| kv.contains_key(**k)) {
+        Some(k) => bail!("--{k} {why}"),
+        None => Ok(()),
+    };
+    let barrier = match one("objective").as_deref() {
+        None | Some("slots") => {
+            only(
+                &["folds", "same-text", "gate-prior", "min-cut-pct"],
+                "needs --objective barrier",
+            )?;
+            None
+        }
+        Some("barrier") => {
+            only(
+                &[
+                    "holdout",
+                    "batch",
+                    "refine",
+                    "cost-us",
+                    "slack-mib",
+                    "placement",
+                ],
+                "does not apply to --objective barrier",
+            )?;
+            Some(Barrier::parse(&one)?)
+        }
+        Some(o) => bail!("--objective {o}: expected 'slots' or 'barrier'"),
+    };
     Ok(Args {
+        barrier,
         exl3_dir: one("exl3-dir").context("--exl3-dir is required")?.into(),
         log_dirs: kv
             .get("log-dir")
@@ -450,22 +499,24 @@ fn main() -> Result<()> {
         routes.iter().all(|r| r.tokens() > 0),
         "a layer has no logged token"
     );
-    let _ = writeln!(
-        rep,
-        "prompts used: {prompts} (skipped {skip}); held out: every {}th; budget {:?}; batch {}; \
-         restarts {}; refine {}; cost us by slot count [{}]",
-        a.holdout,
-        a.cfg.budget,
-        a.cfg.batch,
-        a.cfg.restarts,
-        a.cfg.refine_candidates,
-        a.cost
-            .us
-            .iter()
-            .map(|v| format!("{v:.1}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    if a.barrier.is_none() {
+        let _ = writeln!(
+            rep,
+            "prompts used: {prompts} (skipped {skip}); held out: every {}th; budget {:?}; batch {}; \
+             restarts {}; refine {}; cost us by slot count [{}]",
+            a.holdout,
+            a.cfg.budget,
+            a.cfg.batch,
+            a.cfg.restarts,
+            a.cfg.refine_candidates,
+            a.cost
+                .us
+                .iter()
+                .map(|v| format!("{v:.1}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     let h = a.holdout;
     let held = move |s: u32| h > 0 && (s - skip) % h == h - 1;
     let batches = [4usize, 8];
@@ -486,28 +537,36 @@ fn main() -> Result<()> {
             .with_context(|| format!("{}", p.display()))?;
         let _ = writeln!(rep, "wrote {}", p.display());
     }
-    if h > 0 {
-        let train: Vec<LayerRoutes> = routes.iter().map(|r| filter(r, |s| !held(s))).collect();
-        let test: Vec<LayerRoutes> = routes.iter().map(|r| filter(r, held)).collect();
-        if test.iter().all(|r| r.tokens() > 0) && train.iter().all(|r| r.tokens() > 0) {
-            let o = fit(&train);
-            summary(
-                &mut rep,
-                "Held-out prompts (fit on the others): the estimate",
-                &eval_all(&test, &lpt.owners),
-                &eval_all(&test, &o),
-            );
-        } else {
-            let _ = writeln!(rep, "\n(too few prompts for a held-out split)");
+    let mut cut = None;
+    let owners = if let Some(b) = &a.barrier {
+        let (o, c) = fit_barrier(&a, b, &st, &lins, &routes, (&bytes, &init), &mut rep)?;
+        cut = Some((c, b.min_cut_pct));
+        o
+    } else {
+        if h > 0 {
+            let train: Vec<LayerRoutes> = routes.iter().map(|r| filter(r, |s| !held(s))).collect();
+            let test: Vec<LayerRoutes> = routes.iter().map(|r| filter(r, held)).collect();
+            if test.iter().all(|r| r.tokens() > 0) && train.iter().all(|r| r.tokens() > 0) {
+                let o = fit(&train);
+                summary(
+                    &mut rep,
+                    "Held-out prompts (fit on the others): the estimate",
+                    &eval_all(&test, &lpt.owners),
+                    &eval_all(&test, &o),
+                );
+            } else {
+                let _ = writeln!(rep, "\n(too few prompts for a held-out split)");
+            }
         }
-    }
-    let owners = fit(&routes);
-    summary(
-        &mut rep,
-        "All prompts, fit on all (in-sample: optimistic)",
-        &eval_all(&routes, &lpt.owners),
-        &eval_all(&routes, &owners),
-    );
+        let owners = fit(&routes);
+        summary(
+            &mut rep,
+            "All prompts, fit on all (in-sample: optimistic)",
+            &eval_all(&routes, &lpt.owners),
+            &eval_all(&routes, &owners),
+        );
+        owners
+    };
     let map = PlacementMap {
         tp: a.tp,
         num_experts: a.experts,
@@ -534,17 +593,11 @@ fn main() -> Result<()> {
                 .map_or(String::new(), |p| p.display().to_string())
         );
     }
-    let moved: usize = (0..a.layers)
-        .map(|l| {
-            (0..a.experts)
-                .filter(|&e| map.owners[l][e] != lpt.owners[l][e])
-                .count()
-        })
-        .sum();
     let _ = writeln!(
         rep,
-        "\nmap: {moved} of {} expert placements differ from LPT; routed MiB per rank: map {:?} vs \
+        "\nmap: {} of {} expert placements differ from LPT; routed MiB per rank: map {:?} vs \
          LPT {:?}; above the fullest LPT rank: {:.1} MiB (slack {:?} MiB)",
+        pb.moved,
         a.layers * a.experts,
         pb.map
             .iter()
@@ -557,13 +610,29 @@ fn main() -> Result<()> {
         pb.excess_over_lpt() as f64 / MIB,
         a.slack_mib
     );
-    if let Some(p) = &a.out {
+    if cut.is_some() {
+        ensure!(
+            pb.excess_over_own_lpt() == 0,
+            "a rank holds more than its LPT bytes"
+        );
+        let _ = writeln!(
+            rep,
+            "every rank holds exactly its LPT bytes: {}",
+            pb.map == pb.lpt
+        );
+    }
+    // No map without a predicted gain, unless a negative --min-cut-pct asks for one.
+    let refused = cut.filter(|&(c, min)| c < min || (c <= 0.0 && min >= 0.0));
+    if let (Some(p), None) = (&a.out, refused) {
         std::fs::write(p, map.to_text()).with_context(|| format!("{}", p.display()))?;
         let _ = writeln!(rep, "wrote {}", p.display());
     }
     print!("{rep}");
     if let Some(p) = &a.report {
         std::fs::write(p, &rep).with_context(|| format!("{}", p.display()))?;
+    }
+    if let Some((c, min)) = refused {
+        bail!("no map written: held-out cut {c:.1} % does not reach --min-cut-pct {min}");
     }
     Ok(())
 }

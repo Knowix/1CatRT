@@ -333,6 +333,8 @@ pub fn layer_expert_bytes(
 pub struct PlacementBytes {
     pub map: Vec<u64>,
     pub lpt: Vec<u64>,
+    /// Experts the map puts on another rank than LPT does (0: the map changes nothing).
+    pub moved: usize,
 }
 
 impl PlacementBytes {
@@ -347,6 +349,36 @@ impl PlacementBytes {
             .max()
             .unwrap_or(0)
     }
+
+    /// Bytes above the rank's own LPT bytes on the worst rank: 0 means no GPU holds more than it
+    /// does without the map, whatever else shares that GPU's memory.
+    pub fn excess_over_own_lpt(&self) -> u64 {
+        self.map
+            .iter()
+            .zip(&self.lpt)
+            .map(|(&m, &l)| m.saturating_sub(l))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The load-time budget: without a slack no rank may exceed its own LPT bytes; with one, no
+    /// rank may exceed the fullest LPT rank plus `slack_mib`.
+    pub fn check_budget(&self, slack_mib: Option<u64>) -> Result<()> {
+        let (excess, limit) = match slack_mib {
+            Some(s) => (self.excess_over_lpt(), s << 20),
+            None => (self.excess_over_own_lpt(), 0),
+        };
+        let mib = |b: &[u64]| -> Vec<f64> { b.iter().map(|&x| x as f64 / 1048576.0).collect() };
+        ensure!(
+            excess <= limit,
+            "placement map puts {:.1} MiB more routed experts on a rank than its budget \
+             (map {:?} MiB, LPT {:?} MiB, slack {slack_mib:?} MiB)",
+            excess as f64 / 1048576.0,
+            mib(&self.map),
+            mib(&self.lpt)
+        );
+        Ok(())
+    }
 }
 
 pub fn placement_bytes(
@@ -357,6 +389,7 @@ pub fn placement_bytes(
     let mut out = PlacementBytes {
         map: vec![0; map.tp],
         lpt: vec![0; map.tp],
+        moved: 0,
     };
     for l in layers {
         let b0 = layer_expert_bytes(src.main_lins, l, map.num_experts)?;
@@ -365,6 +398,7 @@ pub fn placement_bytes(
         for (e, &r) in map.layer(l)?.iter().enumerate() {
             out.map[r] += b[e];
             out.lpt[lpt[e]] += b0[e];
+            out.moved += usize::from(r != lpt[e]);
         }
     }
     Ok(out)
@@ -446,12 +480,21 @@ mod tests {
         let b = PlacementBytes {
             map: vec![10, 12],
             lpt: vec![11, 11],
+            moved: 1,
         };
         assert_eq!(b.excess_over_lpt(), 1);
+        assert_eq!(b.excess_over_own_lpt(), 1);
         let same = PlacementBytes {
             map: vec![11, 10],
             lpt: vec![10, 11],
+            moved: 1,
         };
         assert_eq!(same.excess_over_lpt(), 0);
+        // Rank 0 still grows by one byte over its own default.
+        assert_eq!(same.excess_over_own_lpt(), 1);
+        assert!(same.check_budget(None).is_err());
+        assert!(same.check_budget(Some(0)).is_ok());
+        assert!(b.check_budget(Some(0)).is_err());
+        assert!(b.check_budget(Some(1)).is_ok());
     }
 }
