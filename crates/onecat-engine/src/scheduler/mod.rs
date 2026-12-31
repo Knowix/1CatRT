@@ -500,6 +500,19 @@ impl ContinuousScheduler {
         self.waiting.len()
     }
 
+    /// KV pool, running requests (id, tokens generated) and waiting ids, for `examples/scheduler_sim`.
+    #[doc(hidden)]
+    pub fn trace_state(&self) -> (&PagedKvPool, Vec<(u64, usize)>, Vec<u64>) {
+        let running = self.running.iter();
+        (
+            &self.kv_pool,
+            running
+                .map(|q| (q.req.id, q.generated_tokens.len()))
+                .collect(),
+            self.waiting.iter().map(|w| w.req.id).collect(),
+        )
+    }
+
     pub fn kv_blocks_free(&self) -> usize {
         self.kv_pool.free_blocks()
     }
@@ -1302,3 +1315,7 @@ mod hybrid_checkpoint_tests;
 #[cfg(test)]
 #[path = "prefix_share_tests.rs"]
 mod prefix_share_tests;
+
+#[cfg(test)]
+#[path = "prefix_evict_repeat_tests.rs"]
+mod prefix_evict_repeat_tests;

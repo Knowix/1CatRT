@@ -331,15 +331,28 @@ pub fn active_structured_prefix(
             tail
         }
     } else if implicit_thinking {
-        let close_candidates = [
-            ("</think>", false),
-            ("[/THINK]", false),
-            ("<channel|>", false),
-            ("<|content_text|>", false),
-            ("<|end_message|>", true),
-        ];
+        let allow_thinking_end = trimmed.starts_with("<thinking>");
+        let close_candidates: &[(&str, bool)] = if allow_thinking_end {
+            &[
+                ("</think>", false),
+                ("</thinking>", false),
+                ("[/THINK]", false),
+                ("<channel|>", false),
+                ("<|content_text|>", false),
+                ("<|end_message|>", true),
+            ]
+        } else {
+            &[
+                ("</think>", false),
+                ("[/THINK]", false),
+                ("<channel|>", false),
+                ("<|content_text|>", false),
+                ("<|end_message|>", true),
+            ]
+        };
         let (_, end_off, via_end_msg) = close_candidates
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(|(tag, is_end)| prefix.find(tag).map(|i| (i, i + tag.len(), is_end)))
             .min_by_key(|&(i, _, _)| i)?;
         let tail = &prefix[end_off..];
@@ -655,5 +668,15 @@ mod tests {
         assert_eq!(llg.forced_tokens_for_prefix("", total), vec![9, 1256, 32]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_prefix_closes_on_paired_thinking_only_when_opened_at_start() {
+        assert!(active_structured_prefix("<thinking>draft", true, true).is_none());
+        assert_eq!(
+            active_structured_prefix("<thinking>draft</thinking>\n{\"a\":1}", true, true),
+            Some("{\"a\":1}")
+        );
+        assert!(active_structured_prefix("a <thinking>b</thinking> c", true, true).is_none());
     }
 }
