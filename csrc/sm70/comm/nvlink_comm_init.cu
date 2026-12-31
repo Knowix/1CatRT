@@ -858,8 +858,9 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
-    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4) {
+    // Host-mapped PCIe: same reasoning as p2p_all_gather (no per-word LL spin grid).
+    if (!g.host_mapped && (W == 2 || W == 4) && slice_bytes >= 8u &&
+        (slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= kAgLlChanU4) {
       if (W == 4) {
         p2p_alltoall_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(
             tbl, sb, rb, slice_bytes, self);
