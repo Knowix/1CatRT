@@ -12,7 +12,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use onecat_models::MtpSyncInput;
+use onecat_models::{GraphKvLimits, MtpSyncInput};
 use parking_lot::Mutex;
 #[cfg(test)]
 use tokenizers::Tokenizer;
@@ -51,9 +51,10 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
     mut graph_buckets: Vec<usize>,
     mut mtp_graph_buckets: Vec<usize>,
     mut mtp_steps: usize,
-    mut graph_max_kv_len: i32,
+    graph_max_kv_len: impl Into<GraphKvLimits>,
     mut lane_pool: Option<LaneWorkerPool>,
 ) {
+    let mut graph_max_kv_len: GraphKvLimits = graph_max_kv_len.into();
     let exit_guard = CoordinatorExitGuard::new(&shared);
     if worker_done_rxs.is_empty() {
         scheduler.abort_all_requests();
@@ -740,6 +741,10 @@ mod control_tests;
 mod cancel_tests;
 
 #[cfg(test)]
+#[path = "single_node_lookahead_tests.rs"]
+mod lookahead_tests;
+
+#[cfg(test)]
 #[path = "single_node_lifecycle_tests.rs"]
 mod lifecycle_tests;
 
@@ -750,3 +755,7 @@ mod lane_stats_tests;
 #[cfg(test)]
 #[path = "single_node_lane_wake_tests.rs"]
 mod lane_wake_tests;
+
+#[cfg(test)]
+#[path = "single_node_long_graph_tests.rs"]
+mod long_graph_tests;
