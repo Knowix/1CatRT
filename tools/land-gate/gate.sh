@@ -5,8 +5,9 @@
 # Env: NEEDS_JSON (the workflow's toJSON(needs)), GITLEAKS (binary, default gitleaks).
 set -euo pipefail
 export LC_ALL=C
-MAX_LINES=400
-MAX_FILES=20
+MAX_LINES=400   # outside tests and docs
+MAX_FILES=20    # outside tests and docs
+MAX_TOTAL=1000  # everything except generated kernels
 here="$(cd "$(dirname "$0")" && pwd)"
 base="$(git merge-base "$1" "$2")"
 head="$(git rev-parse --verify "$2^{commit}")"
@@ -23,11 +24,9 @@ if [ -z "${NEEDS_JSON:-}" ]; then
   row "Build and tests" "not run" "no NEEDS_JSON (local run)"
 else
   results="$(jq -r 'to_entries | map("\(.key): \(.value.result)") | join(", ")' <<< "$NEEDS_JSON")"
-  if jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON" > /dev/null; then
-    row "Build and tests" pass "$results"
-  else
-    row "Build and tests" FAIL "$results"
-  fi
+  result=FAIL
+  if jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON" > /dev/null; then result=pass; fi
+  row "Build and tests" "$result" "$results"
 fi
 
 # --- Secrets: every commit in the range, so a key that was added and then removed still counts ---
@@ -48,8 +47,29 @@ else
 fi
 
 # --- Size and protected paths ---
+# Changed lines of <path> inside top-level `#[cfg(test)] mod x { .. }` blocks. rustfmt, which CI enforces,
+# puts the closing brace in column 1; anything unusual is not recognized and so counts as code.
+inline_test_lines() {
+  { blob "$base" "$1"; echo '@@next'; blob "$head" "$2"; echo '@@next'
+    git diff --text -M -U0 "$base" "$head" -- "$1" "$2"; } | awk '
+    $0 == "@@next" { part++; start = NR; on = 0; next }
+    part < 2 {
+      line = NR - start
+      if ($0 == "#[cfg(test)]") cfg = line
+      else if (/^mod [a-z0-9_]+ \{$/ && cfg == line - 1) on = inside[part, cfg] = 1
+      if (on) inside[part, line] = 1
+      if (/^}/) on = 0
+    }
+    part == 2 && /^@@ / {
+      for (side = 0; side < 2; side++) {
+        split(substr($(side + 2), 2), r, ","); n = r[2] == "" ? 1 : r[2]
+        for (i = 0; i < n; i++) if ((side, r[1] + i) in inside) count++
+      }
+    }
+    BEGIN { part = 0 } END { print count + 0 }'
+}
 mapfile -t generated < <(sed 's/#.*//; s/[[:space:]]*$//; /^$/d' "$here/generated_allowlist.txt")
-lines=0 test_lines=0 files=0
+total=0 lines=0 files=0
 while IFS= read -r -d '' rec; do
   IFS=$'\t' read -r add del path <<< "$rec"
   if [ -z "$path" ]; then IFS= read -r -d '' old; IFS= read -r -d '' path; else old="$path"; fi  # rename
@@ -64,49 +84,46 @@ while IFS= read -r -d '' rec; do
   done
   # shellcheck disable=SC2053  # the right side is a glob on purpose
   for g in "${generated[@]}"; do if [[ "$path" == $g ]]; then continue 2; fi; done
-  files=$((files + 1)) lines=$((lines + add + del))
-  if [[ "$path" =~ (^|/)tests?(/|\.rs$)|_tests?\.rs$|(^|/)test_[^/]*$ ]]; then test_lines=$((test_lines + add + del)); fi
+  changed=$((add + del)) total=$((total + add + del))
+  case "$path" in
+    *.md|tests/*|*/tests/*|*_test.rs|*_tests.rs|*/tests.rs|tools/land-gate/test_*.sh) continue ;;
+    *.rs)
+      inline="$(inline_test_lines "$old" "$path")"
+      if [ "$inline" -gt 0 ] && [ "$inline" = "$changed" ]; then continue; fi
+      changed=$((changed - inline)) ;;
+  esac
+  files=$((files + 1)) lines=$((lines + changed))
 done < <(git diff --numstat -z -M "$base" "$head")
-size="$lines lines ($((lines - test_lines)) outside test files) in $files files; limit $MAX_LINES lines, $MAX_FILES files"
-if [ "$lines" -gt "$MAX_LINES" ] || [ "$files" -gt "$MAX_FILES" ]; then row Size FAIL "$size"; else row Size pass "$size"; fi
+size="$lines of $MAX_LINES code lines, $files of $MAX_FILES code files, $total of $MAX_TOTAL total lines"
+result=pass
+if [ "$lines" -gt "$MAX_LINES" ] || [ "$files" -gt "$MAX_FILES" ] || [ "$total" -gt "$MAX_TOTAL" ]; then result=FAIL; fi
+row Size "$result" "$size"
 
-# --- New dependencies: "<table>.<crate>" in Cargo.toml, crate names and sources in Cargo.lock ---
-deps() {
-  blob "$1" "$2" | awk '
-    /^[ \t]*\[/ {
-      t = $0; sub(/#.*/, "", t); gsub(/[][ \t"]/, "", t); dep = t ~ /(^|\.)(dev-|build-)?dependencies$|^patch\./
-      if (t ~ /(^|\.)(dev-|build-)?dependencies\./) print t
-    }
-    dep && match($0, /^[ \t]*"?[A-Za-z0-9_.-]+"?[ \t]*=/) {
-      k = substr($0, RSTART, RLENGTH); gsub(/[ \t"=]/, "", k); sub(/\..*/, "", k); print t "." k
-    }
-    t == "package" && /^name = / { crate = $3 }
-    t == "package" && /^source = / { sub(/#.*/, "", $3); print crate, $3 }' | sort -u
-}
+# --- New external crates ---
 while IFS= read -r f; do
-  while IFS= read -r d; do high+=("new dependency in $f: $d"); done < <(comm -13 <(deps "$base" "$f") <(deps "$head" "$f"))
+  "$here/external_crates.sh" "$base" "$f" > "$tmp/before"
+  "$here/external_crates.sh" "$head" "$f" > "$tmp/after"
+  while IFS= read -r crate; do high+=("new external crate in $f: $crate"); done < <(comm -13 "$tmp/before" "$tmp/after")
 done < <(git diff --no-renames --name-only "$base" "$head" -- '*Cargo.toml' '*Cargo.lock')
 
 # --- Tier 2: a perf PR needs before and after numbers in a Benchmark section ---
-is_perf=unknown
+is_perf=false perf=pass why="not a perf PR"
 if [ -n "$pr" ]; then
   is_perf="$(jq --arg w "$perf_words" '(.title | test("^perf"; "i")) or any(.labels[]; .name == "perf")
     or ((.body // "") | test($w; "i"))' "$pr")"
-fi
-if [ -z "$pr" ]; then
-  row "Perf evidence" "not run" "no PR metadata"
-elif [ "$is_perf" != true ]; then
-  row "Perf evidence" pass "not a perf PR"
 else
+  perf="not run" why="no PR metadata"
+fi
+if [ "$is_perf" = true ]; then
+  why="perf PR with a Benchmark section"
   section="$(jq -r '.body // ""' "$pr" | tr -d '\r' | awk '
     /^#+ / { level = length($1); if (on && level <= on) on = 0; if (!on && tolower($0) ~ /benchmark/) on = level; next } on')"
   numbers="$(grep -aoE '(^|[^A-Za-z0-9.])[0-9][0-9,]*(\.[0-9]+)?(ms|us|s|%|K)?($|[^A-Za-z0-9])' <<< "$section" | wc -l || true)"
-  if grep -qi before <<< "$section" && grep -qi after <<< "$section" && [ "$numbers" -ge 2 ]; then
-    row "Perf evidence" pass "perf PR with a Benchmark section"
-  else
-    row "Perf evidence" FAIL "perf PR without before and after numbers in a Benchmark section"
+  if ! grep -qi before <<< "$section" || ! grep -qi after <<< "$section" || [ "$numbers" -lt 2 ]; then
+    perf=FAIL why="perf PR without before and after numbers in a Benchmark section"
   fi
 fi
+row "Perf evidence" "$perf" "$why"
 
 risk=low
 if [ "${#high[@]}" -gt 0 ]; then risk=high; fi

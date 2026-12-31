@@ -25,18 +25,35 @@ A PR can also edit the job itself, so check that `git diff --name-only` shows no
 | Build and tests | `lint` or `build-and-test` did not succeed |
 | Secret scan | gitleaks finds a secret in any commit of the PR; `gitleaks:allow` comments are ignored |
 | Tests kept | A test is deleted or renamed, newly ignored, skipped or put behind a `cfg`, or a threshold is loosened |
-| Size | More than 400 changed lines (added + deleted) or 20 files, tests included; globs in `generated_allowlist.txt` do not count |
+| Size | More than 400 code lines or 20 code files, or more than 1,000 lines in total |
 | Perf evidence | A perf PR has no `Benchmark` heading followed by "before", "after" and at least two numbers |
 
 A perf PR has the label `perf`, a title starting with "perf", or wording such as "faster", "speedup" or "tok/s" in its body.
 After editing the title, body or labels, re-run the job.
 
+### Size
+
+Lines are added + deleted. Globs in `generated_allowlist.txt` count toward nothing. The 400-line and 20-file limits
+also leave out tests and docs, but the 1,000-line cap includes them:
+
+- **Tests:** anything under `tests/`, `*_test.rs`, `*_tests.rs`, `tests.rs`, `tools/land-gate/test_*.sh`, and lines
+  inside a top-level `#[cfg(test)] mod x { .. }` block.
+- **Docs:** `*.md`.
+
+None of these exclusions apply to the secret scan or the test check.
+
+### Risk
+
 These never fail the job, but set `risk=high`:
 
 - Any change to `.github/`, `tools/land-gate/`, `LICENSE*` or `.gitleaks*`, and any binary file.
 - A `README*` line that claims a speedup.
-- A new entry in any `Cargo.toml` dependency table, or a new external crate or source in `Cargo.lock`.
-  Path and workspace dependencies count, because they change what a crate can reach. Version bumps do not.
+- A new external crate: a registry or git dependency that is new to a `Cargo.toml` dependency table, or a crate or
+  source that is new to `Cargo.lock`. `workspace = true` is looked up in the workspace manifest. Moving a dependency
+  from a path to a registry or git source counts.
+
+Path and workspace-internal crates, version bumps and new git revisions do not count. A crate that one member already
+uses does count when another member, or another table such as `[dev-dependencies]`, starts to use it.
 
 `main`'s copy of these scripts judges each PR, so a change to them takes effect only after it lands.
 

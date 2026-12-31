@@ -65,12 +65,58 @@ gate "protected path: tools/land-gate/gate.sh" 0 tools/land-gate/gate.sh a b
 gate "protected path: LICENSE" 0 LICENSE a b
 gate "README performance claim" 0 README.md a 'Now 2x faster'
 gate "risk=low" 0 README.md a 'Fix a typo'
-gate "dev-dependencies.b" 0 c/Cargo.toml $'[dependencies]\na = "1"' $'[dependencies]\na = "2"\n[dev-dependencies]\nb.workspace = true'
-gate "target.cfg(unix).dependencies.b" 0 c/Cargo.toml '' $'[target."cfg(unix)".dependencies.b]\nversion = "1"'
-gate "risk=low" 0 c/Cargo.toml $'[dependencies]\na = "1"' $'[dependencies]\na = "2"\n[features]\nb = []'
-gate "new dependency in Cargo.lock" 0 Cargo.lock '' $'[[package]]\nname = "z"\nsource = "registry"'
-gate "400 lines" 0 src/a.rs '' "$(seq 399)"  # the empty line that seq replaces is the 400th
-gate "| Size | FAIL | 401 lines" 1 src/a.rs '' "$(seq 400)"
+# deps <expected crate, or ""> <member before> <member after> [workspace before] [workspace after]
+deps() {
+  local n=0 ws='[workspace.dependencies]
+ext = "1"
+int = { path = "int" }'
+  for pair in "$2|${4:-$ws}" "$3|${5:-${4:-$ws}}"; do
+    commit crates/Cargo.toml "[workspace]
+${pair#*|}"
+    mkdir -p crates/a; printf '%s\n' "${pair%|*}" > crates/a/Cargo.toml; git add -A; git commit -q --amend -m "$((n += 1))"
+  done
+  echo '{"title":"fix: x","labels":[]}' > .git/pr.json
+  out="$("$here/gate.sh" HEAD~1 HEAD .git/pr.json 2>&1)" && rc=0 || rc=$?
+  if [ -z "$1" ]; then want="risk=low"; else want="$1"; fi
+  if [ "$rc" = 0 ] && [[ "$out" == *"$want"* ]]; then report ok; else report bad "deps [$1] $2 => $3" "rc=$rc $out"; fi
+}
+d='[dependencies]' dev='[dev-dependencies]' build='[build-dependencies]'
+deps "dependencies: z (registry)" "$d" "$d"$'\nz = "1"'
+deps "dependencies: ext (registry)" "$d" "$d"$'\next.workspace = true'
+deps "dev-dependencies: ext (registry)" "$d" "$dev"$'\next = { workspace = true, features = ["x"] }'
+deps "build-dependencies: z (registry)" "$d" "$build"$'\nz = { version = "1", features = [\n  "path",\n] }'
+deps "target.cfg(unix).dependencies: z (registry)" "$d" $'[target."cfg(unix)".dependencies.z]\nversion = "1"'
+deps "dependencies: z (registry)" "$d" "$d"$'\nz = "1" # path = "../z"'
+deps "dependencies: evil (registry)" "$d"$'\nz = "1"' "$d"$'\nz = { package = "evil", version = "1" }'
+deps "" "$d" "$d"$'\nint.workspace = true'
+deps "" "$d" "$dev"$'\nint = { workspace = true, features = ["test-support"] }\n[features]\nz = []'
+deps "" "$d" "$d"$'\nz = { features = [\n  "x",\n], path = "../z" }\n[dev-dependencies.y]\npath = "../y"'
+deps "" "$d"$'\nz = "1"\ny = { git = "https://e.com/y", rev = "a" }' "$d"$'\nz = { version = "2" }\ny = { git = "https://e.com/y", rev = "b" }'
+deps 'z (git = "https://e.com/z")' "$d"$'\nz = "1"' "$d"$'\nz = { git = "https://e.com/z" }'
+deps "z (registry)" "$d"$'\nz = { path = "../z" }' "$d"$'\nz = "1"'
+deps "workspace.dependencies: int (registry)" "$d"$'\nint.workspace = true' "$d"$'\nint.workspace = true' \
+  $'[workspace.dependencies]\nint = { path = "int" }' $'[workspace.dependencies]\nint = "1"'
+lock=$'[[package]]\nname = "a"\nversion = "1"\nsource = "registry+u"'
+gate "new external crate in Cargo.lock: z (registry+u)" 0 Cargo.lock "$lock" "$lock"$'\n[[package]]\nname = "z"\nsource = "registry+u"'
+gate "new external crate in Cargo.lock: a (git+v)" 0 Cargo.lock "$lock" "${lock/registry+u/git+v?rev=1#1}"
+gate "risk=low" 0 Cargo.lock "$lock" "${lock/'"1"'/'"2"'}"$'\n[[package]]\nname = "internal"\nversion = "1"'
+
+s() { seq "$(($1 - 1))"; }  # replacing the empty line with n - 1 lines changes n lines
+gate "Size | pass | 400 of 400 code lines, 1 of 20 code files, 400 of 1000 total" 0 src/a.rs '' "$(s 400)"
+gate "Size | FAIL | 401 of 400 code lines" 1 src/a.rs '' "$(s 401)"
+for f in tests/a.cu crates/a/tests/x/y.rs src/a_test.rs src/a_tests.rs src/a/tests.rs docs/a.md; do
+  gate "Size | pass | 0 of 400 code lines, 0 of 20 code files, 1000 of 1000" 0 $f '' "$(s 1000)"
+  gate "Size | FAIL | 0 of 400 code lines, 0 of 20 code files, 1001 of 1000" 1 $f '' "$(s 1001)"
+done
+gate "Size | FAIL | 401 of 400" 1 src/latests.rs '' "$(s 401)"
+inline=$'fn a() {}\n\n#[cfg(test)]\nmod tests {\n    // x\n}'
+gate "Size | pass | 0 of 400 code lines, 0 of 20 code files, 501 of 1000" 0 src/a.rs "$inline" "${inline/'    // x'/"$(s 501)"}"
+gate "Size | pass | 2 of 400 code lines, 1 of 20 code files, 4 of 1000" 0 src/a.rs "$inline" "${inline/'// x'/'// y'}"$'\nfn b() {}\nfn c() {}'
+gate "Size | FAIL | 501 of 400 code lines" 1 src/a.rs "$inline" "$inline"$'\n'"$(seq 501)"
+commit src/a.rs x; mkdir many; for i in $(seq 21); do echo x > "many/$i.rs"; done; git add -A; git commit -q -m many
+out="$("$here/gate.sh" HEAD~1 HEAD 2>&1 || true)"
+if [[ "$out" == *"Size | FAIL | 21 of 400 code lines, 21 of 20 code files"* ]]; then report ok; else report bad "21 files" "$out"; fi
+
 gate "Perf evidence | FAIL" 1 src/a.rs a b 'Perf(moe): x'
 gate "Perf evidence | FAIL" 1 src/a.rs a b 'fix: x' '' perf
 gate "Perf evidence | FAIL" 1 src/a.rs a b 'fix: x' $'Now 12 tok/s\n## Benchmark\nbefore and after: TBD'
