@@ -18,6 +18,7 @@ pub mod spec_driver;
 pub mod spec_selector;
 pub mod spec_timing;
 pub mod step_io;
+pub(crate) mod step_io_ragged;
 mod step_io_ring;
 pub mod vision_bridge;
 

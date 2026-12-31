@@ -183,7 +183,7 @@ impl StepDeviceStaging {
         })
     }
 
-    fn opt_flags(&self) -> [bool; 3] {
+    pub(super) fn opt_flags(&self) -> [bool; 3] {
         let (sl, t2s, st) = (
             &self.d_slot_mapping,
             &self.d_token_to_seq,
@@ -229,7 +229,7 @@ impl StepDeviceStaging {
         Ok(())
     }
 
-    fn begin_padded_prep(&mut self, clear_ring: bool) -> Result<()> {
+    pub(super) fn begin_padded_prep(&mut self, clear_ring: bool) -> Result<()> {
         if clear_ring {
             self.unregister_decode_ring();
         }
@@ -238,7 +238,13 @@ impl StepDeviceStaging {
         self.wait_active_bank_ready()
     }
 
-    fn copy_bt_row(&mut self, row: usize, src: &[i32], src_stride: usize, dst_stride: usize) {
+    pub(super) fn copy_bt_row(
+        &mut self,
+        row: usize,
+        src: &[i32],
+        src_stride: usize,
+        dst_stride: usize,
+    ) {
         let (len, s0, d0) = (
             src_stride.min(dst_stride),
             row * src_stride,

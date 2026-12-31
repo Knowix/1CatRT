@@ -906,6 +906,9 @@ impl ContinuousScheduler {
 
             let old_kv_len = seq.kv_len;
             self.adaptive_spec.observe_round(seq.req.id, j, k);
+            if self.spec_solo.is_some_and(|s| s.multi >= 2) {
+                self.multi_gate.observe(seq.req.id, j); // W30 spec_multi.rs
+            }
             stats.mtp_rounds += 1;
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;
@@ -953,6 +956,7 @@ impl ContinuousScheduler {
             }
         }
 
+        self.multi_round_done(b, k, drafts, stats.mtp_draft_accepted); // CP-89 P-2 spec_multi.rs
         self.free_finished_seqs(&finished_ids);
         if tracing::enabled!(target: "onecat_engine::step_batch", tracing::Level::DEBUG) {
             tracing::debug!(
@@ -1092,6 +1096,9 @@ impl ContinuousScheduler {
 
             let old_kv_len = seq.kv_len;
             self.adaptive_spec.observe_round(seq.req.id, j, k);
+            if self.spec_solo.is_some_and(|s| s.multi >= 2) {
+                self.multi_gate.observe(seq.req.id, j); // W30 spec_multi.rs
+            }
             stats.mtp_rounds += 1;
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;
@@ -1141,6 +1148,7 @@ impl ContinuousScheduler {
             }
         }
 
+        self.multi_round_done(b, k, drafts, stats.mtp_draft_accepted); // CP-89 P-2 spec_multi.rs
         self.free_finished_seqs(&finished_ids);
         if tracing::enabled!(target: "onecat_engine::step_batch", tracing::Level::DEBUG) {
             tracing::debug!(
