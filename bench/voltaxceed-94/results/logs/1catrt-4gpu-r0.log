@@ -1,0 +1,47 @@
++ $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 4 --devices 0,1,2,3 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+2026-12-31T14:46:35.708191Z  WARN onecat_plan::plan: NVLink full-mesh not detected across TP4 devices [0, 1, 2, 3]; using SM70 host-mapped zero-copy PCIe LL collectives (CUDA Graphs supported)
+2026-12-31T14:46:35.708380Z  INFO onecat_weights::auto_pack: cache HIT: reusing pre-packed .1cw weights pack_dir=$B/results/pack/d72560ffab5ee9f98edd5b3351951311 format="gguf" tp=4
+2026-12-31T14:46:35.710681Z  WARN onecat_plan::plan: NVLink full-mesh not detected across TP4 devices [0, 1, 2, 3]; using SM70 host-mapped zero-copy PCIe LL collectives (CUDA Graphs supported)
+=== 1Cat-vLLM 2.0.0 SM70 Execution Plan ===
+[1] Model      : Qwen2ForCausalLM (qwen35_dense, quant=gguf_native)
+[2] Hardware   : 4x Tesla V100-PCIE-32GB (SM70, min_sm_clk=1380 MHz, nvlink_mesh=false)
+[3] Parallel   : TP=4 PP=1 devices=[0, 1, 2, 3]
+[4] GEMM       : sm70_gguf_dp4a_decode + cublaslt_fp16_prefill
+[5] Attention  : flash_v100_paged_sm70 | SSM: none
+[6] MoE        : none (dense) | Comm: pcie_host_mapped_ll_sm70
+[7] KV Codec   : fp16 (block=16, pre-load est 115645 blocks = 1850304 tokens, 24.70 GiB)
+[8] VRAM/Rank  : total=31.73 GiB usable=28.56 GiB weights~=2.73 GiB scratch=1.12 GiB gdn=0.00 GiB
+[9] Runtime    : max_ctx=20480 max_conc=4 prefill_chunk=4096 prefix_cache=true
+[10] Graphs    : buckets=[1,2,4] | Spec: off | Sampler: sm70_gpu_sampler_topk_topp
+[11] Mini-PD   : disabled (model family qwen35_dense does not enable Same-GPU Mini-PD Prefill Lane)
+--- SM70 Acceleration Matrix ---
+[A1] GEMM      : gguf_dp4a                [ACTIVE  ] (SM70 native 15-format GGUF __dp4a decode + cuBLASLt FP16 prefill)
+[A2] MoE       : none                     [FALLBACK] (dense model (num_experts=0))
+[A3] LM-Head   : fp16_sharded             [ACTIVE  ] (vocab-sharded FP16/linear LM head across TP4)
+[A3] Top1      : device_argmax            [ACTIVE  ] (TP4 local_argmax + AllGather + reduce_local_argmax (no TP2/4 NVLink P2P-LL))
+[A4] Comm      : pcie_host_mapped_ll      [ACTIVE  ] (SM70 PCIe host-mapped zero-copy TP4 LL collectives (NVLink full-mesh absent; CUDA Graphs supported))
+[A5] Spec      : none                     [FALLBACK] (disabled by EngineConfig (mtp_steps=0))
+2026-12-31T14:46:35.711232Z  INFO onecat_engine::engine: verified lib1cat_sm70.so ABI abi_version=20303
+[1cat-comm] TP=4 using SM70 host-mapped zero-copy PCIe LL comm (CUDA Graphs supported; NVLink full-mesh disabled via ONECAT_DISABLE_NVLINK)
+2026-12-31T14:46:42.258537Z  INFO onecat_weights::loader: loaded .1cw weight arena rank=0 file_gb=2.93 pread_h2d_s=2.046 gb_per_s=1.43 broadcast_s=1.118 repack_s=0.000 repacked=0 ple_evict=false ple_evict_gb=0.00 ple_retain_gb=2.93
+2026-12-31T14:46:42.258724Z  INFO onecat_weights::loader: loaded .1cw weight arena rank=1 file_gb=1.84 pread_h2d_s=1.676 gb_per_s=1.10 broadcast_s=1.466 repack_s=0.000 repacked=0 ple_evict=false ple_evict_gb=0.00 ple_retain_gb=1.84
+2026-12-31T14:46:42.258916Z  INFO onecat_weights::loader: loaded .1cw weight arena rank=3 file_gb=1.84 pread_h2d_s=1.736 gb_per_s=1.06 broadcast_s=1.429 repack_s=0.000 repacked=0 ple_evict=false ple_evict_gb=0.00 ple_retain_gb=1.84
+2026-12-31T14:46:42.258922Z  INFO onecat_weights::loader: loaded .1cw weight arena rank=2 file_gb=1.84 pread_h2d_s=1.726 gb_per_s=1.07 broadcast_s=1.440 repack_s=0.000 repacked=0 ple_evict=false ple_evict_gb=0.00 ple_retain_gb=1.84
+2026-12-31T14:46:42.347251Z  INFO onecat_models::llama_qwen: initialized LlamaQwenRank rank=0 layers=28 local_q_heads=7 local_kv_heads=1 head_dim=128 rotary_dim=128 inter_local=4736 usable_kv_blocks=115644 lm_head_sharded=true has_vision=false ngram_k=0 workspace_mb=163
+2026-12-31T14:46:42.347429Z  INFO onecat_models::llama_qwen: initialized LlamaQwenRank rank=3 layers=28 local_q_heads=7 local_kv_heads=1 head_dim=128 rotary_dim=128 inter_local=4736 usable_kv_blocks=115644 lm_head_sharded=true has_vision=false ngram_k=0 workspace_mb=163
+2026-12-31T14:46:42.347600Z  INFO onecat_models::llama_qwen: initialized LlamaQwenRank rank=2 layers=28 local_q_heads=7 local_kv_heads=1 head_dim=128 rotary_dim=128 inter_local=4736 usable_kv_blocks=115644 lm_head_sharded=true has_vision=false ngram_k=0 workspace_mb=163
+2026-12-31T14:46:42.347960Z  INFO onecat_models::llama_qwen: initialized LlamaQwenRank rank=1 layers=28 local_q_heads=7 local_kv_heads=1 head_dim=128 rotary_dim=128 inter_local=4736 usable_kv_blocks=115644 lm_head_sharded=true has_vision=false ngram_k=0 workspace_mb=163
+2026-12-31T14:46:42.416935Z  INFO onecat_engine::engine::rank_worker_init: measured resident capacity after eager graph capture rank=0 usable_blocks=115644 graph_growth_bytes=12582912 free_bytes=3630432256 spec_batch_limit=0
+2026-12-31T14:46:42.417212Z  INFO onecat_engine::engine::rank_worker_init: measured resident capacity after eager graph capture rank=3 usable_blocks=115644 graph_growth_bytes=12582912 free_bytes=3630432256 spec_batch_limit=0
+2026-12-31T14:46:42.417411Z  INFO onecat_engine::engine::rank_worker_init: measured resident capacity after eager graph capture rank=2 usable_blocks=115644 graph_growth_bytes=12582912 free_bytes=3630432256 spec_batch_limit=0
+2026-12-31T14:46:42.417429Z  INFO onecat_engine::engine::rank_worker_init: measured resident capacity after eager graph capture rank=1 usable_blocks=115644 graph_growth_bytes=12582912 free_bytes=3630432256 spec_batch_limit=0
+[1Cat-vLLM 2.0.0 READY] boot_s=3.382 pread_h2d_s=2.046 gb_per_s=4.14 broadcast_s=1.466 repack_s=0.000 graph_s=0.063 total_ready_s=6.709 buckets=[1, 2, 4] mtp_k=0 mtp_buckets=[] lm_head=fp16_sharded
+[1Cat-vLLM 2.0.0 KV] resident usable_blocks=115644 capacity_tokens=1850304 (block=16, limiting_rank=0, excl_graph_padding_blocks=1) | pre_load_est=115645 blocks (1850304 tokens) | effective_max_ctx=20480 | configured_max_conc=4 | kv_full_ctx_slots=90 | prefix_gdn_slots=0 | warm_prefix_streams=0 (gdn_prefix_slots)
+[1Cat-vLLM 2.0.0 LM-HEAD] policy=fp16_sharded (vocab-sharded FP16/linear LM head across TP4)
+2026-12-31T14:46:42.417616Z  INFO onecat_engine::engine::telemetry: reconciled post-load resident GPU KV capacity usable_kv_blocks=115644 usable_kv_capacity_tokens=1850304 block_size=16 limiting_rank=0 graph_padding_blocks_excluded=1 planned_kv_blocks_est=115645 planned_kv_capacity_tokens_est=1850304 effective_max_context=20480 configured_max_concurrency=4 kv_full_ctx_slots=90
+2026-12-31T14:46:42.509598Z  INFO onecat_serve: initialized onecat-serve state model=bench family="qwen35_dense" arch_hint="qwen35_dense" template_family="qwen_chatml" parser="qwen" hf_chat_template=true default_temperature=None default_top_p=None auth_enabled=false max_body_bytes=33554432 max_queue_depth=256 request_timeout_secs=600
+2026-12-31T14:46:42.509990Z  INFO onecat_serve: 1Cat-vLLM API server listening addr=127.0.0.1:18094 model=bench version="2.0.0"
+[1Cat-vLLM 2.0.0 SERVE] listening on http://127.0.0.1:18094 (model=bench, endpoints: /health, /ready, /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/1cat/status, /v1/sm70/acceleration, /v1/radix_digest, /v1/sleep, /v1/wake, /v1/sleep_status, /v1/load_lora_adapter, /v1/unload_lora_adapter, /tokenize, /metrics)
+2026-12-31T14:47:25.530973Z  INFO onecat_serve::ops_middleware: received SIGTERM
+2026-12-31T14:47:25.531010Z  WARN onecat_serve::ops_middleware: server entering graceful drain; /ready now returns 503 inflight=0 drain_timeout_secs=30
+2026-12-31T14:47:25.531025Z  INFO onecat_serve::ops_middleware: graceful drain complete (0 in-flight requests)

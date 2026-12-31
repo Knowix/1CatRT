@@ -1,0 +1,35 @@
++ $B/1catrt-main/crates/target/release/onecat serve --model $B/model/Qwen2.5-7B-Instruct-Q4_K_M.gguf --cache-dir $B/results/pack --served-name bench --tp 1 --devices 0 --host 127.0.0.1 --port 18094 --kv-codec fp16 --mtp-steps 0 --max-context 20480 --max-concurrency 4 --default-greedy
+2026-12-31T14:32:49.523380Z  INFO onecat_weights::auto_pack: cache HIT: reusing pre-packed .1cw weights pack_dir=$B/results/pack/87ba2e8d06d1df8f31f6817e70a1afaa format="gguf" tp=1
+=== 1Cat-vLLM 2.0.0 SM70 Execution Plan ===
+[1] Model      : Qwen2ForCausalLM (qwen35_dense, quant=gguf_native)
+[2] Hardware   : 1x Tesla V100-PCIE-32GB (SM70, min_sm_clk=1380 MHz, nvlink_mesh=true)
+[3] Parallel   : TP=1 PP=1 devices=[0]
+[4] GEMM       : sm70_gguf_dp4a_decode + cublaslt_fp16_prefill
+[5] Attention  : flash_v100_paged_sm70 | SSM: none
+[6] MoE        : none (dense) | Comm: single_gpu_noop
+[7] KV Codec   : fp16 (block=16, pre-load est 25646 blocks = 410320 tokens, 21.91 GiB)
+[8] VRAM/Rank  : total=31.73 GiB usable=28.56 GiB weights~=5.08 GiB scratch=1.56 GiB gdn=0.00 GiB
+[9] Runtime    : max_ctx=20480 max_conc=4 prefill_chunk=4096 prefix_cache=true
+[10] Graphs    : buckets=[1,2,4] | Spec: off | Sampler: sm70_gpu_sampler_topk_topp
+[11] Mini-PD   : disabled (model family qwen35_dense does not enable Same-GPU Mini-PD Prefill Lane)
+--- SM70 Acceleration Matrix ---
+[A1] GEMM      : gguf_dp4a                [ACTIVE  ] (SM70 native 15-format GGUF __dp4a decode + cuBLASLt FP16 prefill)
+[A2] MoE       : none                     [FALLBACK] (dense model (num_experts=0))
+[A3] LM-Head   : fp16_sharded             [FALLBACK] (tied or rank-0 replicated FP16/linear LM head)
+[A3] Top1      : device_argmax            [ACTIVE  ] (single-GPU device argmax over local logits)
+[A4] Comm      : single_gpu               [FALLBACK] (tp_size=1 single-GPU noop)
+[A5] Spec      : none                     [FALLBACK] (disabled by EngineConfig (mtp_steps=0))
+2026-12-31T14:32:49.526257Z  INFO onecat_engine::engine: verified lib1cat_sm70.so ABI abi_version=20303
+2026-12-31T14:32:53.904060Z  INFO onecat_weights::loader: loaded .1cw weight arena rank=0 file_gb=5.46 pread_h2d_s=1.748 gb_per_s=3.12 broadcast_s=0.000 repack_s=0.000 repacked=0 ple_evict=false ple_evict_gb=0.00 ple_retain_gb=5.46
+2026-12-31T14:32:53.932213Z  INFO onecat_models::llama_qwen: initialized LlamaQwenRank rank=0 layers=28 local_q_heads=28 local_kv_heads=4 head_dim=128 rotary_dim=128 inter_local=18944 usable_kv_blocks=25645 lm_head_sharded=false has_vision=false ngram_k=0 workspace_mb=642
+2026-12-31T14:32:53.982785Z  INFO onecat_engine::engine::rank_worker_init: measured resident capacity after eager graph capture rank=0 usable_blocks=25645 graph_growth_bytes=12582912 free_bytes=3114532864 spec_batch_limit=0
+[1Cat-vLLM 2.0.0 READY] boot_s=2.629 pread_h2d_s=1.748 gb_per_s=3.12 broadcast_s=0.000 repack_s=0.000 graph_s=0.049 total_ready_s=4.459 buckets=[1, 2, 4] mtp_k=0 mtp_buckets=[] lm_head=fp16_sharded
+[1Cat-vLLM 2.0.0 KV] resident usable_blocks=25645 capacity_tokens=410320 (block=16, limiting_rank=0, excl_graph_padding_blocks=1) | pre_load_est=25646 blocks (410320 tokens) | effective_max_ctx=20480 | configured_max_conc=4 | kv_full_ctx_slots=20 | prefix_gdn_slots=0 | warm_prefix_streams=0 (gdn_prefix_slots)
+[1Cat-vLLM 2.0.0 LM-HEAD] policy=fp16_sharded (tied or rank-0 replicated FP16/linear LM head)
+2026-12-31T14:32:53.982980Z  INFO onecat_engine::engine::telemetry: reconciled post-load resident GPU KV capacity usable_kv_blocks=25645 usable_kv_capacity_tokens=410320 block_size=16 limiting_rank=0 graph_padding_blocks_excluded=1 planned_kv_blocks_est=25646 planned_kv_capacity_tokens_est=410320 effective_max_context=20480 configured_max_concurrency=4 kv_full_ctx_slots=20
+2026-12-31T14:32:54.063304Z  INFO onecat_serve: initialized onecat-serve state model=bench family="qwen35_dense" arch_hint="qwen35_dense" template_family="qwen_chatml" parser="qwen" hf_chat_template=true default_temperature=None default_top_p=None auth_enabled=false max_body_bytes=33554432 max_queue_depth=256 request_timeout_secs=600
+2026-12-31T14:32:54.063547Z  INFO onecat_serve: 1Cat-vLLM API server listening addr=127.0.0.1:18094 model=bench version="2.0.0"
+[1Cat-vLLM 2.0.0 SERVE] listening on http://127.0.0.1:18094 (model=bench, endpoints: /health, /ready, /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/1cat/status, /v1/sm70/acceleration, /v1/radix_digest, /v1/sleep, /v1/wake, /v1/sleep_status, /v1/load_lora_adapter, /v1/unload_lora_adapter, /tokenize, /metrics)
+2026-12-31T14:33:38.678569Z  INFO onecat_serve::ops_middleware: received SIGTERM
+2026-12-31T14:33:38.678613Z  WARN onecat_serve::ops_middleware: server entering graceful drain; /ready now returns 503 inflight=0 drain_timeout_secs=30
+2026-12-31T14:33:38.678629Z  INFO onecat_serve::ops_middleware: graceful drain complete (0 in-flight requests)
