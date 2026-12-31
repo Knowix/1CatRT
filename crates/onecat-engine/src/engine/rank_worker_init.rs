@@ -21,7 +21,9 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
+use super::local_copy::{capture_copy_graph, capture_key};
 use super::sampler::SamplerBuffers;
+use super::spec_extra_capture::capture_extra_verify_widths;
 use super::types::{
     OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
 };
@@ -311,7 +313,7 @@ pub(super) fn capture_decode_bucket_lockstep(
         let res = (|| -> Result<()> {
             graph_cache.begin_capture(stream)?;
             let fwd = runner.forward_prepared(&ctx.sess, ctx.comm.as_ref(), dims, None, stream);
-            let end = graph_cache.end_capture(bucket as u64, stream);
+            let end = graph_cache.end_capture(capture_key(runner, bucket), stream);
             fwd?;
             end?;
             Ok(())
@@ -345,11 +347,11 @@ pub(super) fn capture_decode_bucket_lockstep(
         }
         return Ok(false);
     }
-    Ok(true)
+    capture_copy_graph(ctx, runner, graph_cache, bucket, strict_fail, stream)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_mtp_phase(
+pub(super) fn capture_mtp_phase(
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,
     graph_barrier: &Barrier,
@@ -490,6 +492,9 @@ pub(super) fn capture_mtp_bucket_lockstep(
         }
         return Ok(false);
     }
+    if k == max_k {
+        capture_extra_verify_widths(ctx, runner, graph_cache, b, k, stream)?;
+    }
     Ok(true)
 }
 
@@ -555,9 +560,7 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let has_recurrent_prefix_state = ctx
-            .model_cfg
-            .has_recurrent_prefix_state(runner.num_gdn_prefix_slots());
+        let has_recurrent_prefix_state = ctx.model_cfg.has_recurrent_prefix_state();
         let hicache_host = RankHiCacheHost::alloc(
             &ctx.sess,
             ctx.rank,
