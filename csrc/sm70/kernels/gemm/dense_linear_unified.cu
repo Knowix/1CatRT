@@ -31,6 +31,11 @@ using onecat::sm70::dense_detail::launch_wna16_bf16_tiled_hmma;
 using onecat::sm70::dense_detail::MultiOutPod;
 using onecat::sm70::dense_detail::MultiWeightPod;
 using onecat::sm70::dense_detail::select_tiled_bm;
+using onecat::sm70::dense_detail::Fp8DenseRoute;
+using onecat::sm70::dense_detail::fp8_qpn8_dense_route;
+using onecat::sm70::dense_detail::gemm_dispatch_rows;
+using onecat::sm70::dense_detail::gemm_is_planned;
+using onecat::sm70::dense_detail::gemm_plan_m_valid;
 using onecat::sm70::nvfp4_detail::DirectPushMailbox;
 using onecat::sm70::nvfp4_detail::dp_ld_cv_u32;
 using onecat::sm70::nvfp4_detail::dp_st_vol_v4;
@@ -352,34 +357,31 @@ OnecatStatus launch_fp8_qpn8_dense(
     const MultiOutPod& mo, half* out_k16, const half* ba_fp16_weight,
     half* out_ba, int32_t n_ba, void* workspace, size_t workspace_bytes,
     DirectPushMailbox mb, int32_t push_world, bool fuse_silu_mul, int32_t m,
-    int32_t n_out, int32_t k, bool* ba_handled, cudaStream_t cu_stream) {
+    int32_t n_out, int32_t k, bool* ba_handled, cudaStream_t cu_stream,
+    int32_t plan_m) {
   if (ba_handled != nullptr) {
     *ba_handled = false;
   }
   const int32_t bk = (mw.block_k > 0) ? mw.block_k : 128;
-  const bool bk_pow2 = ((bk & (bk - 1)) == 0);
-  const bool tiled_eligible =
-      (m >= 17 && m <= 512 && a_fp16 != nullptr && bk_pow2 &&
-       ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u) && (k % 64) == 0);
-  // Route small/L2-hot weights (<= 4 MiB or N < 1024) at M <= 48 and medium
-  // weights at M <= 32 to small-M direct coop_batch; route large weights
-  // (> 4 MiB, N >= 1024) at M >= 33 (or deep K > 8192 at M >= 17) to
-  // SMEM-staged dense_tiled_hmma.
-  const bool prefer_tiled_mid_m =
-      tiled_eligible && !fuse_silu_mul && n_ba <= 0 && n_out >= 1024 &&
-      ((m >= 33 &&
-        static_cast<size_t>(n_out) * static_cast<size_t>(k) >= (4u << 20)) ||
-       (m >= 17 && k > 8192));
-  if (m <= 16 || (m <= 48 && !prefer_tiled_mid_m)) {
+  const bool a_aligned16 =
+      a_fp16 != nullptr && ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u);
+  // Routing follows the dispatch rows (gemm_dispatch_plan.h); plan_m = 0 keeps m.
+  const Fp8DenseRoute route =
+      fp8_qpn8_dense_route(gemm_dispatch_rows(m, plan_m), n_out, k, bk,
+                           a_aligned16, fuse_silu_mul, n_ba);
+  if (route == Fp8DenseRoute::kSmallM) {
+    if (gemm_is_planned(m, plan_m)) {
+      return ONECAT_ERR_UNSUPPORTED;  // the small-M kernels have no plan rows
+    }
     return launch_fp8_qpn8_small_m(
         a_fp16, a_k16, mw, mo, out_k16, ba_fp16_weight, out_ba, n_ba, workspace,
         workspace_bytes, mb, push_world, fuse_silu_mul, m, n_out, k, ba_handled,
         cu_stream);
   }
-  if (tiled_eligible) {
+  if (route == Fp8DenseRoute::kTiled) {
     return launch_dense_tiled_hmma_typed<wload::Fp8Qpn8Tag>(
         a_fp16, mw, mo, out_k16, workspace, workspace_bytes, mb, push_world,
-        fuse_silu_mul, m, n_out, k, cu_stream);
+        fuse_silu_mul, m, n_out, k, cu_stream, plan_m);
   }
   return ONECAT_ERR_UNSUPPORTED;
 }
@@ -408,6 +410,22 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
   if (m == 0) {
     return ONECAT_OK;
   }
+  if (!gemm_plan_m_valid(m, desc->plan_m)) {
+    onecat::detail::set_last_error(
+        "onecat_dense_linear_ex: plan_m must be 0 or >= m");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  const int32_t plan_m = desc->plan_m;
+  const bool planned = gemm_is_planned(m, plan_m);
+  if (planned && (desc->weight_dtype != ONECAT_DTYPE_FP8_E4M3 ||
+                  desc->push_world_size != 0)) {
+    onecat::detail::set_last_error(
+        "onecat_dense_linear_ex: plan_m is supported on the FP8 path without "
+        "DirectPush only");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  // Dispatch rows: every route choice below uses dm, kernels compute m rows.
+  const int32_t dm = gemm_dispatch_rows(m, plan_m);
 
   MultiWeightPod mw{};
   mw.num_weights = num_w;
@@ -506,7 +524,7 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
       (a_fp16 != nullptr) &&
       ((reinterpret_cast<uintptr_t>(a_fp16) & 15u) == 0u);
   const bool tiled_shape_ok =
-      (m <= 512) && ((k % 64) == 0) && all_w_mod32 && all_o_mod32 && a_aligned16;
+      (dm <= 512) && ((k % 64) == 0) && all_w_mod32 && all_o_mod32 && a_aligned16;
 
   // ==========================================================================
   // 1. NVFP4 (QPN2 SOTA M=1..40 + Unified Tiled HMMA M=41..512 + Fallback)
@@ -606,7 +624,7 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
   if (desc->weight_dtype == ONECAT_DTYPE_FP8_E4M3) {
     const int32_t bn = (desc->block_n > 0) ? desc->block_n : 128;
     const int32_t bk = (desc->block_k > 0) ? desc->block_k : 128;
-    if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && m <= 512 &&
+    if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && dm <= 512 &&
         (k % 128) == 0 && all_w_mod32 && all_o_mod32 && (bn % 32) == 0 &&
         (bk % 16) == 0) {
       bool ba_handled = false;
@@ -615,7 +633,7 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
           static_cast<const half*>(desc->ba_fp16_weight),
           static_cast<half*>(desc->out_ba), desc->n_ba, desc->workspace,
           desc->workspace_bytes, mb, push_world, fuse_silu, m, total_out_n, k,
-          &ba_handled, cu_stream);
+          &ba_handled, cu_stream, plan_m);
       if (st == ONECAT_OK) {
         return ba_handled ? ONECAT_OK : launch_ba_tail(sess, desc, stream);
       }
@@ -636,6 +654,7 @@ extern "C" OnecatStatus onecat_dense_linear_ex(
       fd.block_n = bn;
       fd.block_k = bk;
       fd.layout = desc->layout;
+      fd.plan_m = plan_m;
       OnecatStatus st = onecat_gemm_fp8(sess, &fd, stream);
       if (st != ONECAT_OK) return st;
       st = launch_direct_push_post(mo.outs[0], mb, push_world, m, total_out_n,

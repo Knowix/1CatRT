@@ -8,8 +8,8 @@ use anyhow::{Result, bail};
 use onecat_ops::linear as ops_linear;
 use onecat_ops::{
     DevicePtr, OnecatDtype, OnecatGemmBf16Desc, OnecatGemmFp8Desc, OnecatGemmFp16Desc,
-    OnecatGemmGgufDesc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc, OnecatGgmlType,
-    OnecatQuantLayout, OnecatStream, Session,
+    OnecatGemmGgufDesc, OnecatGemmInt8Qpn8Desc, OnecatGemmNvfp4Desc, OnecatGemmWna16Desc,
+    OnecatGgmlType, OnecatQuantLayout, OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 
@@ -61,11 +61,23 @@ pub enum LinearWeight {
         n: i32,
         k: i32,
     },
+    /// SM70 INT8-QPN8: `codes` `u8 [n * k]` (`q + 128`, Volta fragment order), `scales_f16`
+    /// FP16 `[k / 128, block_rows]` per block of `block_rows` rows (`block_rows == n` except for
+    /// grouped projections such as DeepSeek-V4.1 `wo_a`, which keep one scale block per group).
+    /// Runs on `onecat_gemm_int8_qpn8_sm70` (custom HMMA kernels for every M, no cuBLAS/workspace).
+    Int8Qpn8 {
+        codes: DevicePtr,
+        scales_f16: DevicePtr,
+        n: i32,
+        k: i32,
+        block_rows: i32,
+    },
 }
 
 impl LinearWeight {
     pub fn resolve_opt(arena: &WeightArena, prefix: &str) -> Option<Self> {
-        if arena.has(&format!("{prefix}.qweight"))
+        if arena.has(&format!("{prefix}.qpn8_codes"))
+            || arena.has(&format!("{prefix}.qweight"))
             || arena.has(&format!("{prefix}.weight_packed"))
             || arena.has(&format!("{prefix}.weight"))
         {
@@ -76,6 +88,37 @@ impl LinearWeight {
     }
 
     pub fn resolve(arena: &WeightArena, prefix: &str) -> Result<Self> {
+        let qpn8_codes_name = format!("{prefix}.qpn8_codes");
+        if let Some((c_meta, c_ptr)) = arena.get_opt(&qpn8_codes_name) {
+            let scales_name = format!("{prefix}.qpn8_scales");
+            let (s_meta, s_ptr) = arena.get(&scales_name)?;
+            if c_meta.shape.len() != 2 {
+                bail!(
+                    "INT8-QPN8 codes '{qpn8_codes_name}' expected 2D [n, k], got {:?}",
+                    c_meta.shape
+                );
+            }
+            let (n, k) = (c_meta.shape[0] as i32, c_meta.shape[1] as i32);
+            let block_rows = match s_meta.shape.as_slice() {
+                [kb, sn] if *kb as i32 * 128 == k && *sn as i32 == n => n,
+                [blocks, kb, br] if *kb as i32 * 128 == k && (*blocks * *br) as i32 == n => {
+                    *br as i32
+                }
+                other => bail!(
+                    "INT8-QPN8 scales '{scales_name}' shape {other:?} does not match codes [{n}, {k}]"
+                ),
+            };
+            Self::check_int8_qpn8(n, k, block_rows)
+                .map_err(|e| anyhow::anyhow!("'{qpn8_codes_name}': {e}"))?;
+            return Ok(Self::Int8Qpn8 {
+                codes: DevicePtr::from_raw(c_ptr),
+                scales_f16: DevicePtr::from_raw(s_ptr),
+                n,
+                k,
+                block_rows,
+            });
+        }
+
         let qweight_name = format!("{prefix}.qweight");
         if let Some((q_meta, q_ptr)) = arena.get_opt(&qweight_name) {
             if q_meta.shape.len() != 2 {
@@ -212,6 +255,40 @@ impl LinearWeight {
         })
     }
 
+    /// Shape rules of `onecat_gemm_int8_qpn8_sm70` / `onecat_int8_qpn8_quant_pack_fp16`.
+    pub fn check_int8_qpn8(n: i32, k: i32, block_rows: i32) -> Result<()> {
+        if n <= 0 || k <= 0 || n % 32 != 0 || k % 128 != 0 {
+            bail!("INT8-QPN8 needs n % 32 == 0 and k % 128 == 0 (n={n}, k={k})");
+        }
+        if block_rows <= 0 || block_rows % 32 != 0 || n % block_rows != 0 {
+            bail!("INT8-QPN8 block_rows={block_rows} must be a multiple of 32 dividing n={n}");
+        }
+        Ok(())
+    }
+
+    /// Row block `b` of a blocked INT8-QPN8 weight as a standalone `[block_rows, k]` weight.
+    pub fn int8_qpn8_row_block(&self, b: usize) -> Option<Self> {
+        match *self {
+            Self::Int8Qpn8 {
+                codes,
+                scales_f16,
+                n,
+                k,
+                block_rows,
+            } if (b + 1) * (block_rows as usize) <= n as usize => {
+                let (br, ku) = (block_rows as usize, k as usize);
+                Some(Self::Int8Qpn8 {
+                    codes: codes.byte_add(b * br * ku),
+                    scales_f16: scales_f16.byte_add(b * (ku / 128) * br * 2),
+                    n: block_rows,
+                    k,
+                    block_rows,
+                })
+            }
+            _ => None,
+        }
+    }
+
     #[inline]
     pub fn out_features(&self) -> i32 {
         match *self {
@@ -220,7 +297,8 @@ impl LinearWeight {
             | Self::Nvfp4 { n, .. }
             | Self::Fp8 { n, .. }
             | Self::Wna16 { n, .. }
-            | Self::GgufNative { n, .. } => n,
+            | Self::GgufNative { n, .. }
+            | Self::Int8Qpn8 { n, .. } => n,
         }
     }
 
@@ -232,7 +310,8 @@ impl LinearWeight {
             | Self::Nvfp4 { k, .. }
             | Self::Fp8 { k, .. }
             | Self::Wna16 { k, .. }
-            | Self::GgufNative { k, .. } => k,
+            | Self::GgufNative { k, .. }
+            | Self::Int8Qpn8 { k, .. } => k,
         }
     }
 
@@ -254,6 +333,7 @@ impl LinearWeight {
             ptr::null(),
             output,
             m,
+            0,
             workspace,
             workspace_bytes,
             false,
@@ -280,6 +360,44 @@ impl LinearWeight {
             bias,
             output,
             m,
+            0,
+            workspace,
+            workspace_bytes,
+            false,
+            stream,
+        )
+    }
+
+    /// `forward` whose kernel / tile / split-K choices are made for `plan_m` rows
+    /// (`plan_m >= m`; `0` = `m`, identical to `forward`), so a row range of a `plan_m`-row
+    /// step computes bit-identical rows. FP8 passes the plan to the kernels; FP16 is already
+    /// row-count invariant (batch-invariant cuBLASLt algo); other formats refuse a plan.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn forward_planned(
+        &self,
+        sess: &Session,
+        input: *const c_void,
+        output: *mut c_void,
+        m: i32,
+        plan_m: i32,
+        workspace: *mut c_void,
+        workspace_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if plan_m != 0 && plan_m < m {
+            bail!("LinearWeight::forward_planned: plan_m {plan_m} < m {m}");
+        }
+        if plan_m > m && !matches!(self, Self::Fp8 { .. } | Self::Fp16 { .. }) {
+            bail!("LinearWeight::forward_planned: no row plan for this weight format");
+        }
+        self.forward_impl(
+            sess,
+            input,
+            ptr::null(),
+            output,
+            m,
+            plan_m,
             workspace,
             workspace_bytes,
             false,
@@ -305,7 +423,9 @@ impl LinearWeight {
         let can_fuse = match *self {
             Self::Nvfp4 { n, .. } => n > 0 && n % 64 == 0,
             Self::Wna16 { n, .. } | Self::GgufNative { n, .. } => n > 0 && n % 2 == 0,
-            Self::Fp16 { .. } | Self::Bf16 { .. } | Self::Fp8 { .. } => false,
+            Self::Fp16 { .. } | Self::Bf16 { .. } | Self::Fp8 { .. } | Self::Int8Qpn8 { .. } => {
+                false
+            }
         };
         if can_fuse {
             self.forward_impl(
@@ -314,6 +434,7 @@ impl LinearWeight {
                 ptr::null(),
                 output,
                 m,
+                0,
                 workspace,
                 workspace_bytes,
                 true,
@@ -333,6 +454,7 @@ impl LinearWeight {
         bias: *const c_void,
         output: *mut c_void,
         m: i32,
+        plan_m: i32,
         workspace: *mut c_void,
         workspace_bytes: usize,
         fuse_silu_mul: bool,
@@ -426,6 +548,7 @@ impl LinearWeight {
                     block_n,
                     block_k,
                     layout,
+                    plan_m,
                 },
                 stream,
             )?,
@@ -486,6 +609,50 @@ impl LinearWeight {
                 },
                 stream,
             )?,
+            Self::Int8Qpn8 {
+                n, k, block_rows, ..
+            } => {
+                if !bias.is_null() || fuse_silu_mul {
+                    bail!("INT8-QPN8 linear has no bias / fused SiLU epilogue");
+                }
+                let blocks = (n / block_rows.max(1)) as usize;
+                if blocks > 1 && m != 1 {
+                    bail!(
+                        "INT8-QPN8 weight with {blocks} scale blocks must be run per block for m={m} \
+                         (use int8_qpn8_row_block)"
+                    );
+                }
+                for b in 0..blocks {
+                    let Some(Self::Int8Qpn8 {
+                        codes,
+                        scales_f16,
+                        n: bn,
+                        ..
+                    }) = self.int8_qpn8_row_block(b)
+                    else {
+                        bail!("INT8-QPN8 row block {b} out of range");
+                    };
+                    // blocks > 1 only for m == 1: block b's outputs start at column b * block_rows.
+                    let out = output.wrapping_byte_add(b * (block_rows as usize) * 2);
+                    let outs = [out];
+                    let ns = [bn];
+                    ops_linear::gemm_int8_qpn8_sm70(
+                        &OnecatGemmInt8Qpn8Desc {
+                            a: input,
+                            codes: codes.as_ptr(),
+                            scales_f16: scales_f16.as_ptr(),
+                            outputs: outs.as_ptr(),
+                            n_list: ns.as_ptr(),
+                            num_outs: 1,
+                            m,
+                            k,
+                            alpha: 1.0,
+                            ..Default::default()
+                        },
+                        stream,
+                    )?;
+                }
+            }
         }
         Ok(())
     }

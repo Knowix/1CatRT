@@ -32,6 +32,16 @@ OnecatStatus onecat_gemm_fp16(OnecatSession sess,
                               const OnecatGemmFp16Desc* desc,
                               OnecatStream stream);
 
+// W13 OV-1 (N6): FP32-output onecat_gemm_fp16 whose row-count-dependent
+// choices (tiny-N route / split-K; the cuBLASLt algo cublasGemmEx's heuristic
+// picks) are made for plan_m rows while m rows are computed, so a row range of
+// a plan_m-row step gets the full step's bytes. plan_m <= 0 = onecat_gemm_fp16.
+// Needs out_fp32, no bias, m <= plan_m; an algo that does not fit m returns
+// ONECAT_ERR_UNSUPPORTED (no fallback).
+OnecatStatus onecat_gemm_fp16_planned(OnecatSession sess,
+                                      const OnecatGemmFp16Desc* desc,
+                                      int32_t plan_m, OnecatStream stream);
+
 typedef struct OnecatGemmNvfp4Desc {
   const void* input;         // [M, K] FP16
   const void* weight_codes;  // Packed NVFP4 (layout specified below)
@@ -97,6 +107,11 @@ typedef struct OnecatGemmFp8Desc {
   int32_t block_n;           // e.g. 128 or 32
   int32_t block_k;           // e.g. 128 or 32
   OnecatQuantLayout layout;  // FP8_BLOCK32 or FP8_QPN8
+  // Dispatch rows (0 = m). When > m, every kernel / split-K / tile choice is
+  // made as for a launch of plan_m rows while only m rows are computed, so a
+  // row range of a larger step gets that step's per-row arithmetic (prefill
+  // micro-batches). Must be 0 or >= m; QPN8 only (other layouts: UNSUPPORTED).
+  int32_t plan_m;
 } OnecatGemmFp8Desc;
 
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
@@ -107,6 +122,47 @@ OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
 // output is [M, N] FP16 directly (group 0 -> cols [0..N/2), group 1 -> [N/2..N)).
 OnecatStatus onecat_gemm_fp8_grouped2_sm70(OnecatSession sess,
                                            const OnecatGemmFp8Desc* desc,
+                                           OnecatStream stream);
+
+// Opt-in M = 1..8 FP8-QPN8 GEMV with a balanced fixed grid and a deep load ring
+// (dense_fp8_qpn8_m8x.cu). Same arithmetic, split-K and sum order as the M <= 8
+// path of onecat_gemm_fp8 / onecat_dense_linear_ex (multi-weight, multi-out) and
+// onecat_gemm_fp8_grouped2_sm70 (grouped2 = 1), so the output is bit-identical.
+// Slice partials go to `workspace` (>= n_tiles * S * m * 128 bytes, S as chosen by
+// those launchers); `counters` (u32, n_tiles entries, or n_tiles / 2 with the
+// SiLU pair) must be zero before the first launch and are left zero. Kernels that
+// may run concurrently need disjoint workspace and counters.
+// silu_inter > 0: one weight [gate; up] of 2 * silu_inter rows, output
+// [M, silu_inter] = silu(fp16(gate)) * fp16(up) with the SwiGLU clamp silu_limit
+// (bit-identical to onecat_gemm_fp8 + silu_and_mul_fp16).
+// ctas <= 0 -> 160 (2 per SM), depth in {2, 4, 6} (else 4).
+// Returns ONECAT_ERR_UNSUPPORTED for shapes the M <= 8 launchers do not cover.
+typedef struct OnecatGemmFp8M8xDesc {
+  const void* input;               // [M, K] FP16 ([2, M, K] with grouped2), 16-byte aligned
+  const void* const* w_codes;      // [num_weights] FP8-QPN8 codes
+  const void* const* w_scales;     // [num_weights] FP32 block scales
+  void* const* outputs;            // [num_outs] FP16 outputs
+  const int32_t* w_n_list;         // [num_weights] rows per weight
+  const int32_t* out_n_list;       // [num_outs] cols per output (NULL: one output of all rows)
+  void* workspace;                 // FP32 slice partials
+  size_t workspace_bytes;
+  uint32_t* counters;              // per-tile arrival counters (zeroed once)
+  int32_t counters_len;
+  int32_t num_weights;             // 1..4
+  int32_t num_outs;                // 1..4
+  int32_t m;                       // 1..8
+  int32_t k;
+  int32_t block_n;
+  int32_t block_k;
+  int32_t grouped2;                // 1: wo_a style 2-group input
+  int32_t silu_inter;              // > 0: SiLU-pair epilogue
+  float silu_limit;
+  int32_t ctas;                    // <= 0: default
+  int32_t depth;                   // load ring depth
+} OnecatGemmFp8M8xDesc;
+
+OnecatStatus onecat_gemm_fp8_qpn8_m8x_sm70(OnecatSession sess,
+                                           const OnecatGemmFp8M8xDesc* desc,
                                            OnecatStream stream);
 
 // ---- Fast Quantization & Bounded INT8 LM-Head Helpers ----
@@ -456,6 +512,32 @@ OnecatStatus onecat_dequant_wna16_to_fp16(OnecatSession sess,
                                           const OnecatDequantWna16Desc* desc,
                                           OnecatStream stream);
 
+// ---- EXL3 trellis (ExLlamaV3) -> FP16 load-time dequant ----
+// trellis: ExLlamaV3 native int16 [k/16, n_total/16, 8 * k2]; k2 = 2 * bits
+// in 2..16 (odd = half-integer, mul1 only); codebook = ExLlamaV3 cb id
+// (0 3INST, 1 MCG, 2 MUL1). Writes columns [n_start, n_start + n_count) to
+// out_fp16[k, ldo]: What (apply_hadamard = false) or the original-basis
+// W = diag(suh) H128 What H128 diag(svh) (apply_hadamard = true; needs
+// 128-aligned k / n_start / n_count and FP32 scratch [k, n_count]).
+typedef struct OnecatDequantExl3Desc {
+  const void* trellis;
+  const void* suh;       // [k] FP16
+  const void* svh;       // [n_total] FP16
+  void* out_fp16;
+  float* scratch;
+  int32_t k;
+  int32_t n_total;
+  int32_t n_start;
+  int32_t n_count;
+  int32_t ldo;
+  int32_t k2;
+  int32_t codebook;
+  bool apply_hadamard;
+} OnecatDequantExl3Desc;
+
+OnecatStatus onecat_dequant_exl3_to_fp16(const OnecatDequantExl3Desc* desc,
+                                         OnecatStream stream);
+
 // ---- Wave-F1 Full 15-Format Native GGUF (__dp4a Decode + Tile-Dequant Prefill) ----
 typedef struct OnecatGemmGgufDesc {
   const void* input;    // [M, K] FP16 (or Q8_1 [M, K/32] when input_is_q8_1=true)
@@ -546,6 +628,9 @@ typedef struct OnecatDenseLinearExDesc {
   bool fuse_silu_mul;
   bool has_zero_point;
   bool zeros_are_fp16;
+  // Dispatch rows (0 = m), as OnecatGemmFp8Desc.plan_m. Honoured on the FP8
+  // path without DirectPush; any other path with 0 < m < plan_m is UNSUPPORTED.
+  int32_t plan_m;
 } OnecatDenseLinearExDesc;
 
 OnecatStatus onecat_dense_linear_ex(OnecatSession sess,

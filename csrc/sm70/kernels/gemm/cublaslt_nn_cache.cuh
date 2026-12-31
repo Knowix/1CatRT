@@ -5,6 +5,7 @@
 #pragma once
 
 #include "../common/sm70_common.cuh"
+#include "gemm_dispatch_plan.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -20,9 +21,11 @@ struct LtNnKey {
   int32_t lda;
   int32_t ldb;
   int32_t ldc;
+  int32_t tile_cls;  // lt_nn_tile_class of the dispatch rows (plan rows)
   bool operator==(const LtNnKey& o) const {
     return m_lt == o.m_lt && n_lt == o.n_lt && k_lt == o.k_lt &&
-           lda == o.lda && ldb == o.ldb && ldc == o.ldc;
+           lda == o.lda && ldb == o.ldb && ldc == o.ldc &&
+           tile_cls == o.tile_cls;
   }
 };
 
@@ -34,6 +37,7 @@ struct LtNnKeyHash {
     h = (h * 1315423911ULL) ^ static_cast<size_t>(s.lda);
     h = (h * 1315423911ULL) ^ static_cast<size_t>(s.ldb);
     h = (h * 1315423911ULL) ^ static_cast<size_t>(s.ldc);
+    h = (h * 1315423911ULL) ^ static_cast<size_t>(s.tile_cls);
     return h;
   }
 };
@@ -56,7 +60,8 @@ inline LtNnDevState g_lt_nn_devs[16];
 
 inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
                                  int32_t m_lt, int32_t n_lt, int32_t k_lt,
-                                 int32_t lda, int32_t ldb, int32_t ldc) {
+                                 int32_t lda, int32_t ldb, int32_t ldc,
+                                 int tile_cls) {
   LtNnPlan plan{};
   cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
   const cublasOperation_t op_n = CUBLAS_OP_N;
@@ -83,10 +88,10 @@ inline LtNnPlan build_lt_nn_plan(cublasLtHandle_t lt, size_t ws_bytes,
   static constexpr int kTilesBig[4] = {24, 20, 18, 17};
   static constexpr int kTilesMid[4] = {20, 17, 18, 24};
   static constexpr int kTilesSmall[4] = {18, 17, 20, 24};
+  // Tile preference from the dispatch rows (dense_detail::lt_nn_tile_class): a
+  // planned row range of a larger step tries the step's tiles in the same order.
   const int* tile_order =
-      (m_lt >= 256 && n_lt >= 128)
-          ? kTilesBig
-          : ((n_lt >= 128) ? kTilesMid : kTilesSmall);
+      (tile_cls == 0) ? kTilesBig : ((tile_cls == 1) ? kTilesMid : kTilesSmall);
   for (int ti = 0; ti < 4; ++ti) {
     const int tile_id = tile_order[ti];
     cublasLtMatmulAlgo_t cand{};
@@ -201,7 +206,10 @@ inline void destroy_lt_nn_plan(const LtNnPlan& plan) {
 inline OnecatStatus cublaslt_nn_f16_f32acc(
     OnecatSession sess, int dev, int32_t m_lt, int32_t n_lt, int32_t k_lt,
     float alpha, const half* a_ptr, int32_t lda, const half* b_ptr, int32_t ldb,
-    half* c_ptr, int32_t ldc, cudaStream_t cu_stream) {
+    half* c_ptr, int32_t ldc, cudaStream_t cu_stream, int32_t n_plan = 0) {
+  // n_plan: dispatch rows (0 = n_lt); only the tile preference uses it.
+  const int tile_cls = onecat::sm70::dense_detail::lt_nn_tile_class(
+      m_lt, onecat::sm70::dense_detail::gemm_dispatch_rows(n_lt, n_plan));
   cublasLtHandle_t lt = onecat::detail::unwrap_cublaslt(sess);
   size_t raw_ws_bytes = 0;
   void* ws = onecat::detail::unwrap_cublas_ws(sess, &raw_ws_bytes);
@@ -216,21 +224,21 @@ inline OnecatStatus cublaslt_nn_f16_f32acc(
   auto& st = g_lt_nn_devs[dev & 15];
   LtNnPlan plan{};
   bool transient = false;
-  const LtNnKey key{m_lt, n_lt, k_lt, lda, ldb, ldc};
+  const LtNnKey key{m_lt, n_lt, k_lt, lda, ldb, ldc, tile_cls};
   {
     std::lock_guard<std::mutex> lk(st.mu);
     auto it = st.plans.find(key);
     if (it != st.plans.end()) {
       plan = it->second;
     } else if (st.plans.size() < 512u) {
-      plan = build_lt_nn_plan(lt, ws_bytes, m_lt, n_lt, k_lt, lda, ldb, ldc);
+      plan = build_lt_nn_plan(lt, ws_bytes, m_lt, n_lt, k_lt, lda, ldb, ldc, tile_cls);
       st.plans.emplace(key, plan);
     } else {
       transient = true;
     }
   }
   if (transient) {
-    plan = build_lt_nn_plan(lt, ws_bytes, m_lt, n_lt, k_lt, lda, ldb, ldc);
+    plan = build_lt_nn_plan(lt, ws_bytes, m_lt, n_lt, k_lt, lda, ldb, ldc, tile_cls);
   }
 
   const float beta = 0.0f;

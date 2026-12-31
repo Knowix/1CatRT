@@ -116,10 +116,13 @@ static __device__ __forceinline__ void hmma_k16_smem_step(
 }
 
 // Internal cross-TU host launcher for skinny/tiny-N FP16 decode paths.
-// Sets *handled = true if a decode kernel was launched.
+// Sets *handled = true if a decode kernel was launched. plan_m > m (W13 OV-1,
+// onecat_gemm_fp16_planned only): route / scratch / split-K are chosen for
+// plan_m rows, the kernels compute m rows.
 OnecatStatus try_launch_fp16_decode(OnecatSession sess,
                                     const OnecatGemmFp16Desc* desc,
-                                    cudaStream_t cu_stream, bool* handled);
+                                    cudaStream_t cu_stream, bool* handled,
+                                    int plan_m = 0);
 
 // Internal cross-TU host launcher for bank-free BK=128 (with tail64) TileN=32
 // M<=8 HMMA884 (256 threads / 8 warps) with optional deterministic Split-K.

@@ -369,6 +369,16 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   if (desc->m == 0 || desc->n == 0) {
     return ONECAT_OK;
   }
+  if (!onecat::sm70::dense_detail::gemm_plan_m_valid(desc->m, desc->plan_m)) {
+    onecat::detail::set_last_error("onecat_gemm_fp8: plan_m must be 0 or >= m");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  // Dispatch rows (gemm_dispatch_plan.h): every path / tile choice below uses dm,
+  // the kernels compute desc->m rows. plan_m = 0 keeps today's choices.
+  const int32_t dm =
+      onecat::sm70::dense_detail::gemm_dispatch_rows(desc->m, desc->plan_m);
+  const bool planned =
+      onecat::sm70::dense_detail::gemm_is_planned(desc->m, desc->plan_m);
   if (desc->k == 0 || desc->input == nullptr || desc->weight_codes == nullptr ||
       desc->weight_scales == nullptr || desc->output == nullptr) {
     onecat::detail::set_last_error(
@@ -408,9 +418,9 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
   const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   // SOTA FP8-QPN8 direct HMMA884 fast path (M <= 256, zero dequant-to-HBM!).
-  if (desc->layout == ONECAT_LAYOUT_FP8_QPN8 && desc->bias == nullptr &&
-      desc->m <= 256 && (desc->n % 32) == 0 && (desc->k % 64) == 0 &&
-      (block_n % 32) == 0 && (block_k % 16) == 0) {
+  if (onecat::sm70::dense_detail::gemm_fp8_try_qpn8_dense(
+          dm, desc->layout == ONECAT_LAYOUT_FP8_QPN8, desc->bias != nullptr,
+          desc->n, desc->k, block_n, block_k)) {
     onecat::sm70::dense_detail::MultiWeightPod mw{};
     mw.codes[0] = desc->weight_codes;
     mw.scales[0] = desc->weight_scales;
@@ -430,15 +440,20 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
     OnecatStatus qst = onecat::sm70::dense_detail::launch_fp8_qpn8_dense(
         static_cast<const half*>(desc->input), nullptr, mw, mo, nullptr,
         nullptr, nullptr, 0, desc->workspace, desc->workspace_bytes, empty_mb,
-        0, false, desc->m, desc->n, desc->k, nullptr, cu_stream);
+        0, false, desc->m, desc->n, desc->k, nullptr, cu_stream, desc->plan_m);
     if (qst != ONECAT_ERR_UNSUPPORTED) {
       return qst;
     }
   }
 
   // Decode / Small-M fast path (M <= 16), or zero-workspace fallback.
-  if (desc->m <= 16 || desc->workspace == nullptr ||
-      desc->workspace_bytes == 0) {
+  if (onecat::sm70::dense_detail::gemm_fp8_use_direct_kernel(
+          dm, desc->workspace != nullptr && desc->workspace_bytes != 0)) {
+    if (planned) {
+      onecat::detail::set_last_error(
+          "onecat_gemm_fp8: plan_m has no direct-kernel path");
+      return ONECAT_ERR_UNSUPPORTED;
+    }
     return launch_fp8_direct_kernel(desc, block_n, block_k, num_kb, cu_stream);
   }
 
@@ -478,6 +493,12 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
                          ((reinterpret_cast<uintptr_t>(w_buf) & 15u) == 0u) &&
                          ((reinterpret_cast<uintptr_t>(codes) & 15u) == 0u);
 
+  if (planned && !use_lt_nn) {
+    onecat::detail::set_last_error(
+        "onecat_gemm_fp8: plan_m needs the QPN8 cuBLASLt NN path");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+
   cublasHandle_t cublas = nullptr;
   OnecatStatus st = ONECAT_OK;
   if (!use_lt_nn) {
@@ -513,7 +534,8 @@ extern "C" OnecatStatus onecat_gemm_fp8(OnecatSession sess,
       // Col-major: out^T[cur, m] = w_buf^T[cur, k] * input^T[k, m] (OP_N, OP_N).
       st = cublaslt_nn_f16_f32acc(
           sess, dev_id, cur, m, k, 1.0f, w_buf, cur,
-          static_cast<const half*>(desc->input), k, out_ptr + n0, n, cu_stream);
+          static_cast<const half*>(desc->input), k, out_ptr + n0, n, cu_stream,
+          dm);
       if (st != ONECAT_OK) {
         return st;
       }
