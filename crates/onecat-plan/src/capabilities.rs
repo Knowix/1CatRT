@@ -238,12 +238,36 @@ impl ModelFamily {
 }
 
 impl ModelConfig {
-    /// Returns `true` when this model maintains recurrent prefix-cache snapshot state
-    /// (GDN linear-attention layers or family-declared non-GDN recurrent state such as SConv).
+    /// Returns `true` when this model keeps state besides the paged KV that a prefix hit must
+    /// restore (GDN linear-attention layers, or family-declared state such as SConv or the
+    /// DeepSeek-V4.1 window ring and compressor state). A property of the model alone: with 0
+    /// snapshot slots the state is still there, and nothing can restore it.
     #[inline]
-    pub fn has_recurrent_prefix_state(&self, num_gdn_prefix_slots: usize) -> bool {
-        self.num_gdn_layers() > 0
-            || (self.family.has_non_gdn_recurrent_prefix_state() && num_gdn_prefix_slots > 0)
+    pub fn has_recurrent_prefix_state(&self) -> bool {
+        self.num_gdn_layers() > 0 || self.family.has_non_gdn_recurrent_prefix_state()
+    }
+
+    /// Whether a cached KV prefix may be reused: a model with recurrent state needs at least one
+    /// snapshot slot, else a hit would run on the state left by the previous request.
+    #[inline]
+    pub fn allows_kv_prefix_reuse(&self, num_prefix_slots: usize) -> bool {
+        !self.has_recurrent_prefix_state() || num_prefix_slots > 0
+    }
+
+    /// Start-up warning when prefix caching was asked for but the model got no snapshot slot.
+    pub fn prefix_reuse_off_warning(
+        &self,
+        enable_prefix_cache: bool,
+        num_prefix_slots: usize,
+    ) -> Option<String> {
+        (enable_prefix_cache && !self.allows_kv_prefix_reuse(num_prefix_slots)).then(|| {
+            format!(
+                "0 state snapshot slots for {}: KV prefix reuse is OFF, every prompt is prefilled \
+                 in full (snapshots are switched off, or no slot fits in the free VRAM; then lower \
+                 `--max-context` or `--max-concurrency`)",
+                self.architecture
+            )
+        })
     }
 }
 
@@ -321,6 +345,37 @@ fn format_deepseek_v41_prompt(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cfg(arch: &str, model_type: &str) -> ModelConfig {
+        ModelConfig::from_json_value(&serde_json::json!({
+            "architectures": [arch], "model_type": model_type, "vocab_size": 65536,
+            "hidden_size": 2048, "intermediate_size": 5632, "num_hidden_layers": 24,
+            "num_attention_heads": 16, "num_key_value_heads": 4, "head_dim": 128
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn zero_snapshot_slots_forbid_prefix_reuse_for_models_with_state() {
+        for (arch, ty) in [
+            ("DeepseekV41ForCausalLM", "deepseek_v41"),
+            ("Inkling2ForCausalLM", "inkling2"),
+        ] {
+            let c = cfg(arch, ty);
+            assert!(c.has_recurrent_prefix_state(), "{arch}");
+            assert_eq!(c.num_gdn_layers(), 0, "{arch}: the non-GDN branch");
+            assert!(!c.allows_kv_prefix_reuse(0), "{arch}");
+            assert!(c.allows_kv_prefix_reuse(1), "{arch}");
+            let w = c.prefix_reuse_off_warning(true, 0).unwrap();
+            assert!(w.contains(arch) && w.contains("prefix reuse is OFF"), "{w}");
+            assert_eq!(c.prefix_reuse_off_warning(true, 1), None);
+            assert_eq!(c.prefix_reuse_off_warning(false, 0), None);
+        }
+        let plain = cfg("Qwen3ForCausalLM", "qwen3");
+        assert!(!plain.has_recurrent_prefix_state());
+        assert!(plain.allows_kv_prefix_reuse(0));
+        assert_eq!(plain.prefix_reuse_off_warning(true, 0), None);
+    }
 
     #[test]
     fn model_family_capabilities_matrix() {

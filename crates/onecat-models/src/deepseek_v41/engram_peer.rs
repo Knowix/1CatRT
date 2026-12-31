@@ -21,7 +21,8 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use tracing::{info, warn};
 
-use super::types::DSV41_ENGRAM_ROW_BYTES;
+use super::engram_io::EngramRows;
+use super::types::{DSV41_ENGRAM_ROW_BYTES, EngramRowCodec};
 
 const ENGRAM_PEER_MAGIC: u32 = 0x454E_4752; // "ENGR"
 const ENGRAM_RESP_ALL_HIT: u32 = 0;
@@ -37,12 +38,22 @@ pub(super) struct ChunkedRowSlab {
     start_row: u64,
     num_rows: u64,
     rows_per_chunk: usize,
+    /// Bytes per row and the file offset of row 0 (FP8 sidecar: 264, 0; Q5_K: 176 and the
+    /// layer's first row inside the Engram `.gguf`).
+    row_bytes: usize,
+    base: u64,
     chunks: Vec<OnceLock<Vec<u8>>>,
     loaded_chunks: AtomicUsize,
 }
 
 impl ChunkedRowSlab {
-    pub(super) fn new(start_row: u64, num_rows: u64, rows_per_chunk: usize) -> Self {
+    pub(super) fn new(
+        start_row: u64,
+        num_rows: u64,
+        rows_per_chunk: usize,
+        row_bytes: usize,
+        base: u64,
+    ) -> Self {
         let rpc = rows_per_chunk.max(1);
         let num_chunks = if num_rows == 0 {
             0
@@ -57,6 +68,8 @@ impl ChunkedRowSlab {
             start_row,
             num_rows,
             rows_per_chunk: rpc,
+            row_bytes,
+            base,
             chunks,
             loaded_chunks: AtomicUsize::new(0),
         }
@@ -84,9 +97,9 @@ impl ChunkedRowSlab {
         }
         let rel = (row_id - self.start_row) as usize;
         let cid = rel / self.rows_per_chunk;
-        let off = (rel % self.rows_per_chunk) * DSV41_ENGRAM_ROW_BYTES;
+        let off = (rel % self.rows_per_chunk) * self.row_bytes;
         let buf = self.chunks.get(cid)?.get()?;
-        buf.get(off..off + DSV41_ENGRAM_ROW_BYTES)
+        buf.get(off..off + self.row_bytes)
     }
 
     pub(super) fn spawn_background_loader(self: &Arc<Self>, path: PathBuf, label: String) {
@@ -118,7 +131,7 @@ impl ChunkedRowSlab {
         let file = File::open(path)
             .with_context(|| format!("failed to open Engram slab file {}", path.display()))?;
         let total_chunks = self.chunks.len();
-        let total_gb = (self.num_rows as f64 * DSV41_ENGRAM_ROW_BYTES as f64) / 1_073_741_824.0;
+        let total_gb = (self.num_rows as f64 * self.row_bytes as f64) / 1_073_741_824.0;
         let t0 = Instant::now();
         info!(
             label,
@@ -132,8 +145,8 @@ impl ChunkedRowSlab {
         for cid in 0..total_chunks {
             let chunk_start_rel = (cid * self.rows_per_chunk) as u64;
             let rows_in_chunk = (self.num_rows - chunk_start_rel).min(self.rows_per_chunk as u64);
-            let nbytes = (rows_in_chunk as usize) * DSV41_ENGRAM_ROW_BYTES;
-            let file_off = (self.start_row + chunk_start_rel) * (DSV41_ENGRAM_ROW_BYTES as u64);
+            let nbytes = (rows_in_chunk as usize) * self.row_bytes;
+            let file_off = self.base + (self.start_row + chunk_start_rel) * (self.row_bytes as u64);
             let mut buf = vec![0u8; nbytes];
             file.read_exact_at(&mut buf, file_off).with_context(|| {
                 format!("read_exact_at failed at chunk {cid} (off={file_off}, len={nbytes})")
@@ -339,27 +352,40 @@ pub(super) struct EngramRamPool {
 }
 
 impl EngramRamPool {
-    pub(super) fn from_env(layer: usize, row_path: &Path, total_rows: u64) -> Self {
+    pub(super) fn from_env(layer: usize, rows: &EngramRows, total_rows: u64) -> Self {
         let local_rows = std::env::var("ONECAT_ENGRAM_LOCAL_ROWS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
             .min(total_rows);
-        let local_slab = if local_rows > 0 {
+        if local_rows > 0 && !rows.is_contiguous() {
+            warn!(
+                layer,
+                "ONECAT_ENGRAM_LOCAL_ROWS ignored: the RAM slab streams whole rows, these Engram rows are split"
+            );
+        }
+        let local_slab = if local_rows > 0 && rows.is_contiguous() {
             let slab = Arc::new(ChunkedRowSlab::new(
                 0,
                 local_rows,
                 ENGRAM_SLAB_ROWS_PER_CHUNK,
+                rows.row_bytes(),
+                rows.base,
             ));
-            slab.spawn_background_loader(row_path.to_path_buf(), format!("local-L{layer:02}"));
+            slab.spawn_background_loader(rows.path.clone(), format!("local-L{layer:02}"));
             Some(slab)
         } else {
             None
         };
 
         let peer_key = format!("ONECAT_ENGRAM_PEER_{layer:02}");
-        let peer = std::env::var(&peer_key)
-            .ok()
+        // The IB peer protocol moves 264-byte FP8 rows only.
+        let peer_spec = std::env::var(&peer_key).ok();
+        if peer_spec.is_some() && rows.codec != EngramRowCodec::Fp8Rows264 {
+            warn!(layer, codec = ?rows.codec, "{peer_key} ignored: the Engram RAM peer serves FP8 rows only");
+        }
+        let peer = peer_spec
+            .filter(|_| rows.codec == EngramRowCodec::Fp8Rows264)
             .and_then(|spec| parse_peer_client_spec(&spec))
             .map(|(addr, split_row)| {
                 info!(layer, addr = %addr, split_row, "attached remote IB Engram RAM peer");
@@ -437,7 +463,13 @@ fn start_peer_server_on(
         .with_context(|| format!("bind Engram peer listener on {bind_addr}"))?;
     let local_addr = listener.local_addr()?;
 
-    let slab = Arc::new(ChunkedRowSlab::new(start_row, num_rows, rows_per_chunk));
+    let slab = Arc::new(ChunkedRowSlab::new(
+        start_row,
+        num_rows,
+        rows_per_chunk,
+        DSV41_ENGRAM_ROW_BYTES,
+        0,
+    ));
     slab.spawn_background_loader(rows_path, format!("peer-{}", local_addr.port()));
 
     let gather_pool = Arc::new(
@@ -613,7 +645,7 @@ mod tests {
         }
 
         // Local slab covering [0..100).
-        let local = Arc::new(ChunkedRowSlab::new(0, 100, 32));
+        let local = Arc::new(ChunkedRowSlab::new(0, 100, 32, DSV41_ENGRAM_ROW_BYTES, 0));
         local.load_all_blocking(&path, "test-local")?;
         for rid in 0..100u64 {
             let got = local.get_row(rid).context("local slab hit expected")?;
