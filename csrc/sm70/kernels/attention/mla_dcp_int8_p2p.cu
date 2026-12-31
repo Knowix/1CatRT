@@ -21,7 +21,7 @@ constexpr int kDynSmem64 = static_cast<int>(
 //   - SplitK=true partitions total_keys across up to 8 splits so M=1..40 fills
 //     1 full Volta wave (<=80 CTAs) while reading each KV row ONCE across 64H!
 //   - 93.4 KiB total SMEM <= 96 KiB, 16 warps/SM, <=128 regs, lmem == 0B!
-template <bool DirectP2p, bool SplitK, bool PackedFp4 = false>
+template <bool DirectP2p, bool SplitK, int32_t kFmt = ONECAT_MLA_KV_INT8_G64>
 __global__ __launch_bounds__(512, 1) void mla_dcp_int8_fused64_hmma_kernel(
     const __half* __restrict__ q_fp16, MlaP2pPeers4 peers,
     const __half* __restrict__ win_ring_fp16,
@@ -193,7 +193,7 @@ __global__ __launch_bounds__(512, 1) void mla_dcp_int8_fused64_hmma_kernel(
           dst[u] = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = s_comp_rows[ki - lwin];
-          dst[u] = mla_load_latent8<PackedFp4>(comp_cache_i8, comp_scales_fp32, row, c);
+          dst[u] = mla_load_latent8<kFmt>(comp_cache_i8, comp_scales_fp32, row, c);
         }
       } else {
         dst[u] = make_uint4(0u, 0u, 0u, 0u);
@@ -551,8 +551,7 @@ namespace onecat::mla_detail {
 OnecatStatus launch_mla_dcp_fused64_local(
     const OnecatMlaDcpInt8AttnDesc* desc, int target_dev, int32_t dcp_size,
     int32_t dcp_mask, int32_t dcp_shift, cudaStream_t cu_stream) {
-  static std::atomic<uint32_t> smem_mask_f64{0u};
-  static std::atomic<uint32_t> smem_mask_f64_fp4{0u};
+  static std::atomic<uint32_t> smem_mask_f64[kMlaKvFormats]{};
   const uint32_t dev_bit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
   const MlaP2pPeers4 empty_peers{};
@@ -573,10 +572,9 @@ OnecatStatus launch_mla_dcp_fused64_local(
           desc->virtual_dummy_block, desc->phys_dummy_block,
           desc->softmax_scale, 1);
   };
-  if (desc->kv_format == ONECAT_MLA_KV_FP4_E4M3_G16)
-    launch(mla_dcp_int8_fused64_hmma_kernel<false, false, true>, smem_mask_f64_fp4);
-  else
-    launch(mla_dcp_int8_fused64_hmma_kernel<false, false>, smem_mask_f64);
+  mla_for_latent_format(desc->kv_format, [&](auto fmt) {
+    launch(mla_dcp_int8_fused64_hmma_kernel<false, false, decltype(fmt)::value>, smem_mask_f64[fmt]);
+  });
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_dcp_int8(fused64)");
 }
@@ -600,25 +598,17 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
     return onecat::detail::check_cuda(dev_guard.err,
                                       "onecat_attn_mla_dcp_int8_p2p");
   }
-  static std::atomic<uint32_t> smem_mask_p2p{0u};
-  static std::atomic<uint32_t> smem_mask_p2p_sk{0u};
-  static std::atomic<uint32_t> smem_mask_p2p_fp4{0u};
-  static std::atomic<uint32_t> smem_mask_p2p_sk_fp4{0u};
+  static std::atomic<uint32_t> smem_mask_p2p[kMlaKvFormats]{};
+  static std::atomic<uint32_t> smem_mask_p2p_sk[kMlaKvFormats]{};
   const uint32_t dev_bit =
       (target_dev >= 0 && target_dev < 32) ? (1u << target_dev) : 0u;
-  const bool fp4 = desc->kv_format == ONECAT_MLA_KV_FP4_E4M3_G16;
   const auto ensure_smem = [&] {
-    if (fp4) {
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, true>, smem_mask_p2p_fp4,
-                          dev_bit, kDynSmem64);
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, true>, smem_mask_p2p_sk_fp4,
-                          dev_bit, kDynSmem64);
-    } else {
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false>, smem_mask_p2p, dev_bit,
-                          kDynSmem64);
-      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true>, smem_mask_p2p_sk, dev_bit,
-                          kDynSmem64);
-    }
+    mla_for_latent_format(desc->kv_format, [&](auto fmt) {
+      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, false, decltype(fmt)::value>,
+                          smem_mask_p2p[fmt], dev_bit, kDynSmem64);
+      mla_ensure_max_smem(mla_dcp_int8_fused64_hmma_kernel<true, true, decltype(fmt)::value>,
+                          smem_mask_p2p_sk[fmt], dev_bit, kDynSmem64);
+    });
   };
 
   // num_tokens == 0 with (comm, q_fp16, out_local_fp16): pre-register & pin
@@ -627,7 +617,7 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
     if (comm != nullptr && desc->q_fp16 != nullptr &&
         desc->out_local_fp16 != nullptr) {
       ensure_smem();
-      onecat::mla_detail::preload_mla_dcp_hmma_p2p_smem(target_dev);
+      onecat::mla_detail::preload_mla_dcp_hmma_p2p_smem(target_dev, desc->kv_format);
       const void* q_arr[onecat::comm::kMaxP2PRanks] = {};
       void* o_arr[onecat::comm::kMaxP2PRanks] = {};
       void* l_arr[onecat::comm::kMaxP2PRanks] = {};
@@ -757,8 +747,9 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
             desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
             desc->softmax_scale, num_splits);
     };
-    if (fp4) launch(mla_dcp_int8_fused64_hmma_kernel<true, true, true>);
-    else launch(mla_dcp_int8_fused64_hmma_kernel<true, true>);
+    mla_for_latent_format(desc->kv_format, [&](auto fmt) {
+      launch(mla_dcp_int8_fused64_hmma_kernel<true, true, decltype(fmt)::value>);
+    });
     st = onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_dcp_int8_p2p(splitk)");
     if (st != ONECAT_OK) return st;
@@ -784,8 +775,9 @@ OnecatStatus onecat_attn_mla_dcp_int8_p2p(
             desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
             desc->softmax_scale, 1);
     };
-    if (fp4) launch(mla_dcp_int8_fused64_hmma_kernel<true, false, true>);
-    else launch(mla_dcp_int8_fused64_hmma_kernel<true, false>);
+    mla_for_latent_format(desc->kv_format, [&](auto fmt) {
+      launch(mla_dcp_int8_fused64_hmma_kernel<true, false, decltype(fmt)::value>);
+    });
     st = onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_attn_mla_dcp_int8_p2p");
     if (st != ONECAT_OK) return st;

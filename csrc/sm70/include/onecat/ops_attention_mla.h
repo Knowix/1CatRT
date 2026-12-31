@@ -77,7 +77,10 @@ OnecatStatus onecat_dsv41_kv_quant_emul_fp16(const OnecatKvQuantEmulDesc* desc,
 typedef enum OnecatMlaKvFormat {
   ONECAT_MLA_KV_INT8_G64 = 0,       // dim B + dim/64 FP32 scales
   ONECAT_MLA_KV_FP4_E4M3_G16 = 1,   // latent, dim 512: 256 B E2M1 + 32 B E4M3 scales
-  ONECAT_MLA_KV_FP4_E8M0_G32 = 2    // index key, dim 128: 64 B E2M1 + 4 B E8M0 scales
+  ONECAT_MLA_KV_FP4_E8M0_G32 = 2,   // index key, dim 128: 64 B E2M1 + 4 B E8M0 scales
+  // latent, dim 512, RoPE values (448..511) as in the INT8 store, the rest as in ..E4M3_G16:
+  // (224 B E2M1 + 64 B INT8) + (28 B E4M3 scales + 1 FP32 scale)
+  ONECAT_MLA_KV_FP4_ROPE_INT8 = 3
 } OnecatMlaKvFormat;
 
 typedef struct OnecatPagedLatentInt8WriteDesc {
@@ -239,7 +242,7 @@ typedef struct OnecatMlaDcpInt8AttnDesc {
   int32_t virtual_dummy_block;
   int32_t phys_dummy_block;
   float softmax_scale;
-  int32_t kv_format;               // OnecatMlaKvFormat: 0 or ONECAT_MLA_KV_FP4_E4M3_G16
+  int32_t kv_format;               // OnecatMlaKvFormat of a latent: 0, ..E4M3_G16 or ..ROPE_INT8
 } OnecatMlaDcpInt8AttnDesc;
 
 OnecatStatus onecat_attn_mla_dcp_int8(OnecatSession sess,

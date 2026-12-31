@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// test_mla_kv_fp4: single-GPU bit test of the packed 4-bit compressed KV (ONECAT_DSV41_KV_FP4,
-// ONECAT_DSV41_KV_FP4_INDEXER) for DeepSeek-V4.1. Manual target, not a CTest: it needs a V100.
-//   write   the 4-bit write kernel against the host codec: code and scale bytes, latent and index key,
-//           ratio 1 and 2, DCP 1 / 2 / 4, skipped rows and other rows' bytes untouched;
-//   attn    each attention kernel on 4-bit rows against the same kernel on INT8 rows that hold exactly the
+// test_mla_kv_fp4: single-GPU bit test of the packed compressed KV (ONECAT_DSV41_KV_FP4, .._MIXED,
+// .._INDEXER) for DeepSeek-V4.1. Manual target, not a CTest: it needs a V100.
+//   write   the packed write kernels against the host codec: code and scale bytes, latent, mixed latent and
+//           index key, ratio 1 and 2, DCP 1 / 2 / 4, zero rows, skipped rows and other rows' bytes untouched;
+//           the INT8 part of a mixed row also against the bytes the INT8 kernel writes for that group;
+//   attn    each attention kernel on packed rows (4-bit and mixed) against the same kernel on INT8 rows that hold exactly the
 //           same FP16 values (code 2v, FP32 scale s/2), so O and LSE must match bit for bit: split-K and
 //           direct (DCP 1, 2, 4), 64-head and one-group (DCP 4). The 4-GPU P2P entry is not covered here;
 //   index   the three 32-head scorers (Mode A with and without block maxima, Mode B), same construction.
@@ -20,7 +21,7 @@
 #include <vector>
 
 #include "host_half.hpp"
-#include "kernels/attention/mla_kv_fp4_codec.cuh"
+#include "kv_fp4_rows.hpp"
 #include "onecat/ops.h"
 #include "onecat/runtime.h"
 
@@ -95,11 +96,16 @@ int phys_block(int vb, int dcp, int rank) { return vb % dcp == rank ? vb / dcp :
 
 // ---- write ----
 
-void test_write(OnecatStream st, Rng& r, bool key, int ratio, int dcp, int rank) {
+const char* format_name(int32_t f) {
+  return f == ONECAT_MLA_KV_FP4_E8M0_G32 ? "key" : (f == ONECAT_MLA_KV_FP4_ROPE_INT8 ? "mixed latent" : "latent");
+}
+
+void test_write(OnecatStream st, Rng& r, int32_t format, int ratio, int dcp, int rank) {
+  const bool key = format == ONECAT_MLA_KV_FP4_E8M0_G32, mixed = format == ONECAT_MLA_KV_FP4_ROPE_INT8;
   const int dim = key ? kKeyDim : kLatentDim, grp = key ? kKeyGroup : kLatentGroup;
-  const int kind = key ? onecat::kvq::kFp4E8m0 : onecat::kvq::kFp4E4m3;
+  const int code_row = mixed ? kMixedCodeBytes : dim / 2, scale_row = mixed ? kMixedScaleBytes : dim / grp;
   constexpr int kSeqs = 3, kToks = 200, kMaxBlk = 16;
-  const int rows = kBs / ratio, groups = dim / grp, phys = kSeqs * kMaxBlk;
+  const int rows = kBs / ratio, phys = kSeqs * kMaxBlk;
   const auto table = permutation(r, kSeqs * kMaxBlk);
   std::vector<int32_t> t2s(kToks), pos(kToks);
   std::vector<int> next(kSeqs, 5);
@@ -113,21 +119,22 @@ void test_write(OnecatStream st, Rng& r, bool key, int ratio, int dcp, int rank)
   for (size_t i = 0; i < sh.size(); ++i)
     sh[i] = i % 7 == 0 ? static_cast<uint16_t>(r.next() & 0xFBFFu & 0xBBFFu)
                        : f2h(static_cast<float>(r.gauss() * std::ldexp(1.0, static_cast<int>(i / 64 % 9) - 4)));
+  for (int t = 0; t < kToks; t += 11) std::fill_n(sh.begin() + static_cast<size_t>(t) * dim, dim, uint16_t{0});  // zero rows
   std::memcpy(src.data(), sh.data(), sh.size() * 2);
-  std::vector<uint8_t> code(static_cast<size_t>(phys) * rows * dim / 2, 0xA5u);
-  std::vector<uint8_t> scale(static_cast<size_t>(phys) * rows * groups, 0xA5u);
+  std::vector<uint8_t> code(static_cast<size_t>(phys) * rows * code_row, 0xA5u);
+  std::vector<uint8_t> scale(static_cast<size_t>(phys) * rows * scale_row, 0xA5u);
+  std::vector<int64_t> written;
+  std::vector<float> x(dim);
   for (int t = 0; t < kToks; ++t) {
     if (t2s[t] < 0 || pos[t] < 0 || (pos[t] + 1) % ratio != 0 || pos[t] / kBs >= kMaxBlk) continue;
     const int pb = phys_block(table[t2s[t] * kMaxBlk + pos[t] / kBs], dcp, rank);
     if (pb < 0) continue;
     const int64_t row = static_cast<int64_t>(pb) * rows + pos[t] % kBs / ratio;
-    for (int g = 0; g < groups; ++g) {
-      float x[32];
-      uint32_t w[4];
-      for (int i = 0; i < grp; ++i) x[i] = h2f(sh[static_cast<size_t>(t) * dim + g * grp + i]);
-      scale[scale_offset(dim, grp, row, g)] = static_cast<uint8_t>(encode_block(kind, x, grp, w));
-      std::memcpy(code.data() + code_offset(dim, grp, row, g), w, static_cast<size_t>(grp) / 2);
-    }
+    for (int i = 0; i < dim; ++i) x[i] = h2f(sh[static_cast<size_t>(t) * dim + i]);
+    uint8_t *c = code.data() + row * code_row, *s = scale.data() + row * scale_row;
+    if (mixed) onecat::test::encode_mixed_row(x.data(), c, s);
+    else onecat::test::encode_fp4_groups(key ? onecat::kvq::kFp4E8m0 : onecat::kvq::kFp4E4m3, x.data(), dim, grp, c, s);
+    written.push_back(row);
   }
   Buf<__half> dsrc(src);
   Buf<uint8_t> dcode(code.size()), dscale(scale.size());
@@ -137,11 +144,25 @@ void test_write(OnecatStream st, Rng& r, bool key, int ratio, int dcp, int rank)
   d.block_table = dt.p; d.token_to_seq = ds.p; d.positions = dp.p;
   d.num_tokens = kToks; d.max_blocks_per_seq = kMaxBlk; d.block_size = kBs; d.ratio = ratio; d.dim = dim;
   d.dcp_size = dcp; d.dcp_rank = rank; d.virtual_dummy_block = -2; d.phys_dummy_block = -2;
-  d.kv_format = key ? ONECAT_MLA_KV_FP4_E8M0_G32 : ONECAT_MLA_KV_FP4_E4M3_G16;
+  d.kv_format = format;
   OK(onecat_attn_paged_latent_write_int8(&d, st));
   char what[96];
-  std::snprintf(what, sizeof what, "write %s ratio %d dcp %d rank %d", key ? "key" : "latent", ratio, dcp, rank);
-  verdict(what, dcode.host() == code && dscale.host() == scale);
+  std::snprintf(what, sizeof what, "write %s ratio %d dcp %d rank %d", format_name(format), ratio, dcp, rank);
+  const auto hc = dcode.host(), hs = dscale.host();
+  verdict(what, !written.empty() && hc == code && hs == scale);
+  if (!mixed) return;
+  Buf<int8_t> i8(static_cast<size_t>(phys) * rows * dim);
+  Buf<float> i8s(static_cast<size_t>(phys) * rows * 8);
+  d.kv_cache_i8 = i8.p; d.kv_scales_fp32 = i8s.p; d.kv_format = ONECAT_MLA_KV_INT8_G64;
+  OK(onecat_attn_paged_latent_write_int8(&d, st));
+  const auto ic = i8.host();
+  const auto is = i8s.host();
+  bool same = true;
+  for (const int64_t row : written)
+    same = same && std::memcmp(hc.data() + row * code_row + kMixedFp4CodeBytes, ic.data() + row * dim + kRopeFirst, kRopeDim) == 0 &&
+           std::memcmp(hs.data() + row * scale_row + kMixedFp4ScaleBytes, is.data() + row * 8 + 7, 4) == 0;
+  std::snprintf(what, sizeof what, "RoPE bytes equal the INT8 kernel's, ratio %d dcp %d rank %d", ratio, dcp, rank);
+  verdict(what, same);
 }
 
 // ---- stores that hold the same FP16 values in both formats ----
@@ -183,6 +204,20 @@ Twin make_twin(Rng& r, int64_t rows, int dim, int grp) {
   return t;
 }
 
+/// The twin's rows in the mixed layout: 4-bit groups 0..27, then INT8 group 7 with its FP32 scale.
+void mixed_rows(const Twin& t, std::vector<uint8_t>& code, std::vector<uint8_t>& scale) {
+  const size_t rows = t.i8.size() / kLatentDim;
+  code.resize(rows * kMixedCodeBytes);
+  scale.resize(rows * kMixedScaleBytes);
+  for (size_t row = 0; row < rows; ++row) {
+    uint8_t *c = code.data() + row * kMixedCodeBytes, *s = scale.data() + row * kMixedScaleBytes;
+    std::memcpy(c, t.fp4.data() + row * kLatentCodeBytes, kMixedFp4CodeBytes);
+    std::memcpy(c + kMixedFp4CodeBytes, t.i8.data() + row * kLatentDim + kRopeFirst, kRopeDim);
+    std::memcpy(s, t.fp4_scale.data() + row * kLatentScaleBytes, kMixedFp4ScaleBytes);
+    std::memcpy(s + kMixedFp4ScaleBytes, t.i8_scale.data() + row * 8 + 7, 4);
+  }
+}
+
 std::vector<__half> random_half(Rng& r, size_t n, double gain) {
   std::vector<uint16_t> h(n);
   for (auto& v : h) v = f2h(static_cast<float>(r.gauss() * gain));
@@ -217,19 +252,24 @@ void test_attention(OnecatSession sess, OnecatStream st, Rng& r, int toks, int r
   Buf<int32_t> dt(table), ds(t2s), dq(qstart), dl(slots), dp(pos), dk(topk);
   Buf<int8_t> i8(tw.i8);
   Buf<float> i8s(tw.i8_scale);
-  Buf<uint8_t> f4(tw.fp4), f4s(tw.fp4_scale);
+  std::vector<uint8_t> mc, ms;
+  mixed_rows(tw, mc, ms);
+  Buf<uint8_t> f4(tw.fp4), f4s(tw.fp4_scale), mx(mc), mxs(ms);
   const size_t ws_bytes = 64ull << 20, o_n = static_cast<size_t>(groups) * toks * 16 * kLatentDim, l_n = static_cast<size_t>(groups) * toks * 16;
   Buf<uint8_t> ws(ws_bytes);
-  std::vector<__half> o[2];
-  std::vector<float> l[2];
-  for (int fmt = 0; fmt < 2; ++fmt) {
+  static const int32_t kFormat[3] = {ONECAT_MLA_KV_INT8_G64, ONECAT_MLA_KV_FP4_E4M3_G16, ONECAT_MLA_KV_FP4_ROPE_INT8};
+  const void* const codes[3] = {i8.p, f4.p, mx.p};
+  const float* const scales[3] = {i8s.p, reinterpret_cast<const float*>(f4s.p), reinterpret_cast<const float*>(mxs.p)};
+  std::vector<__half> o[3];
+  std::vector<float> l[3];
+  for (int fmt = 0; fmt < 3; ++fmt) {
     // The kernels address group g at g * peer_stride_bytes from both output pointers.
     const size_t o_bytes = static_cast<size_t>(toks) * 16 * kLatentDim * 2, l_bytes = static_cast<size_t>(toks) * 16 * 4;
     Buf<uint8_t> out((o_bytes + l_bytes) * groups);
     OnecatMlaDcpInt8AttnDesc d{};
     d.q_fp16 = q.p; d.win_ring_fp16 = ring.p;
-    d.comp_cache_i8 = fmt ? static_cast<const void*>(f4.p) : i8.p;
-    d.comp_scales_fp32 = fmt ? reinterpret_cast<const float*>(f4s.p) : i8s.p;
+    d.comp_cache_i8 = codes[fmt];
+    d.comp_scales_fp32 = scales[fmt];
     d.block_table = dt.p; d.token_to_seq = ds.p; d.query_start_loc = dq.p; d.state_slots = dl.p;
     d.positions = dp.p; d.topk_indices = dk.p;
     d.out_local_fp16 = out.p; d.lse_local_fp32 = reinterpret_cast<float*>(out.p + o_bytes);
@@ -239,7 +279,7 @@ void test_attention(OnecatSession sess, OnecatStream st, Rng& r, int toks, int r
     d.block_size = kBs; d.ratio = ratio; d.window_size = kWin; d.win_ring_len = kRing; d.topk = kTopk;
     d.dcp_size = dcp; d.dcp_rank = rank; d.virtual_dummy_block = -2; d.phys_dummy_block = -2;
     d.softmax_scale = 1.0f / std::sqrt(512.0f);
-    d.kv_format = fmt ? ONECAT_MLA_KV_FP4_E4M3_G16 : ONECAT_MLA_KV_INT8_G64;
+    d.kv_format = kFormat[fmt];
     OK(one_group ? onecat_attn_mla_dcp_int8_one_group(sess, &d, st) : onecat_attn_mla_dcp_int8(sess, &d, st));
     const auto h = out.host();
     o[fmt].resize(o_n);
@@ -252,9 +292,12 @@ void test_attention(OnecatSession sess, OnecatStream st, Rng& r, int toks, int r
   }
   bool finite = true;
   for (float v : l[0]) finite = finite && std::isfinite(v) && v > -1e20f;  // the reference saw keys
-  char what[128];
-  std::snprintf(what, sizeof what, "attn %s toks %d ratio %d dcp %d rank %d split %d", one_group ? "one-group" : "groups", toks, ratio, dcp, rank, split);
-  verdict(what, finite && same_bits(o[0], o[1]) && same_bits(l[0], l[1]));
+  for (int fmt = 1; fmt < 3; ++fmt) {
+    char what[128];
+    std::snprintf(what, sizeof what, "attn %s %s toks %d ratio %d dcp %d rank %d split %d", format_name(kFormat[fmt]),
+                  one_group ? "one-group" : "groups", toks, ratio, dcp, rank, split);
+    verdict(what, finite && same_bits(o[0], o[fmt]) && same_bits(l[0], l[fmt]));
+  }
 }
 
 // ---- index scorers ----
@@ -321,8 +364,8 @@ int main(int argc, char** argv) {
   for (int ratio : {1, 2})
     for (int dcp : {1, 2, 4})
       for (int rank = 0; rank < dcp; ++rank) {
-        test_write(st, r, false, ratio, dcp, rank);
-        test_write(st, r, true, ratio, dcp, rank);
+        for (int32_t f : {ONECAT_MLA_KV_FP4_E4M3_G16, ONECAT_MLA_KV_FP4_ROPE_INT8, ONECAT_MLA_KV_FP4_E8M0_G32})
+          test_write(st, r, f, ratio, dcp, rank);
         for (int toks : {2, 8, 24, 70}) test_attention(sess, st, r, toks, ratio, dcp, rank, true, false);
         for (int toks : {8, 32}) test_attention(sess, st, r, toks, ratio, dcp, rank, false, false);
         if (dcp == 4) test_attention(sess, st, r, 32, ratio, dcp, rank, false, true);

@@ -27,7 +27,7 @@ pub use backend::{
 };
 pub use capabilities::ModelCapabilities;
 pub use config::{EngineConfig, KvCodecKind};
-pub use dsv41_kv_format::Dsv41KvFormat;
+pub use dsv41_kv_format::{Dsv41KvFormat, LatentFormat};
 pub use graph_rows::is_exact_rows_bucket;
 pub use inkling2_layout::Inkling2CacheLayout;
 pub use lane::{PrefillLanePlan, PrefillLaneTier};

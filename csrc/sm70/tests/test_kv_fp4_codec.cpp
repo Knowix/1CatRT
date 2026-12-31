@@ -5,15 +5,19 @@
 //   2. the kernels' two-product FP16 decode equals FP16(code value * scale) for every code and scale;
 //   3. edge blocks: zeros, -0, FP16 subnormals, scale floors, ties, overflow, inf, NaN;
 //   4. random rows, bit for bit: decode(encode(x)) == FP16(quant_value(x)), latent and index key;
-//   5. row layout: byte counts, nibble order, RoPE boundary (448), partly filled KV blocks.
+//   5. row layout: byte counts, nibble order, RoPE boundary (448), partly filled KV blocks;
+//   6. mixed rows (RoPE values in INT8): FP4 part against the emulation, INT8 part against today's INT8
+//      rule written out here, zeros, edge values, partly filled KV blocks.
 // Standalone: g++ -std=c++20 -O2 -I csrc/sm70 csrc/sm70/tests/test_kv_fp4_codec.cpp
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <vector>
 
 #include "host_half.hpp"
-#include "kernels/attention/mla_kv_fp4_codec.cuh"
+#include "kv_fp4_rows.hpp"
 
 namespace {
 
@@ -254,6 +258,88 @@ void test_partial_kv_block() {
   }
 }
 
+// ---- mixed latent rows ----
+
+/// Checks one encoded mixed row against the emulation (values 0..447) and the INT8 rule (448..511).
+void check_mixed_row(const uint16_t* h, const uint8_t* code, const uint8_t* scale, const char* what) {
+  for (int g = 0; g < kMixedFp4ScaleBytes; ++g) {
+    float amax = 0.0f;
+    for (int i = 0; i < kLatentGroup; ++i) amax = std::fmax(amax, std::fabs(h2f(h[g * kLatentGroup + i])));
+    const float s = onecat::kvq::block_scale(kFp4E4m3, amax);
+    CHECK(e4m3_value(scale[g]) == s, "%s: group %d scale", what, g);
+    uint32_t w[2];
+    std::memcpy(w, code + g * (kLatentGroup / 2), 8);
+    for (int i = 0; i < kLatentGroup; ++i)
+      CHECK(decode_like_kernel(kFp4E4m3, w[i >> 3], i & 7, scale[g]) ==
+                f2h(onecat::kvq::quant_value(kFp4E4m3, h2f(h[g * kLatentGroup + i]), s)),
+            "%s: group %d value %d", what, g, i);
+  }
+  float amax = 0.0f, s;
+  for (int i = kRopeFirst; i < kLatentDim; ++i) amax = std::fmax(amax, std::fabs(h2f(h[i])));
+  std::memcpy(&s, scale + kMixedFp4ScaleBytes, 4);
+  CHECK(s == (amax > 1e-8f ? amax * (1.0f / 127.0f) : 1.0f), "%s: INT8 scale %g for amax %g", what, s, amax);
+  for (int i = 0; i < kRopeDim; ++i) {
+    const float x = h2f(h[kRopeFirst + i]), p = amax > 1e-8f ? x * (127.0f / amax) : 0.0f;
+    const int want = std::max(-127, std::min(127, static_cast<int>(std::nearbyint(p))));
+    const int got = static_cast<int8_t>(code[kMixedFp4CodeBytes + i]);
+    CHECK(got == want, "%s: RoPE value %d: %d != %d", what, i, got, want);
+    CHECK(std::fabs(static_cast<float>(got) * s - x) <= 0.5001f * s, "%s: RoPE value %d error", what, i);
+  }
+}
+
+void test_mixed_rows(int rows) {
+  CHECK(kMixedCodeBytes == 288 && kMixedScaleBytes == 32, "mixed row is %d + %d bytes", kMixedCodeBytes, kMixedScaleBytes);
+  std::vector<uint16_t> h(kLatentDim);
+  std::vector<float> x(kLatentDim);
+  uint8_t code[kMixedCodeBytes], scale[kMixedScaleBytes];
+  const auto run = [&](const char* what) {
+    for (int i = 0; i < kLatentDim; ++i) x[i] = h2f(h[i]);
+    onecat::test::encode_mixed_row(x.data(), code, scale);
+    check_mixed_row(h.data(), code, scale, what);
+  };
+  for (auto& v : h) v = 0;
+  run("mixed zeros");
+  for (int i = 0; i < kRopeDim; ++i) CHECK(code[kMixedFp4CodeBytes + i] == 0, "zero RoPE code %d", i);
+  for (auto& v : h) v = 0x8000;
+  run("mixed negative zeros");
+  for (int i = 0; i < kLatentDim; ++i) h[i] = static_cast<uint16_t>((i & 1) << 15 | (1 + i));
+  run("mixed subnormals");
+  for (int i = 0; i < kLatentDim; ++i) h[i] = static_cast<uint16_t>(0x7BFFu | (i & 1) << 15);
+  run("mixed largest finite");
+  for (int i = 0; i < kLatentDim; ++i) h[i] = i < kRopeFirst ? uint16_t{0} : f2h(static_cast<float>(i - 480));
+  run("mixed zero FP4 part");
+  for (int i = 0; i < kLatentDim; ++i) h[i] = i < kRopeFirst ? f2h(static_cast<float>(i % 16)) : uint16_t{0};
+  run("mixed zero RoPE part");
+  Rng r{0x89AB};
+  for (int i = 0; i < rows; ++i) {
+    gen_row(r, kLatentDim, kLatentGroup, h.data());
+    run("mixed random");
+  }
+  std::printf("mixed rows: %d rows x %d values\n", rows, kLatentDim);
+
+  // A partly filled KV block: rows are contiguous, and a write leaves every other row's bytes alone.
+  constexpr int kRows = 16;
+  std::vector<uint8_t> cb(kRows * kMixedCodeBytes, 0xA5u), sb(kRows * kMixedScaleBytes, 0xA5u);
+  std::vector<uint16_t> src(kRows * kLatentDim);
+  for (int row = 0; row < kRows; ++row) {
+    gen_row(r, kLatentDim, kLatentGroup, src.data() + row * kLatentDim);
+    if (row % 3 == 1) continue;
+    for (int i = 0; i < kLatentDim; ++i) x[i] = h2f(src[row * kLatentDim + i]);
+    onecat::test::encode_mixed_row(x.data(), cb.data() + row * kMixedCodeBytes, sb.data() + row * kMixedScaleBytes);
+  }
+  for (int row = 0; row < kRows; ++row) {
+    const uint8_t *c = cb.data() + row * kMixedCodeBytes, *s = sb.data() + row * kMixedScaleBytes;
+    if (row % 3 != 1) {
+      check_mixed_row(src.data() + row * kLatentDim, c, s, "mixed partial block");
+      continue;
+    }
+    bool untouched = true;
+    for (int i = 0; i < kMixedCodeBytes; ++i) untouched = untouched && c[i] == 0xA5u;
+    for (int i = 0; i < kMixedScaleBytes; ++i) untouched = untouched && s[i] == 0xA5u;
+    CHECK(untouched, "mixed partial block: row %d was not written", row);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -262,6 +348,7 @@ int main() {
   test_random_rows(20000);
   test_row_layout();
   test_partial_kv_block();
+  test_mixed_rows(20000);
   if (g_fail) {
     std::printf("FAIL test_kv_fp4_codec: %d checks failed\n", g_fail);
     return 1;

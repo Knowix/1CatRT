@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SM70 loads of the DeepSeek-V4.1 compressed KV, per storage format: today's INT8 rows and the packed
-// 4-bit rows of mla_kv_fp4_codec.cuh. Ordinary global loads and register arithmetic only (no lookup
+// rows of mla_kv_fp4_codec.cuh. Ordinary global loads and register arithmetic only (no lookup
 // table, no local memory). Each helper returns FP16 values in the element order the HMMA tiles expect,
 // so the kernels differ between formats in these calls and nowhere else.
 #pragma once
 
 #include "../common/sm70_common.cuh"
 #include "mla_kv_fp4_codec.cuh"
+#include "onecat/ops_attention_mla.h"
 
 namespace onecat::mla_detail {
 
@@ -40,25 +41,36 @@ static __device__ __forceinline__ uint4 dequant_i8x8_to_h2x4(uint2 raw8,
                     *reinterpret_cast<const uint32_t*>(&h3));
 }
 
-/// Latent values c .. c+7 of row `row` (c a multiple of 8) from the 4-bit store.
+/// Latent values c .. c+7 of row `row` (c a multiple of 8) from 4-bit codes. Both packed latent rows have
+/// 32 B of scales, so only the bytes of a code row differ.
+static_assert(onecat::kvfp4::kMixedScaleBytes == onecat::kvfp4::kLatentScaleBytes);
+template <int32_t kRowCodeBytes>
 static __device__ __forceinline__ uint4 mla_load_latent8_fp4(const void* codes, const void* scales,
                                                              int64_t row, int c) {
   using namespace onecat::kvfp4;
   const uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(
-      static_cast<const uint8_t*>(codes) + row * kLatentCodeBytes + (c >> 1)));
+      static_cast<const uint8_t*>(codes) + row * kRowCodeBytes + (c >> 1)));
   const uint32_t sb =
       __ldg(static_cast<const uint8_t*>(scales) + row * kLatentScaleBytes + (c >> 4));
   return fp4x8_to_h2x4(w, __half2half2(__ushort_as_half(static_cast<unsigned short>(kH16Two14))),
                        __float2half2_rn(e4m3_value(sb)));
 }
 
-/// Latent values c .. c+7 of a compressed row in either format (`codes` / `scales` as in the desc).
-template <bool PackedFp4>
+/// Latent values c .. c+7 of a compressed row in format `kFmt` (`codes` / `scales` as in the desc).
+template <int32_t kFmt>
 static __device__ __forceinline__ uint4 mla_load_latent8(const int8_t* codes, const float* scales,
                                                          int32_t row, int c) {
-  if constexpr (PackedFp4) {
-    return mla_load_latent8_fp4(codes, scales, row, c);
+  if constexpr (kFmt == ONECAT_MLA_KV_FP4_E4M3_G16) {
+    return mla_load_latent8_fp4<onecat::kvfp4::kLatentCodeBytes>(codes, scales, row, c);
+  } else if constexpr (kFmt == ONECAT_MLA_KV_FP4_ROPE_INT8) {
+    using namespace onecat::kvfp4;
+    if (c < kRopeFirst) return mla_load_latent8_fp4<kMixedCodeBytes>(codes, scales, row, c);
+    const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
+        codes + static_cast<int64_t>(row) * kMixedCodeBytes + kMixedFp4CodeBytes + (c - kRopeFirst)));
+    const float sc = __ldg(scales + static_cast<int64_t>(row) * (kMixedScaleBytes / 4) + kMixedFp4ScaleBytes / 4);
+    return dequant_i8x8_to_h2x4(raw8, sc);
   } else {
+    static_assert(kFmt == ONECAT_MLA_KV_INT8_G64);
     const uint2 raw8 = __ldg(reinterpret_cast<const uint2*>(
         codes + static_cast<int64_t>(row) * onecat::kvfp4::kLatentDim + c));
     const float sc = __ldg(scales + static_cast<int64_t>(row) * 8 + (c >> 6));

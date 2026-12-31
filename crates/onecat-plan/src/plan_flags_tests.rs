@@ -5,7 +5,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::SM70ExecutionPlan;
-use crate::{EngineConfig, KvCodecKind, ModelConfig};
+use crate::{EngineConfig, KvCodecKind, LatentFormat, ModelConfig};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -287,7 +287,7 @@ fn max_context_error_only_suggests_a_kv_codec_switch_while_fp16() {
 fn dsv41_kv_plan(
     cfg: &EngineConfig,
     dcp: bool,
-    latent_fp4: bool,
+    latent: LatentFormat,
     key_fp4: bool,
 ) -> anyhow::Result<SM70ExecutionPlan> {
     SM70ExecutionPlan::resolve_with_kv_format(
@@ -296,10 +296,7 @@ fn dsv41_kv_plan(
         &deepseek_v41_cfg(),
         dcp,
         crate::SchedulerPolicyConfig::default(),
-        crate::Dsv41KvFormat {
-            latent_fp4,
-            key_fp4,
-        },
+        crate::Dsv41KvFormat { latent, key_fp4 },
     )
 }
 
@@ -315,18 +312,31 @@ fn dsv41_packed_kv_scales_the_block_bytes_and_is_named_in_the_plan() {
                 ..EngineConfig::default()
             };
             let plan = |l, k| dsv41_kv_plan(&cfg, dcp, l, k);
-            let Ok(int8) = plan(false, false) else {
+            let Ok(int8) = plan(LatentFormat::Int8, false) else {
                 continue; // the model does not fit this mesh, whatever the KV format
             };
-            let (latent, both) = (plan(true, false).unwrap(), plan(true, true).unwrap());
+            let (latent, both) = (
+                plan(LatentFormat::Fp4, false).unwrap(),
+                plan(LatentFormat::Fp4, true).unwrap(),
+            );
+            let mixed = plan(LatentFormat::Fp4RopeInt8, false).unwrap();
+            let mixed_both = plan(LatentFormat::Fp4RopeInt8, true).unwrap();
             let rows = if pp_size >= 4 { 16 } else { 40 };
             let bytes = |row: u64| (rows * row).div_ceil(int8.dcp_size as u64);
             assert_eq!(int8.vram.kv_block_bytes, bytes(680));
             assert_eq!(latent.vram.kv_block_bytes, bytes(424));
             assert_eq!(both.vram.kv_block_bytes, bytes(356));
+            assert_eq!(mixed.vram.kv_block_bytes, bytes(456));
+            assert_eq!(mixed_both.vram.kv_block_bytes, bytes(388));
+            assert!(mixed.vram.num_kv_blocks > int8.vram.num_kv_blocks);
+            assert!(mixed.vram.num_kv_blocks < latent.vram.num_kv_blocks);
             assert!(latent.vram.num_kv_blocks > int8.vram.num_kv_blocks);
             assert!(both.vram.num_kv_blocks > latent.vram.num_kv_blocks);
             assert_eq!(latent.kernels.attention, "flash_v100_mla_dcp_fp4_sm70");
+            assert_eq!(
+                mixed.kernels.attention,
+                "flash_v100_mla_dcp_fp4_rope_int8_sm70"
+            );
             assert!(
                 both.manifest_string()
                     .contains("fp4_e4m3_g16 + fp4_e8m0_g32 index")
@@ -348,13 +358,17 @@ fn dsv41_packed_kv_scales_the_block_bytes_and_is_named_in_the_plan() {
 #[test]
 fn dsv41_786k_context_needs_a_pool_of_one_full_chat_for_any_slot_count() {
     const CTX: usize = 786_432;
-    for slots in [1usize, 2, 4, 8] {
+    let latents = [LatentFormat::Fp4, LatentFormat::Fp4RopeInt8];
+    for (slots, latent) in [1usize, 2, 4, 8]
+        .into_iter()
+        .flat_map(|s| latents.map(|l| (s, l)))
+    {
         let cfg = EngineConfig {
             max_concurrency: slots,
             max_context: CTX,
             ..dsv41_pp4_tp4_cfg()
         };
-        let mut plan = dsv41_kv_plan(&cfg, true, true, true).unwrap();
+        let mut plan = dsv41_kv_plan(&cfg, true, latent, true).unwrap();
         assert_eq!((plan.max_concurrency, plan.max_context), (slots, CTX));
         let blocks = CTX / plan.block_size;
         plan.reconcile_context(&cfg, blocks).unwrap();

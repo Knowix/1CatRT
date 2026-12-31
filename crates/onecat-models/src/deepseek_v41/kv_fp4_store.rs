@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// 1CatRT — start-up rules of the packed 4-bit compressed KV (issue #89, `ONECAT_DSV41_KV_FP4` and
-// `ONECAT_DSV41_KV_FP4_INDEXER`, both off by default). Format, row sizes and switches: `onecat_plan::Dsv41KvFormat`.
+// 1CatRT — start-up rules of the packed 4-bit compressed KV (issue #89, `ONECAT_DSV41_KV_FP4`,
+// `ONECAT_DSV41_KV_FP4_MIXED` and `ONECAT_DSV41_KV_FP4_INDEXER`, all off by default). Format, row sizes and switches: `onecat_plan::Dsv41KvFormat`.
 //
 // The rank keeps the same buffers, block tables and block ids as with INT8; only the bytes per row change. This
 // file holds what is decided once at load: which combinations are refused, which part of the format emulation is
@@ -8,7 +8,7 @@
 
 use anyhow::{Result, ensure};
 use onecat_plan::Dsv41KvFormat;
-use onecat_plan::dsv41_kv_format::{KV_FP4_ENV, KV_FP4_INDEXER_ENV};
+use onecat_plan::dsv41_kv_format::{KV_FP4_ENV, KV_FP4_INDEXER_ENV, KV_FP4_MIXED_ENV};
 use tracing::info;
 
 use super::kv_fp4_emul::{KV_FP4_EMUL_ENV, KvEmul};
@@ -25,7 +25,7 @@ const ATTN_LOCAL_Q_HEADS: i32 = 16;
 pub(super) fn check_query_heads(fmt: Dsv41KvFormat, local_q_heads: i32) -> Result<()> {
     ensure!(
         fmt.is_int8() || local_q_heads == ATTN_LOCAL_Q_HEADS,
-        "{KV_FP4_ENV} / {KV_FP4_INDEXER_ENV}: this TP split leaves {local_q_heads} query heads per card, and the \
+        "{KV_FP4_ENV} / {KV_FP4_MIXED_ENV} / {KV_FP4_INDEXER_ENV}: this TP split leaves {local_q_heads} query heads per card, and the \
          DeepSeek-V4.1 attention kernels take {ATTN_LOCAL_Q_HEADS} (with any KV format); use a TP size that \
          gives {ATTN_LOCAL_Q_HEADS}"
     );
@@ -38,18 +38,19 @@ pub(super) fn check_index_heads(fmt: Dsv41KvFormat, total_idx_heads: Option<usiz
         ensure!(
             h == FP4_INDEX_HEADS,
             "{KV_FP4_INDEXER_ENV}=1 needs {FP4_INDEX_HEADS} index heads in total, this checkpoint has {h}; \
-             unset it ({KV_FP4_ENV}=1 works without it)"
+             unset it ({KV_FP4_ENV}=1 and {KV_FP4_MIXED_ENV}=1 work without it)"
         );
     }
     Ok(())
 }
 
 /// The emulation left to run. A part that is stored in 4 bits is encoded from the unrounded FP16 values: rounding
-/// it first would round twice (the two roundings can differ when a group's scale is tiny). The window ring and the
-/// index query are never packed, so their emulation stays available.
+/// it first would round twice (the two roundings can differ when a group's scale is tiny). In the mixed format it would
+/// also put the INT8 RoPE values on the 4-bit grid. The window ring and the index query are never packed, so their
+/// emulation stays available.
 pub(super) fn effective_emul(emul: KvEmul, fmt: Dsv41KvFormat) -> KvEmul {
     KvEmul {
-        latent: emul.latent && !fmt.latent_fp4,
+        latent: emul.latent && fmt.latent.is_int8(),
         key: emul.key && !fmt.key_fp4,
         ..emul
     }
@@ -71,8 +72,8 @@ pub(super) fn init(
             format = fmt.as_str(),
             row_bytes = ?fmt.row_bytes(),
             emulation_dropped = run != emul,
-            "DeepSeek-V4.1 packed 4-bit KV ({KV_FP4_ENV}, {KV_FP4_INDEXER_ENV}); emulation {KV_FP4_EMUL_ENV} is \
-             dropped for packed parts"
+            "DeepSeek-V4.1 packed 4-bit KV ({KV_FP4_ENV}, {KV_FP4_MIXED_ENV}, {KV_FP4_INDEXER_ENV}); emulation \
+             {KV_FP4_EMUL_ENV} is dropped for packed parts"
         );
     }
     Ok(run)

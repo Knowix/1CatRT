@@ -256,7 +256,7 @@ pub struct DeepseekV41Rank {
     h_kv_copy_dst: PinnedBuf<i32>,    // [max_batch * 2] pinned i32
     verify_save_c2: bool,
     kv_emul: kv_fp4_emul::KvEmul, // ONECAT_DSV41_KV_FP4_EMUL (T1, default off)
-    kv_fmt: onecat_plan::Dsv41KvFormat, // ONECAT_DSV41_KV_FP4 / _INDEXER (#89, default INT8)
+    kv_fmt: onecat_plan::Dsv41KvFormat, // ONECAT_DSV41_KV_FP4 / _MIXED / _INDEXER (#89, default INT8)
     dspark: Option<DsparkDrafter>,
     /// Single-node speculative decoding (`ONECAT_DSV41_SPEC`, off by default).
     spec: Option<spec::Dsv41Spec>,

@@ -4,23 +4,23 @@
 
 use super::super::spec::SpecSlots;
 use super::*;
+use onecat_plan::LatentFormat;
 
 /// Compressed caches of the 40-layer model: KV sources 2, 8, 14 (ratio 2) and 20 (ratio 1).
 const RATIOS: [i32; 4] = [2, 2, 2, 1];
 const LAYERS: usize = 40;
-/// INT8, packed latent, packed index key, both packed.
-const FMTS: [Dsv41KvFormat; 4] = [
+/// Every latent format, with the INT8 and the packed index key.
+const FMTS: [Dsv41KvFormat; 6] = [
     Dsv41KvFormat::INT8,
-    fmt(true, false),
-    fmt(false, true),
-    fmt(true, true),
+    fmt(LatentFormat::Fp4, false),
+    fmt(LatentFormat::Fp4RopeInt8, false),
+    fmt(LatentFormat::Int8, true),
+    fmt(LatentFormat::Fp4, true),
+    fmt(LatentFormat::Fp4RopeInt8, true),
 ];
 
-const fn fmt(latent_fp4: bool, key_fp4: bool) -> Dsv41KvFormat {
-    Dsv41KvFormat {
-        latent_fp4,
-        key_fp4,
-    }
+const fn fmt(latent: LatentFormat, key_fp4: bool) -> Dsv41KvFormat {
+    Dsv41KvFormat { latent, key_fp4 }
 }
 
 struct Rng(u64);
@@ -73,7 +73,8 @@ fn assert_packed(segments: &[Segment]) {
 #[test]
 fn sizes_match_the_load_log() {
     // `bytes_per_phys_block=27200` (sf9-r2 load log); 40 rings + 3 compressor states per snapshot.
-    for (fmt, bytes) in FMTS.into_iter().zip([27_200, 16_960, 24_480, 14_240]) {
+    let bytes = [27_200, 16_960, 18_240, 24_480, 14_240, 15_520];
+    for (fmt, bytes) in FMTS.into_iter().zip(bytes) {
         let kv = block_segments(&RATIOS, 16, fmt, 3);
         assert_packed(&kv);
         assert_eq!(total_bytes(&kv), bytes);

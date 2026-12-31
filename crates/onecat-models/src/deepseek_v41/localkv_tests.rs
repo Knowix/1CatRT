@@ -15,7 +15,7 @@
 // (plausible remap bugs) are caught.
 
 use super::localkv_plan::*;
-use onecat_plan::Dsv41KvFormat;
+use onecat_plan::{Dsv41KvFormat, LatentFormat};
 
 fn filter_block(vb: i32, mask: i32, shift: u32, rank: i32, vdummy: i32, pdummy: i32) -> i32 {
     if vb < 0 {
@@ -554,11 +554,13 @@ fn localkv_sizing() {
     assert_eq!(slot, 3 * 8 * 544 + 16 * 544);
     assert_eq!(slot, 21_760);
     // Packed latents (#89): 288 B per row, so the same MiB hold 1.9 times the blocks.
-    let fp4 = Dsv41KvFormat {
-        latent_fp4: true,
+    let of = |latent| Dsv41KvFormat {
+        latent,
         key_fp4: false,
     };
-    assert_eq!(shadow_slot_bytes(&ratios, 16, fp4), 40 * 288);
+    let bytes = |latent| shadow_slot_bytes(&ratios, 16, of(latent));
+    assert_eq!(bytes(LatentFormat::Fp4), 40 * 288);
+    assert_eq!(bytes(LatentFormat::Fp4RopeInt8), 40 * 320);
     let cap = shadow_cap_blocks(LOCALKV_DEFAULT_MIB, slot);
     assert_eq!(cap, 4_914);
     // Balanced sequence: 3 of 4 blocks foreign -> tokens covered = cap * 4 / 3 * 16.

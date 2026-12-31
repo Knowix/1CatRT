@@ -10,7 +10,7 @@ use crate::accel::{
     AccelerationProfile, AccelerationRegistry, SpecAccelPolicy, spec_dynamic_active,
 };
 use crate::config::{EngineConfig, KvCodecKind};
-use crate::dsv41_kv_format::{Dsv41KvFormat, KvSplit};
+use crate::dsv41_kv_format::{Dsv41KvFormat, KvSplit, LatentFormat};
 use crate::lane::PrefillLanePlan;
 use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 use crate::scheduler_config::SchedulerPolicyConfig;
@@ -448,8 +448,11 @@ impl SM70ExecutionPlan {
                     );
                 }
             },
-            ModelFamily::DeepseekV41 if dsv41_kv.latent_fp4 => "flash_v100_mla_dcp_fp4_sm70",
-            ModelFamily::DeepseekV41 => "flash_v100_mla_dcp_int8_sm70",
+            ModelFamily::DeepseekV41 => match dsv41_kv.latent {
+                LatentFormat::Int8 => "flash_v100_mla_dcp_int8_sm70",
+                LatentFormat::Fp4 => "flash_v100_mla_dcp_fp4_sm70",
+                LatentFormat::Fp4RopeInt8 => "flash_v100_mla_dcp_fp4_rope_int8_sm70",
+            },
             _ => "flash_v100_paged_sm70",
         };
         let moe_kernel = if model_cfg.num_experts > 0 {

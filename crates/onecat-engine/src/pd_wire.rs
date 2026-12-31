@@ -152,8 +152,8 @@ pub(crate) fn check_peer_kv_format(local: &str, peer: &str) -> anyhow::Result<()
     };
     anyhow::ensure!(
         local == peer,
-        "PD cluster KV format mismatch: this node stores {local:?}, the peer {peer:?} (set ONECAT_DSV41_KV_FP4 \
-         and ONECAT_DSV41_KV_FP4_INDEXER alike on both nodes)"
+        "PD cluster KV format mismatch: this node stores {local:?}, the peer {peer:?} (set ONECAT_DSV41_KV_FP4, \
+         ONECAT_DSV41_KV_FP4_MIXED and ONECAT_DSV41_KV_FP4_INDEXER alike on both nodes)"
     );
     Ok(())
 }
@@ -467,21 +467,14 @@ mod tests {
 
     #[test]
     fn kv_format_must_match_between_nodes() {
-        let fmt = |latent_fp4, key_fp4| {
-            onecat_plan::Dsv41KvFormat {
-                latent_fp4,
-                key_fp4,
-            }
-            .as_str()
-        };
-        let all = [
-            fmt(false, false),
-            fmt(true, false),
-            fmt(false, true),
-            fmt(true, true),
-        ];
-        for a in all {
-            for b in all {
+        use onecat_plan::LatentFormat::{Fp4, Fp4RopeInt8, Int8};
+        let all = [Int8, Fp4, Fp4RopeInt8]
+            .into_iter()
+            .flat_map(|latent| [false, true].map(|key_fp4| (latent, key_fp4)))
+            .map(|(latent, key_fp4)| onecat_plan::Dsv41KvFormat { latent, key_fp4 }.as_str())
+            .collect::<Vec<_>>();
+        for &a in &all {
+            for &b in &all {
                 assert_eq!(check_peer_kv_format(a, b).is_ok(), a == b, "{a} / {b}");
             }
         }

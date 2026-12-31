@@ -4,6 +4,8 @@
 // STRICT HYGIENE: Zero Torch / Python / getenv, lmem == 0 on SM70.
 #pragma once
 
+#include <type_traits>
+
 #include "comm/comm_internal.hpp"
 #include "mla_common.cuh"
 #include "mla_kv_fp4_load.cuh"
@@ -158,20 +160,31 @@ static inline void mla_ensure_max_smem(KernelFn fn, std::atomic<uint32_t>& mask,
   }
 }
 
-/// 4-bit write (desc->kv_format != 0); the caller has checked the arguments and holds the device.
+/// Packed write (desc->kv_format != 0); the caller has checked the arguments and holds the device.
 OnecatStatus launch_mla_paged_latent_write_fp4(const OnecatPagedLatentInt8WriteDesc* desc,
                                                int32_t dcp_size, cudaStream_t cu_stream);
 
 /// Formats the attention kernels read as compressed latent rows.
 static inline bool mla_latent_format_ok(int32_t kv_format) {
-  return kv_format == ONECAT_MLA_KV_INT8_G64 || kv_format == ONECAT_MLA_KV_FP4_E4M3_G16;
+  return kv_format == ONECAT_MLA_KV_INT8_G64 || kv_format == ONECAT_MLA_KV_FP4_E4M3_G16 ||
+         kv_format == ONECAT_MLA_KV_FP4_ROPE_INT8;
+}
+
+constexpr int kMlaKvFormats = 4;  // values of OnecatMlaKvFormat, for per-kernel tables
+
+/// Calls `f` with the latent format as a compile-time constant (`mla_latent_format_ok` has passed).
+template <typename F>
+static inline void mla_for_latent_format(int32_t kv_format, F&& f) {
+  if (kv_format == ONECAT_MLA_KV_FP4_E4M3_G16) f(std::integral_constant<int32_t, ONECAT_MLA_KV_FP4_E4M3_G16>{});
+  else if (kv_format == ONECAT_MLA_KV_FP4_ROPE_INT8) f(std::integral_constant<int32_t, ONECAT_MLA_KV_FP4_ROPE_INT8>{});
+  else f(std::integral_constant<int32_t, ONECAT_MLA_KV_INT8_G64>{});
 }
 
 OnecatStatus launch_mla_dcp_fused64_local(
     const OnecatMlaDcpInt8AttnDesc* desc, int target_dev, int32_t dcp_size,
     int32_t dcp_mask, int32_t dcp_shift, cudaStream_t cu_stream);
 
-void preload_mla_dcp_hmma_p2p_smem(int target_dev);
+void preload_mla_dcp_hmma_p2p_smem(int target_dev, int32_t kv_format);
 
 OnecatStatus launch_mla_dcp_hmma_p2p_out(
     const OnecatMlaDcpInt8AttnDesc* desc, const __half* q_ag_fp16,

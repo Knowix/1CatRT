@@ -6,6 +6,8 @@
 // Row layout (codes and scales are separate arrays, like the INT8 store):
 //   latent, 512 values: 256 B E2M1 codes + 32 B E4M3 scales (one per 16 values)  = 288 B
 //   index key, 128:      64 B E2M1 codes +  4 B E8M0 scales (one per 32 values)  =  68 B
+//   mixed latent (ONECAT_DSV41_KV_FP4_MIXED): values 0..447 as in the latent row, the 64 RoPE values
+//   448..511 as group 7 of the INT8 store: (224 B E2M1 + 64 B INT8) + (28 B E4M3 + 4 B FP32) = 320 B
 // Nibble order: low nibble = even element. Code bits: s eem (OCP FP4 E2M1).
 //
 // The rounding rule is not repeated here: scales and grid values come from
@@ -25,6 +27,10 @@ constexpr int32_t kLatentDim = 512, kLatentGroup = 16;
 constexpr int32_t kKeyDim = 128, kKeyGroup = 32;
 constexpr int32_t kLatentCodeBytes = kLatentDim / 2, kLatentScaleBytes = kLatentDim / kLatentGroup;
 constexpr int32_t kKeyCodeBytes = kKeyDim / 2, kKeyScaleBytes = kKeyDim / kKeyGroup;
+constexpr int32_t kRopeFirst = 448, kRopeDim = kLatentDim - kRopeFirst;  // the values apply_rope rotates
+constexpr int32_t kMixedFp4CodeBytes = kRopeFirst / 2, kMixedFp4ScaleBytes = kRopeFirst / kLatentGroup;
+constexpr int32_t kMixedCodeBytes = kMixedFp4CodeBytes + kRopeDim, kMixedScaleBytes = kMixedFp4ScaleBytes + 4;
+static_assert(kMixedCodeBytes % 16 == 0 && kMixedFp4CodeBytes % 8 == 0 && kMixedFp4ScaleBytes % 4 == 0);
 
 KVQ_HD uint32_t f32_bits(float x) {
 #if defined(__CUDA_ARCH__)
@@ -107,6 +113,26 @@ KVQ_HD uint32_t encode_block(int32_t kind, const float* x, int32_t n, uint32_t* 
     words[w] = v;
   }
   return scale_byte(kind, s);
+}
+
+// ---- INT8 group of the mixed row: the arithmetic of mla_paged_latent_write_int8_kernel ----
+
+/// FP32 scale of 64 values from their absolute maximum.
+KVQ_HD float i8_group_scale(float amax) {
+  return (amax > 1e-8f) ? onecat::kvq::mul_rn(amax, 1.0f / 127.0f) : 1.0f;
+}
+KVQ_HD float i8_group_inv_scale(float amax) {
+  return (amax > 1e-8f) ? onecat::kvq::div_rn(127.0f, amax) : 0.0f;
+}
+/// One value -> its INT8 code as an unsigned byte.
+KVQ_HD uint32_t i8_group_code(float x, float inv_scale) {
+  const float p = onecat::kvq::mul_rn(x, inv_scale);
+#if defined(__CUDA_ARCH__)
+  const int32_t q = __float2int_rn(p);
+#else
+  const int32_t q = std::isnan(p) ? 0 : static_cast<int32_t>(onecat::kvq::rint_even(p));
+#endif
+  return static_cast<uint32_t>(q < -127 ? -127 : (q > 127 ? 127 : q)) & 0xFFu;
 }
 
 // ---- Decode: two FP16 products per value, both operands and the first product exact ----

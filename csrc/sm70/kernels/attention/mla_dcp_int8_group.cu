@@ -21,13 +21,15 @@ constexpr int kDynSmem16 = static_cast<int>(
     sizeof(half) * ((16 + 16) * 512) + sizeof(float) * (16 * 20) +
     sizeof(half) * (16 * 24));
 
-std::atomic<uint32_t> g_smem_mask_g16{0u};
-std::atomic<uint32_t> g_smem_mask_g16_fp4{0u};
+std::atomic<uint32_t> g_smem_mask_g16[kMlaKvFormats]{};  // per OnecatMlaKvFormat
 
 // 128 threads (4 warps), one CTA per token. QK: warp -> (wm = warp >> 1: 8 heads,
 // wk = warp & 1: d half), as in the 64-head kernel. PV: each warp covers two
 // 64-column d slices x two 8-head octets.
-template <bool PackedFp4>
+//
+// A packed format (kFmt != INT8) loads each key tile straight into shared memory. INT8 keeps its prefetch of
+// the next tile, which holds 32 registers through the MMAs; with a packed decode on top it would pass 128.
+template <int32_t kFmt>
 __global__ __launch_bounds__(128, 2) void mla_dcp_int8_group16_hmma_kernel(
     const __half* __restrict__ q_fp16, const __half* __restrict__ win_ring_fp16,
     const __half* __restrict__ kv_normed_fp16,
@@ -123,14 +125,16 @@ __global__ __launch_bounds__(128, 2) void mla_dcp_int8_group16_hmma_kernel(
 #pragma unroll
         for (int i = 0; i < 8; ++i) o[ds][hm][dn][i] = 0.0f;
 
-  auto load_kv_tile = [&](int32_t kb_cur, int32_t cnt_cur, uint4 (&dst)[8]) {
+  constexpr bool kPrefetch = kFmt == ONECAT_MLA_KV_INT8_G64;
+  constexpr int kLoads = kPrefetch ? 8 : 4;  // uint4 loads in flight per thread
+  auto load_kv_tile = [&](int32_t kb_cur, int32_t cnt_cur, int first, uint4 (&dst)[kLoads]) {
     const int32_t lwin = s_local_win_n;
     const int32_t fpos = s_first_pos;
     const int32_t qst = s_q_start;
     const __half* const sring = s_slot_ring;
 #pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      const int i = tid + u * NT, j = i >> 6, c = (i & 63) << 3;
+    for (int u = 0; u < kLoads; ++u) {
+      const int i = tid + (first + u) * NT, j = i >> 6, c = (i & 63) << 3;
       if (j < cnt_cur) {
         const int32_t ki = kb_cur + j;
         if (ki < lwin) {
@@ -143,7 +147,7 @@ __global__ __launch_bounds__(128, 2) void mla_dcp_int8_group16_hmma_kernel(
           dst[u] = __ldg(reinterpret_cast<const uint4*>(src));
         } else {
           const int32_t row = s_comp_rows[ki - lwin];
-          dst[u] = mla_load_latent8<PackedFp4>(comp_cache_i8, comp_scales_fp32, row, c);
+          dst[u] = mla_load_latent8<kFmt>(comp_cache_i8, comp_scales_fp32, row, c);
         }
       } else {
         dst[u] = make_uint4(0u, 0u, 0u, 0u);
@@ -151,19 +155,32 @@ __global__ __launch_bounds__(128, 2) void mla_dcp_int8_group16_hmma_kernel(
     }
   };
 
-  uint4 kv[8];
-  load_kv_tile(0, min(KC, kb_end), kv);
+  auto store_kv_tile = [&](int first, const uint4 (&src)[kLoads]) {
+#pragma unroll
+    for (int u = 0; u < kLoads; ++u) {
+      const int i = tid + (first + u) * NT, j = i >> 6, c = (i & 63) << 3;
+      *reinterpret_cast<uint4*>(ks + j * D + (c ^ ((j & 7) << 3))) = src[u];
+    }
+  };
+
+  uint4 kv[kLoads];
+  if constexpr (kPrefetch) load_kv_tile(0, min(KC, kb_end), 0, kv);
 
   for (int32_t kb = 0; kb < kb_end; kb += KC) {
     const int32_t count = min(KC, kb_end - kb);
-#pragma unroll
-    for (int u = 0; u < 8; ++u) {
-      const int i = tid + u * NT, j = i >> 6, c = (i & 63) << 3;
-      *reinterpret_cast<uint4*>(ks + j * D + (c ^ ((j & 7) << 3))) = kv[u];
+    if constexpr (kPrefetch) {
+      store_kv_tile(0, kv);
+    } else {
+      for (int first = 0; first < 8; first += kLoads) {
+        load_kv_tile(kb, count, first, kv);
+        store_kv_tile(first, kv);
+      }
     }
     if (tid == 0) any_rescale = 0u;
     __syncthreads();
-    if (kb + KC < kb_end) load_kv_tile(kb + KC, min(KC, kb_end - (kb + KC)), kv);
+    if constexpr (kPrefetch) {
+      if (kb + KC < kb_end) load_kv_tile(kb + KC, min(KC, kb_end - (kb + KC)), 0, kv);
+    }
 
     // Q[16,512] @ K[16,512]^T
     {
@@ -375,9 +392,8 @@ OnecatStatus onecat_attn_mla_dcp_int8_one_group(OnecatSession sess,
       2, desc->dcp_rank, desc->virtual_dummy_block, desc->phys_dummy_block,
       desc->softmax_scale);
   };
-  if (desc->kv_format == ONECAT_MLA_KV_FP4_E4M3_G16)
-    launch(mla_dcp_int8_group16_hmma_kernel<true>, g_smem_mask_g16_fp4);
-  else
-    launch(mla_dcp_int8_group16_hmma_kernel<false>, g_smem_mask_g16);
+  mla_for_latent_format(desc->kv_format, [&](auto fmt) {
+    launch(mla_dcp_int8_group16_hmma_kernel<decltype(fmt)::value>, g_smem_mask_g16[fmt]);
+  });
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_dcp_int8_one_group");
 }

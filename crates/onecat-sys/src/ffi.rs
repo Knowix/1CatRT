@@ -84,6 +84,7 @@ pub enum OnecatMlaKvFormat {
     ONECAT_MLA_KV_INT8_G64 = 0,
     ONECAT_MLA_KV_FP4_E4M3_G16 = 1,
     ONECAT_MLA_KV_FP4_E8M0_G32 = 2,
+    ONECAT_MLA_KV_FP4_ROPE_INT8 = 3,
 }
 
 #[repr(C)]
