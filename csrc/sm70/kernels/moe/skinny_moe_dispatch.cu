@@ -852,6 +852,8 @@ extern "C" {
 // FP8 Block-128 weights, exercised by test_qwen4_v41_inkling).
 OnecatStatus onecat_moe_fp8_block128_prefill(
     OnecatSession sess, const OnecatMoeFusedDesc* desc, OnecatStream stream) {
+  onecat::detail::warn_moe_atomic_combine_once(
+      "onecat_moe_fp8_block128_prefill");
   (void)sess;
   if (desc == nullptr || desc->num_tokens <= 0 || desc->num_experts <= 0 ||
       desc->top_k <= 0 || (desc->hidden_size % 128) != 0 ||
@@ -998,6 +1000,7 @@ OnecatStatus onecat_moe_fp16_geglu_forward(OnecatSession sess,
                                            const OnecatMoeDenseDesc* desc,
                                            const float* per_expert_scale,
                                            OnecatStream stream) {
+  onecat::detail::warn_moe_atomic_combine_once("onecat_moe_fp16_geglu_forward");
   if (desc == nullptr) {
     onecat::detail::set_last_error(
         "onecat_moe_fp16_geglu_forward: null desc");

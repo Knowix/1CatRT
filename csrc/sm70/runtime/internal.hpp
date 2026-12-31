@@ -68,6 +68,14 @@ void unwrap_mla_topk_mcta_scratch(OnecatStream s, uint32_t** out_hist,
 // on NVLink hardware and provides an explicit escape hatch on flaky PCIe/ACS hosts).
 bool is_nvlink_disabled_by_env() noexcept;
 
+// One-time init check for ONECAT_DETERMINISTIC_MOE=1: MoE combine paths that
+// would add expert outputs with float atomicAdd use a fixed summation order
+// instead, so repeated runs give bit-identical logits (default off).
+bool is_deterministic_moe_by_env() noexcept;
+// With ONECAT_DETERMINISTIC_MOE=1, prints one stderr line per process the
+// first time a MoE path that still combines with float atomicAdd is used.
+void warn_moe_atomic_combine_once(const char* path) noexcept;
+
 // RAII device switcher so multi-GPU calls on one host thread never leak device
 // state.
 struct ScopedDevice {

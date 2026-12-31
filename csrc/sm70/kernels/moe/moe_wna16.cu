@@ -1134,6 +1134,7 @@ OnecatStatus launch_moe_w2_typed(
 extern "C" OnecatStatus onecat_moe_wna16_forward(OnecatSession sess,
                                                  const OnecatMoeWna16Desc* desc,
                                                  OnecatStream stream) {
+  onecat::detail::warn_moe_atomic_combine_once("onecat_moe_wna16_forward");
   if (desc == nullptr) {
     onecat::detail::set_last_error("onecat_moe_wna16_forward: null desc");
     return ONECAT_ERR_INVALID_ARG;
