@@ -375,6 +375,7 @@ impl DeepseekV41Rank {
                     moe_layout: w13_meta.layout,
                     shared_gate_up,
                     shared_down,
+                    exl3: None,
                 },
             });
         }
