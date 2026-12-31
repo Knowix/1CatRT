@@ -60,6 +60,8 @@ pub enum LinearWeight {
         ggml_type: OnecatGgmlType,
         n: i32,
         k: i32,
+        /// Columns to skip in each row's first block (K-sliced TP shards).
+        k_offset: i32,
     },
 }
 
@@ -171,6 +173,7 @@ impl LinearWeight {
                 ggml_type,
                 n,
                 k,
+                k_offset: w_meta.k_offset,
             });
         }
 
@@ -468,6 +471,7 @@ impl LinearWeight {
                 ggml_type,
                 n,
                 k,
+                k_offset,
             } => ops_linear::gemm_gguf(
                 sess,
                 &OnecatGemmGgufDesc {
@@ -483,6 +487,7 @@ impl LinearWeight {
                     ggml_type,
                     input_is_q8_1: false,
                     fuse_silu_mul,
+                    k_offset,
                 },
                 stream,
             )?,

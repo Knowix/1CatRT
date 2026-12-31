@@ -223,6 +223,17 @@ impl OnecwTensorMeta {
         }
     }
 
+    /// Column at which a K-sliced native GGUF row starts inside its first block
+    /// (`gguf_native_k<offset>`), or 0 for every other layout.
+    pub fn parse_k_offset(&self) -> Result<i32> {
+        match self.layout.strip_prefix("gguf_native_k") {
+            Some(off) => off
+                .parse()
+                .with_context(|| format!("bad layout '{}' for {}", self.layout, self.name)),
+            None => Ok(0),
+        }
+    }
+
     pub fn parse_layout(&self) -> Result<OnecatQuantLayout> {
         match self.layout.to_ascii_lowercase().as_str() {
             "row_major" | "" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR),
@@ -237,6 +248,7 @@ impl OnecwTensorMeta {
             "awq_qpn" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_AWQ_QPN),
             "marlin" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_MARLIN),
             "gguf_native" => Ok(OnecatQuantLayout::ONECAT_LAYOUT_GGUF_NATIVE),
+            l if l.starts_with("gguf_native_k") => Ok(OnecatQuantLayout::ONECAT_LAYOUT_GGUF_NATIVE),
             other => bail!("unknown .1cw tensor layout '{other}' for {}", self.name),
         }
     }

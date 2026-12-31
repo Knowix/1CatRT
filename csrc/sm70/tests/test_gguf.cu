@@ -1258,6 +1258,92 @@ bool bench_v100_hbm_bandwidth(OnecatSession sess, OnecatStream stream) {
   return true;
 }
 
+// K-sliced rows (#103): two shards that split every 256-element superblock in half must add up to
+// the full-K result, on the __dp4a path and on the tile-dequant prefill path.
+bool test_all15_k_offset(OnecatSession sess, OnecatStream stream) {
+  std::printf("\n=== Test 2b: onecat_gemm_gguf k_offset (All 15 Formats) ===\n");
+  constexpr int N = 128, K = 768, kHalf = K / 2, kMaxM = 64;
+  std::mt19937 rng(20261231u);
+  std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+  std::vector<half> h_x(static_cast<size_t>(kMaxM) * K);
+  std::vector<half> h_x_part[2];
+  for (size_t i = 0; i < h_x.size(); ++i) {
+    h_x[i] = __float2half_rn(x_dist(rng));
+    h_x_part[(i % K) / kHalf].push_back(h_x[i]);
+  }
+  half *d_x = nullptr, *d_out = nullptr;
+  void *d_w = nullptr, *d_ws = nullptr;
+  const size_t ws_bytes = 4ull * 1024ull * 1024ull;
+  CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
+  CHECK_CUDA(cudaMalloc(&d_out, static_cast<size_t>(kMaxM) * N * sizeof(half)));
+  CHECK_CUDA(cudaMalloc(&d_w, static_cast<size_t>(N) * K * 2));
+  CHECK_CUDA(cudaMalloc(&d_ws, ws_bytes));
+
+  for (const auto& spec : kAll15Formats) {
+    const int blk = onecat::sm70::gguf::ggml_type_block_elems(spec.type);
+    std::vector<uint8_t> h_w;
+    fill_random_ggml_tensor(spec.type, N, K, rng, h_w);
+    const size_t row = ggml_row_bytes(spec.type, K);
+    double worst = 0.0;
+    for (const int M : {1, 4, 64}) {
+      auto run = [&](const std::vector<uint8_t>& w, const std::vector<half>& x,
+                     int k, int k_offset, std::vector<double>& acc) {
+        CHECK_CUDA(cudaMemcpy(d_w, w.data(), w.size(), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_x, x.data(), static_cast<size_t>(M) * k * sizeof(half),
+                              cudaMemcpyHostToDevice));
+        OnecatGemmGgufDesc desc{};
+        desc.input = d_x;
+        desc.weight = d_w;
+        desc.output = d_out;
+        desc.workspace = d_ws;
+        desc.workspace_bytes = ws_bytes;
+        desc.m = M;
+        desc.n = N;
+        desc.k = k;
+        desc.ggml_type = spec.type;
+        desc.k_offset = k_offset;
+        CHECK_OK(onecat_gemm_gguf(sess, &desc, stream));
+        CHECK_OK(onecat_stream_sync(stream));
+        std::vector<half> h_out(static_cast<size_t>(M) * N);
+        CHECK_CUDA(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half),
+                              cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_out.size(); ++i) acc[i] += __half2float(h_out[i]);
+        return true;
+      };
+      std::vector<double> full(static_cast<size_t>(M) * N, 0.0), parts(full);
+      if (!run(h_w, h_x, K, 0, full)) return false;
+      for (int p = 0; p < 2; ++p) {
+        const int start = p * kHalf / blk * blk;
+        const int end = ((p + 1) * kHalf + blk - 1) / blk * blk;
+        std::vector<uint8_t> w_part;
+        for (int n = 0; n < N; ++n) {
+          const auto src = h_w.begin() + static_cast<size_t>(n) * row;
+          w_part.insert(w_part.end(), src + ggml_row_bytes(spec.type, start),
+                        src + ggml_row_bytes(spec.type, end));
+        }
+        if (!run(w_part, h_x_part[p], kHalf, p * kHalf - start, parts)) return false;
+      }
+      double err = 0.0, ref = 0.0;
+      for (size_t i = 0; i < full.size(); ++i) {
+        err += (full[i] - parts[i]) * (full[i] - parts[i]);
+        ref += full[i] * full[i];
+      }
+      worst = std::max(worst, std::sqrt(err / std::max(ref, 1e-30)));
+    }
+    // Only FP16 rounding of the partial sums may differ.
+    std::printf("  %-8s worst rel L2 = %.2e\n", spec.name, worst);
+    if (!(worst < 2e-3)) {
+      std::fprintf(stderr, "[FAIL] %s: K slices do not add up\n", spec.name);
+      ++g_failures;
+    }
+  }
+  CHECK_CUDA(cudaFree(d_ws));
+  CHECK_CUDA(cudaFree(d_w));
+  CHECK_CUDA(cudaFree(d_out));
+  CHECK_CUDA(cudaFree(d_x));
+  return g_failures == 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1271,6 +1357,7 @@ int main() {
   bool ok = true;
   ok = test_all15_dequant(stream) && ok;
   ok = test_all15_gemm(sess, stream) && ok;
+  ok = test_all15_k_offset(sess, stream) && ok;
   ok = test_all15_splitk_m1(sess, stream) && ok;
   ok = test_moe_mixed_quant(sess, stream) && ok;
   ok = bench_v100_hbm_bandwidth(sess, stream) && ok;

@@ -23,6 +23,7 @@ use onecat_vision::resolve_mrope_config;
 use onecat_weights::WeightArena;
 use tracing::info;
 
+use crate::blocks::layer_dump::LayerDump;
 use crate::blocks::{
     LmHeadConfig, LmHeadWeight, NgramLookupDrafter, PagedKvArena, PoolingStrategy,
     StepDeviceStaging, StepStagingConfig, UnifiedLmHead, VisionBridge, build_dummy_embed_step,
@@ -87,6 +88,7 @@ pub struct LlamaQwenRank {
     pub(super) d_mlp_mid: DeviceBuffer,
     pub(super) d_mlp_aux: DeviceBuffer,
     pub(super) d_workspace: DeviceBuffer,
+    pub(super) layer_dump: Option<LayerDump>,
 }
 
 impl LlamaQwenRank {
@@ -335,6 +337,7 @@ impl LlamaQwenRank {
             d_mlp_mid,
             d_mlp_aux,
             d_workspace,
+            layer_dump: LayerDump::from_env(rank, plan.enable_cudagraph)?,
         })
     }
 }
@@ -386,6 +389,7 @@ impl ModelRunner for LlamaQwenRank {
         stream: OnecatStream,
     ) -> Result<()> {
         self.step_io.validate_step(input)?;
+        LayerDump::begin(&mut self.layer_dump, input);
         self.lora.prepare(input, stream)?;
         self.pending_vision.clear();
         if !input.is_pure_decode && !input.vision_inputs.is_empty() {

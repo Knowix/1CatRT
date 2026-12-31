@@ -9,6 +9,7 @@ pub mod embed_pool;
 pub mod gdn_pool;
 pub mod graph_runner;
 pub mod kv_arena;
+pub mod layer_dump;
 pub mod lm_head;
 mod lm_head_fast;
 pub mod lm_head_quant;

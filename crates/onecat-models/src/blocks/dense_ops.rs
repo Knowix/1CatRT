@@ -646,6 +646,7 @@ fn extract_weight_slot(
             ggml_type,
             n,
             k,
+            ..
         } => {
             (m.dtype, m.layout, m.ggml_type, m.k) = (
                 OnecatDtype::ONECAT_DTYPE_GGUF_RAW,
@@ -673,6 +674,10 @@ pub fn try_forward_dense_linear_ex(
     let (mut global_scales, mut w_n_list) = ([1.0f32; 4], [0i32; 4]);
     let mut meta0 = None;
     for (i, w) in call.weights.iter().enumerate() {
+        // `onecat_dense_linear_ex` has no K offset; `LinearWeight::forward` does.
+        if matches!(w, LinearWeight::GgufNative { k_offset: 1.., .. }) {
+            return Ok((false, false));
+        }
         let (mi, ci, si, zi, gsi, ni) = extract_weight_slot(w);
         if *meta0.get_or_insert(mi) != mi {
             return Ok((false, false));

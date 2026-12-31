@@ -8,6 +8,7 @@ use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatRmsNormDesc, OnecatStream, Session,
 };
 
+use crate::blocks::layer_dump::LayerDump;
 use crate::blocks::{
     DenseGqaBuffers, DenseGqaDims, ForwardOutcome, LayerCancelPacer, StepCancelContext,
     all_reduce_add_rms_norm_dense, finish_ngram_verify_lm_head, forward_dense_gqa_attn,
@@ -151,6 +152,20 @@ impl LlamaQwenRank {
         };
 
         let num_layers = self.layers.len();
+        let hidden = self.hidden_size;
+        let (q_dim, kv_dim) = (
+            self.local_q_heads * self.head_dim,
+            self.local_kv_heads * self.head_dim,
+        );
+        LayerDump::tokens(
+            &mut self.layer_dump,
+            0,
+            &[
+                ("embed", &self.d_residual, hidden),
+                ("attn_in", &self.d_hidden, hidden),
+            ],
+            stream,
+        )?;
         let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
         for i in 0..num_layers {
             if pacer.before_layer(i)? {
@@ -178,7 +193,28 @@ impl LlamaQwenRank {
                 ws_bytes,
                 stream,
             )?;
+            LayerDump::tokens(
+                &mut self.layer_dump,
+                i,
+                &[
+                    ("q", &self.d_q, q_dim),
+                    ("k", &self.d_k, kv_dim),
+                    ("v", &self.d_v, kv_dim),
+                    ("attn_out", &self.d_attn_out, q_dim),
+                    ("o_partial", &self.d_hidden, hidden),
+                ],
+                stream,
+            )?;
             self.all_reduce_add_rms_norm(comm, layer.post_attention_layernorm, num_tokens, stream)?;
+            LayerDump::tokens(
+                &mut self.layer_dump,
+                i,
+                &[
+                    ("resid_attn", &self.d_residual, hidden),
+                    ("mlp_in", &self.d_hidden, hidden),
+                ],
+                stream,
+            )?;
             forward_dense_mlp(
                 sess,
                 self.lora.layer(i),
@@ -194,6 +230,15 @@ impl LlamaQwenRank {
                 ws_bytes,
                 stream,
             )?;
+            LayerDump::tokens(
+                &mut self.layer_dump,
+                i,
+                &[
+                    ("mlp_mid", &self.d_mlp_mid, self.inter_local),
+                    ("down_partial", &self.d_hidden, hidden),
+                ],
+                stream,
+            )?;
 
             let next_norm = if i + 1 < num_layers {
                 self.layers[i + 1].input_layernorm
@@ -201,6 +246,15 @@ impl LlamaQwenRank {
                 self.final_norm
             };
             self.all_reduce_add_rms_norm(comm, next_norm, num_tokens, stream)?;
+            LayerDump::tokens(
+                &mut self.layer_dump,
+                i,
+                &[
+                    ("resid_mlp", &self.d_residual, hidden),
+                    ("layer_out", &self.d_hidden, hidden),
+                ],
+                stream,
+            )?;
             pacer.after_layer(i, stream)?;
         }
         Ok(!pacer.check_before_head(num_layers))
@@ -253,6 +307,13 @@ impl LlamaQwenRank {
                 self.d_workspace.len(),
                 0,
                 0,
+                stream,
+            )?;
+            LayerDump::logits(
+                &mut self.layer_dump,
+                self.layers.len(),
+                &self.lm_head.d_logits,
+                self.lm_head.vocab_local,
                 stream,
             )?;
         }

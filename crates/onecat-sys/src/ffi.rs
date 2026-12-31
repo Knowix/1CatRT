@@ -5,7 +5,7 @@
 
 use std::ffi::{c_char, c_void};
 
-pub const ONECAT_ABI_VERSION: u32 = 20303;
+pub const ONECAT_ABI_VERSION: u32 = 20304;
 pub const ONECAT_NCCL_ID_BYTES: usize = 128;
 
 // ============================================================================
@@ -1128,6 +1128,7 @@ pub struct OnecatGemmGgufDesc {
     pub ggml_type: OnecatGgmlType,
     pub input_is_q8_1: bool,
     pub fuse_silu_mul: bool,
+    pub k_offset: i32,
 }
 
 impl Default for OnecatGemmGgufDesc {
@@ -1145,6 +1146,7 @@ impl Default for OnecatGemmGgufDesc {
             ggml_type: OnecatGgmlType::ONECAT_GGML_Q4_0,
             input_is_q8_1: false,
             fuse_silu_mul: false,
+            k_offset: 0,
         }
     }
 }

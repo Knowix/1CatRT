@@ -566,3 +566,79 @@ fn multi_shard_gguf_opens_by_dir_and_shard1_and_packs_moe_gdn_hc() {
 
 #[path = "qwen35_tests.rs"]
 mod qwen35;
+
+/// Regression test for #103: TP shards that split a Q4_K superblock in half stay native, so TP1 and
+/// TP>1 decode the same weights with the same kernel.
+#[test]
+fn k_slices_through_half_a_superblock_stay_native() {
+    let tmp = TempDirGuard::new("half_superblock");
+    let gguf_path = tmp.0.join("half.gguf");
+    let u32_kv = |v: u32| v.to_le_bytes().to_vec();
+    let kvs = vec![
+        ("general.architecture", 8, str_val("qwen2")),
+        ("general.alignment", 4, u32_kv(32)),
+        ("qwen2.embedding_length", 4, u32_kv(256)),
+        ("qwen2.block_count", 4, u32_kv(1)),
+        ("qwen2.attention.head_count", 4, u32_kv(4)),
+        ("qwen2.attention.head_count_kv", 4, u32_kv(2)),
+        ("qwen2.attention.key_length", 4, u32_kv(64)),
+        ("qwen2.feed_forward_length", 4, u32_kv(768)),
+    ];
+    let norm = vec![0u8; 256 * 4];
+    let embed_q8 = vec![0u8; 16 * (256 / 32) * 34];
+    let q4k = |rows: usize, cols: usize| -> Vec<u8> {
+        let n = rows * cols / 256 * 144;
+        (0..n).map(|i| (i * 31 + i / 144) as u8).collect()
+    };
+    let (q, kv, o) = (q4k(256, 256), q4k(128, 256), q4k(256, 256));
+    let (gate, down) = (q4k(768, 256), q4k(256, 768));
+    let specs: Vec<(&str, &[u64], u32, &[u8])> = vec![
+        ("token_embd.weight", &[256, 16], 8, &embed_q8),
+        ("output_norm.weight", &[256], 0, &norm),
+        ("blk.0.attn_norm.weight", &[256], 0, &norm),
+        ("blk.0.ffn_norm.weight", &[256], 0, &norm),
+        ("blk.0.attn_q.weight", &[256, 256], 12, &q),
+        ("blk.0.attn_k.weight", &[256, 128], 12, &kv),
+        ("blk.0.attn_v.weight", &[256, 128], 12, &kv),
+        ("blk.0.attn_output.weight", &[256, 256], 12, &o),
+        ("blk.0.ffn_gate.weight", &[256, 768], 12, &gate),
+        ("blk.0.ffn_up.weight", &[256, 768], 12, &gate),
+        ("blk.0.ffn_down.weight", &[768, 256], 12, &down),
+    ];
+    write_gguf(&gguf_path, &kvs, &specs);
+
+    let out_dir = tmp.0.join("packed");
+    pack_gguf_to_onecw(&gguf_path, &out_dir, 2, 1, true).unwrap();
+    for rank in 0..2usize {
+        let path = out_dir.join(format!("rank{rank}.1cw"));
+        let f = OnecwFile::open(&path).unwrap();
+        // (name, source rows, blocks per source row, first block kept, blocks kept, shape)
+        for (name, src, row_blocks, first, kept, k_local) in [
+            ("layers.0.self_attn.o_proj.weight", &o, 1, 0, 1, 128),
+            ("layers.0.mlp.down_proj.weight", &down, 3, rank, 2, 384),
+        ] {
+            let t = f.tensor(name).unwrap();
+            assert_eq!(
+                (t.dtype.as_str(), &t.shape[..]),
+                ("gguf_q4_k", &[256, k_local][..])
+            );
+            assert_eq!(t.parse_k_offset().unwrap(), 128 * rank as i32, "{name}");
+            assert_eq!(t.layout, format!("gguf_native_k{}", 128 * rank));
+            t.parse_layout().unwrap();
+            let want: Vec<u8> = src
+                .chunks_exact(row_blocks * 144)
+                .flat_map(|row| row[first * 144..(first + kept) * 144].to_vec())
+                .collect();
+            assert_eq!(
+                f.read_tensor_bytes(name).unwrap(),
+                Some(want),
+                "{name} rank {rank}"
+            );
+        }
+    }
+    let cfg = synthesize_gguf_config_json(&gguf_path, 2).unwrap();
+    let bpw = cfg["quantization_config"]["avg_bits_per_weight"]
+        .as_f64()
+        .unwrap();
+    assert!(bpw < 7.0, "K-slices must not be budgeted as FP16: {bpw}");
+}

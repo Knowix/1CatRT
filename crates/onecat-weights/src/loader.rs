@@ -37,6 +37,8 @@ pub struct LoadedTensor {
     pub replicated: bool,
     pub global_scale: f32,
     pub quant_group_size: i32,
+    /// See `OnecwTensorMeta::parse_k_offset`.
+    pub k_offset: i32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -286,6 +288,7 @@ impl WeightArena {
                 replicated: tm.replicated,
                 global_scale: tm.global_scale,
                 quant_group_size: 0,
+                k_offset: tm.parse_k_offset()?,
             };
             tensors.insert(tm.name.clone(), lt);
         }

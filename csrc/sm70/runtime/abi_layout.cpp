@@ -393,6 +393,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatGemmGgufDesc, m), ONECAT_ABI_FIELD(OnecatGemmGgufDesc, n),
     ONECAT_ABI_FIELD(OnecatGemmGgufDesc, k), ONECAT_ABI_FIELD(OnecatGemmGgufDesc, ggml_type),
     ONECAT_ABI_FIELD(OnecatGemmGgufDesc, input_is_q8_1), ONECAT_ABI_FIELD(OnecatGemmGgufDesc, fuse_silu_mul),
+    ONECAT_ABI_FIELD(OnecatGemmGgufDesc, k_offset),
     ONECAT_ABI_SIZE(OnecatGemmBf16Desc),
     ONECAT_ABI_FIELD(OnecatGemmBf16Desc, input), ONECAT_ABI_FIELD(OnecatGemmBf16Desc, weight),
     ONECAT_ABI_FIELD(OnecatGemmBf16Desc, bias), ONECAT_ABI_FIELD(OnecatGemmBf16Desc, output),

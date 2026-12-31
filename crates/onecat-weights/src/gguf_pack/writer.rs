@@ -12,7 +12,7 @@ use crate::source::WeightSource;
 use super::writer_hybrid::{
     emit_gguf_gdn_layer, emit_gguf_moe_experts, emit_gguf_shared_expert, emit_layer_replicated,
 };
-use super::{GgufModelSpec, can_pack_native_gguf};
+use super::{GgufModelSpec, can_pack_native_gguf, native_k_slice};
 
 pub(super) struct RankCtx<'a> {
     pub(super) writer: &'a mut OnecwWriter,
@@ -185,25 +185,35 @@ impl<'a> RankCtx<'a> {
         }
         let cols_local = meta.shape[1] / self.tp;
         let col_start = self.rank * cols_local;
-        let (bytes, dt, lay) =
-            if let Some(tag) = can_pack_native_gguf(meta.dtype, col_start, cols_local) {
-                (
-                    self.src.read_col_slice(gguf_key, col_start, cols_local)?,
-                    tag,
-                    "gguf_native",
-                )
+        // Only the plain dense runner feeds every K-sliced weight through `LinearWeight`, which
+        // understands slices that start inside a superblock.
+        let half_blocks = self.spec.num_experts == 0
+            && self.spec.hc_count == 0
+            && self.spec.layer_types.iter().all(|t| t == "full_attention");
+        let native = native_k_slice(meta.dtype, col_start, cols_local, half_blocks);
+        let (bytes, dt, lay) = if let Some((tag, read_start, read_count)) = native {
+            let layout = if read_count == cols_local {
+                "gguf_native".to_string()
             } else {
-                (
-                    dequant_col_slice_fp16(self.src, gguf_key, col_start, cols_local)?,
-                    "fp16",
-                    "row_major",
-                )
+                format!("gguf_native_k{}", col_start - read_start)
             };
+            let raw = self.src.read_col_slice(gguf_key, read_start, read_count)?;
+            (raw, tag, layout)
+        } else {
+            if self.rank == 0 && meta.dtype.onecw_gguf_dtype_str().is_some() {
+                tracing::warn!(
+                    "'{gguf_key}': {cols_local} columns per rank do not fit its blocks; \
+                     storing FP16, so decode numerics differ from TP1"
+                );
+            }
+            let fp16 = dequant_col_slice_fp16(self.src, gguf_key, col_start, cols_local)?;
+            (fp16, "fp16", "row_major".to_string())
+        };
         self.add_sharded(
             canon_name,
             &bytes,
             dt,
-            lay,
+            &lay,
             vec![meta.shape[0] as i64, cols_local as i64],
         )
     }
