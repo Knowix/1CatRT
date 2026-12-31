@@ -3,10 +3,10 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatMoeFusedDesc, OnecatMoeGgufDesc, OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc,
-    OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc,
-    OnecatMoeSkinnyPrefillDesc, OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc,
-    OnecatStream,
+    OnecatMoeExl3Desc, OnecatMoeExl3GemvDesc, OnecatMoeFusedDesc, OnecatMoeGgufDesc,
+    OnecatMoeMxfp4ForwardDesc, OnecatMoeMxfp4PrepackDesc, OnecatMoeRouterDesc,
+    OnecatMoeRouterPlanDesc, OnecatMoeRouterSqrtSpDesc, OnecatMoeSkinnyPrefillDesc,
+    OnecatMoeSkinnyW2Desc, OnecatMoeSkinnyW13Desc, OnecatMoeWna16Desc, OnecatStream,
 };
 use onecat_sys::{Session, check, ffi};
 
@@ -65,6 +65,86 @@ pub fn moe_wna16_forward(
     stream: OnecatStream,
 ) -> Result<()> {
     check(unsafe { ffi::onecat_moe_wna16_forward(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// EXL3 trellis routed-expert gemv (fused decode, per-expert rate).
+#[inline]
+pub fn moe_exl3_gemv(
+    sess: &Session,
+    desc: &OnecatMoeExl3GemvDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_gemv(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// Workspace bytes needed by [`moe_exl3_forward`] for `desc`'s shapes.
+#[inline]
+pub fn moe_exl3_workspace_size(desc: &OnecatMoeExl3Desc) -> Result<usize> {
+    let mut bytes = 0usize;
+    check(unsafe { ffi::onecat_moe_exl3_workspace_size(desc, &mut bytes) })?;
+    Ok(bytes)
+}
+
+/// Full EXL3 routed MoE (pre, gate+up, SwiGLU, down, weighted top-k sum).
+#[inline]
+pub fn moe_exl3_forward(
+    sess: &Session,
+    desc: &OnecatMoeExl3Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_forward(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
+/// EXL3 decode2 routed MoE (`onecat_moe_exl3_forward2`): same output bits as
+/// [`moe_exl3_forward`] at the same ksplit. `expert_map` (optional `[E_global]` i32): the ids in
+/// `desc` are global and mapped to local in-kernel. `flags`: `ONECAT_MOE_EXL3_F2_GROUP`.
+#[inline]
+pub fn moe_exl3_forward2(
+    sess: &Session,
+    desc: &OnecatMoeExl3Desc,
+    expert_map: Option<DevicePtr>,
+    flags: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let map = expert_map.map_or(std::ptr::null(), |p| p.as_typed_ptr::<i32>());
+    check(unsafe { ffi::onecat_moe_exl3_forward2(sess.raw(), desc, map, flags, stream) })?;
+    Ok(())
+}
+
+/// EXL3 decode2 gemv (`onecat_moe_exl3_gemv2`): x in decode2's pair-permuted k order.
+#[inline]
+pub fn moe_exl3_gemv2(
+    sess: &Session,
+    desc: &OnecatMoeExl3GemvDesc,
+    expert_map: Option<DevicePtr>,
+    flags: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    let map = expert_map.map_or(std::ptr::null(), |p| p.as_typed_ptr::<i32>());
+    check(unsafe { ffi::onecat_moe_exl3_gemv2(sess.raw(), desc, map, flags, stream) })?;
+    Ok(())
+}
+
+/// Workspace bytes for [`moe_exl3_forward_grouped`] without halving (every slot local).
+#[inline]
+pub fn moe_exl3_grouped_workspace_size(desc: &OnecatMoeExl3Desc) -> Result<usize> {
+    let mut bytes = 0usize;
+    check(unsafe { ffi::onecat_moe_exl3_grouped_workspace_size(desc, &mut bytes) })?;
+    Ok(bytes)
+}
+
+/// Prefill variant of [`moe_exl3_forward`]: slots grouped per expert, one tile decode for all
+/// of an expert's rows. Syncs `stream` (not graph capturable).
+#[inline]
+pub fn moe_exl3_forward_grouped(
+    sess: &Session,
+    desc: &OnecatMoeExl3Desc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_moe_exl3_forward_grouped(sess.raw(), desc, stream) })?;
     Ok(())
 }
 

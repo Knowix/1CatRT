@@ -24,6 +24,17 @@ pub(super) const DSV41_SLIDING_WINDOW: i32 = 128;
 pub(super) const DSV41_WIN_RING_LEN: i32 = 144;
 pub(super) const DSV41_CAND_SOURCE_LAYER: usize = 20;
 pub(super) const DSV41_CAND_TOPK_BLOCKS: i32 = 2048;
+/// Candidate-block pruning (Layer 20 -> Layers 24/28/32/36, indexer "Mode B") is on for a layer whose compressed KV
+/// length (`dsv41_max_comp_len`) exceeds this. Shared with the decode-graph capture cap so the two cannot drift.
+pub(super) const DSV41_CAND_PRUNE_MIN_COMP: i32 = 16_384;
+/// Decode/verify CUDA-graph capture KV length cap. The graph is captured with `max_kv_len` = this (not MAX_CONTEXT),
+/// so a captured step runs indexer Mode A exactly as eager does at <= 16,384 tokens; a longer step fails the engine's
+/// `kv_len <= graph_max_kv_len` bucket check and runs eager (Mode B there, as eager always did). Equal to the prune
+/// threshold because the pruning layers and the candidate source compress 1:1 (`cand_order_tests`).
+pub(super) const DSV41_GRAPH_MAX_KV_LEN: usize = DSV41_CAND_PRUNE_MIN_COMP as usize;
+/// `ONECAT_MLA_TOPK_FLAG_DETERMINISTIC` (`csrc/sm70/include/onecat/ops_attention_mla.h`), set by
+/// `ONECAT_DSV41_DETERMINISTIC_TOPK=1`.
+pub(super) const DSV41_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 /// Dynamic VRAM-proportional prefix-snapshot bounds for DeepSeek-V4.1 (SGLang
 /// `--swa-full-tokens-ratio` style). Scales up to the balanced 2,048-slot tier on PP4 V100-32GB
 /// so heavy multi-turn Agent workloads retain hundreds of active endpoints + forks without
@@ -137,13 +148,58 @@ pub(super) const DSV41_RMS_EPS: f32 = 1e-20;
 pub(super) const DSV41_HC_EPS: f32 = 1e-6;
 pub(super) const DSV41_HC_SINKHORN_ITERS: i32 = 20;
 pub(super) const DSV41_ENGRAM_HEADS: usize = 24;
+/// Bytes of one FP8 sidecar row, the widest codec: per-step upload buffers are sized
+/// with it, so every [`EngramRowCodec`] fits them.
 pub(super) const DSV41_ENGRAM_ROW_BYTES: usize = 264;
 pub(super) const DSV41_ENGRAM_PAD_TOKEN_ID: usize = 2;
 pub(super) const DSV41_IMAGE_TOKEN_ID: i32 = 129_264;
 pub(super) const DSV41_ENGRAM_PREAD_THREADS: usize = 32;
 
+/// How one 256-wide Engram head row is stored on disk, in the RAM cache and in the
+/// per-step upload (after the `EngramRowCodec` of open PR #1939).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EngramRowCodec {
+    /// `onecat engram` sidecar rows: 256 E4M3 codes + 8 E8M0 scales, biased by `row_bias`.
+    Fp8Rows264,
+    /// GGML `block_q5_K` rows read in place from an Engram `.gguf` (unsloth's 1214 GGUFs):
+    /// fp16 d, fp16 dmin, 12 B scales/mins, 32 B high bits, 128 B low nibbles.
+    Q5K176,
+}
+
+impl EngramRowCodec {
+    #[inline]
+    pub(super) const fn row_bytes(self) -> usize {
+        match self {
+            Self::Fp8Rows264 => 264,
+            Self::Q5K176 => 176,
+        }
+    }
+
+    /// `codec` of an `engram-XX.json`; files written before it existed are FP8 rows.
+    pub(super) fn from_meta(codec: Option<&str>) -> Result<Self> {
+        match codec {
+            None | Some("fp8") => Ok(Self::Fp8Rows264),
+            Some("q5_k") => Ok(Self::Q5K176),
+            Some(other) => anyhow::bail!("unknown Engram row codec '{other}'"),
+        }
+    }
+
+    /// Decodes whole rows on the host into the FP16 `[rows, 256]` values the GPU decode
+    /// kernel writes (the tests' reference). FP8 rows are decoded on the GPU only.
+    #[cfg(test)]
+    pub(super) fn decode_rows_f16(self, raw: &[u8], out_f16: &mut [u16]) -> Result<()> {
+        match self {
+            Self::Q5K176 => onecat_weights::dequant_q5_k_to_f16(raw, out_f16),
+            Self::Fp8Rows264 => anyhow::bail!("FP8 Engram rows have no host decoder"),
+        }
+    }
+}
+
 pub const DSPARK_BLOCK_SIZE: usize = 5;
 pub const DSPARK_VERIFY_K: usize = 6;
+/// Verify rows per slot the c2 rollback history holds (`c2_slot_hists`): 8 for the rounds of
+/// `ONECAT_DSV41_SPEC_LOOKUP`, else at most `DSPARK_VERIFY_K` are used.
+pub const SPEC_HIST_ROWS: usize = 8;
 pub const PP_RING_SLOTS: usize = 2;
 pub const PP_ASYNC_MAX_TOKENS: usize = 4096;
 pub(super) const DSPARK_NOISE_TOKEN_ID: i32 = 128799;
@@ -217,6 +273,33 @@ pub(super) fn dsv41_uses_cand_pruning(layer: usize) -> bool {
     matches!(layer, 24 | 28 | 32 | 36)
 }
 
+/// Compressed KV length the indexer sizes a step for (`run_mla_indexer_dcp`).
+#[inline]
+pub(super) fn dsv41_max_comp_len(max_kv_len: i32, ratio: i32, max_pages_cap: i32) -> i32 {
+    ((max_kv_len + ratio - 1) / ratio).min(max_pages_cap).max(1)
+}
+
+/// Whether the indexer runs candidate-block pruning (Mode B) for a step of this compressed length.
+#[inline]
+pub(super) fn dsv41_cand_prune_active(max_comp_len: i32) -> bool {
+    max_comp_len > DSV41_CAND_PRUNE_MIN_COMP
+}
+
+/// KV length the decode/verify graphs are captured at (`DSV41_GRAPH_MAX_KV_LEN`, at most MAX_CONTEXT).
+#[inline]
+pub(super) fn dsv41_graph_max_kv_len(max_context: usize) -> usize {
+    max_context.min(DSV41_GRAPH_MAX_KV_LEN)
+}
+
+/// `sort_ascending` of the Layer-20 candidate-block merge. The unsorted merge (decode and other rows <= 80) hands out
+/// output slots by warp `atomicAdd`, so the candidate ORDER follows warp timing; Layers 24/28/32/36 break fp16 score
+/// ties by candidate column, so that order reaches the top-512. With the deterministic top-k flag the merge sorts the
+/// candidates ascending (same set, fixed order). Flag off: 0, unchanged.
+#[inline]
+pub(super) fn dsv41_cand_merge_sort_ascending(idx_topk_flags: i32) -> i32 {
+    i32::from(idx_topk_flags & DSV41_TOPK_FLAG_DETERMINISTIC != 0)
+}
+
 #[inline]
 pub(super) fn dsv41_engram_channel(layer: usize) -> Option<usize> {
     match layer {
@@ -279,7 +362,7 @@ pub(super) fn prepack_fp8_qpn8_in_place(
 #[inline]
 pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
     m <= V41_QPN8_DIRECT_MAX_M
-        && matches!(
+        && (matches!(
             w,
             LinearWeight::Fp8 {
                 layout: OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8,
@@ -289,7 +372,11 @@ pub(super) fn is_qpn8_direct(w: &LinearWeight, m: i32) -> bool {
                 block_k,
                 ..
             } if (*n % 32) == 0 && (*k % 64) == 0 && (*block_n % 32) == 0 && (*block_k % 16) == 0
-        )
+        ) || matches!(
+            // INT8-QPN8 (`onecat_gemm_int8_qpn8_sm70`) is custom HMMA for every M: no cuBLAS, no workspace.
+            w,
+            LinearWeight::Int8Qpn8 { n, k, .. } if (*n % 32) == 0 && (*k % 128) == 0
+        ))
 }
 
 /// Executes a `LinearWeight`, always forwarding the caller's scratch workspace so SOTA
@@ -370,6 +457,9 @@ pub(super) struct MoeWeights {
     pub(super) moe_layout: OnecatQuantLayout,
     pub(super) shared_gate_up: LinearWeight,
     pub(super) shared_down: LinearWeight,
+    /// Routed experts read from an EXL3 checkpoint (`ONECAT_EXL3_DIR`); the MXFP4 fields are
+    /// then null and unused.
+    pub(super) exl3: Option<super::moe_exl3::Exl3MoeExperts>,
 }
 
 pub(super) struct DeepseekV41Layer {
@@ -472,12 +562,21 @@ impl DsparkDraftTicket {
 }
 
 pub(super) struct DsparkDrafter {
-    pub(super) _arena: WeightArena,
+    /// Weight owner: the PP4 `.1cw` sidecar arena, or the EXL3 drafter's buffers (`dspark_exl3`).
+    pub(super) _arena: Option<WeightArena>,
+    pub(super) _exl3_keep: Option<super::dspark_exl3::DsparkExl3Keep>,
     pub(super) embed_tokens: DevicePtr,
     pub(super) main_proj: LinearWeight,
+    /// main_proj split by output features over TP: `[DSPARK_AUX_MAX_TOKS, hidden / tp]` FP16 local
+    /// rows, all-gathered row by row into `d_block_in` before `main_norm`. `None` = replicated.
+    pub(super) main_proj_col: Option<DeviceBuffer>,
+    /// Use the per-step Markov `all_gather` even when the lm_head has a P2P-LL handle (PCIe TP4).
+    pub(super) markov_force_gather: bool,
     pub(super) main_norm: DevicePtr,
     pub(super) final_norm: DevicePtr,
+    /// Null when the table is in host RAM (`markov_host`).
     pub(super) markov_embed: DevicePtr,
+    pub(super) markov_host: Option<super::vram_fit::MarkovHost>,
     pub(super) markov_head_bf16: DevicePtr,
     pub(super) layers: Vec<DsparkLayer>,
     pub(super) ctx_rings: Vec<DeviceBuffer>, // [3] each [total_state_slots, 256, 512] FP16
@@ -492,6 +591,10 @@ pub(super) struct DsparkDrafter {
     pub(super) d_markov_gather_pair: DeviceBuffer, // [tp_size, DSPARK_MAX_DRAFT_BATCH, 2] FP32
     pub(super) d_markov_state_ws: DeviceBuffer, // Persistent 80-CTA Markov ctrl + workspace (16 KiB)
     pub(super) d_draft_out: DeviceBuffer,       // [DSPARK_MAX_DRAFT_BATCH * 5] i32
+    /// `ONECAT_DSV41_SPEC_CONF=1` (`spec_window.rs`): one buffer = local Markov quads
+    /// `[DSPARK_MAX_DRAFT_BATCH, 4]` FP32, gathered quads `[tp, DSPARK_MAX_DRAFT_BATCH, 4]` FP32,
+    /// draft top-1 probabilities `[DSPARK_MAX_DRAFT_BATCH * 5]` FP32. `None` when off.
+    pub(super) conf_buf: Option<DeviceBuffer>,
     pub(super) h_aux_src_idx: PinnedBuf<i32>,
     pub(super) h_ctx_slots: PinnedBuf<i32>,
     pub(super) h_ctx_positions: PinnedBuf<i32>,
@@ -512,6 +615,20 @@ pub(super) struct DsparkDrafter {
 }
 
 impl DsparkDrafter {
+    /// Byte offsets in `conf_buf` of the gathered quads and of the probabilities (`tp` ranks).
+    #[inline]
+    pub(super) fn conf_offsets(tp: usize) -> (usize, usize) {
+        let local = DSPARK_MAX_DRAFT_BATCH * 4 * 4;
+        let gather = tp.max(1) * DSPARK_MAX_DRAFT_BATCH * 4 * 4;
+        (local, local + gather)
+    }
+
+    /// Bytes of `conf_buf` for `tp` ranks.
+    #[inline]
+    pub(super) fn conf_bytes(tp: usize) -> usize {
+        Self::conf_offsets(tp).1 + DSPARK_MAX_DRAFT_BATCH * DSPARK_BLOCK_SIZE * 4
+    }
+
     #[inline]
     pub(super) fn draft_tokens_ptr(&self) -> DevicePtr {
         DevicePtr::from_buf_offset(&self.d_draft_meta, DSPARK_META_OFF_TOKENS * 4)
@@ -584,6 +701,17 @@ mod snapshot_slot_tests {
         // Very tight VRAM (~150 MiB avail): degrades gracefully under 55% VRAM ceiling.
         let tiny = compute_dsv41_prefix_snapshot_slots(true, 150 * MIB, 10, 3, None);
         assert!(tiny > 0 && tiny < 64);
+
+        // Not even one slot (40 rings + 3 compressor states) fits: 0 slots, also when slots are asked
+        // for. The scheduler then allows no prefix reuse (`ModelConfig::allows_kv_prefix_reuse`).
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(true, 5 * MIB, 40, 3, None),
+            0
+        );
+        assert_eq!(
+            compute_dsv41_prefix_snapshot_slots(true, 5 * MIB, 40, 3, Some(4)),
+            0
+        );
 
         // Explicit env override is respected and safely clamped to hard VRAM ceiling & 2048 max.
         assert_eq!(
