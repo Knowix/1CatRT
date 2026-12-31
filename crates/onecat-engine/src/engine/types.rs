@@ -30,6 +30,7 @@ use crate::scheduler::{
     SchedulerMetricsSnapshot,
 };
 
+use super::park_host::park_layout;
 use super::telemetry::{
     SpecGpuTimingSample, SpecRoundSample, SpecTelemetryStats, push_bounded_sample,
 };
@@ -184,7 +185,18 @@ impl SchedulerRebuildConfig {
         let eff_bpb =
             hicache_effective_block_bytes(kv_host_bytes_per_block, gdn_host_bytes_per_slot);
         let supports_hicache = !self.has_gdn || gdn_host_bytes_per_slot > 0;
-        if allow_prefix_reuse
+        if self.model_family.uses_host_park_layout() {
+            if let Some(layout) = park_layout(
+                self.model_family,
+                per_rank_bytes,
+                kv_host_bytes_per_block,
+                gdn_host_bytes_per_slot,
+                self.block_size,
+                self.dcp_size,
+            ) {
+                scheduler.enable_park(layout, kv_host_bytes_per_block);
+            }
+        } else if allow_prefix_reuse
             && supports_hicache
             && per_rank_bytes > 0
             && eff_bpb > 0
@@ -219,6 +231,7 @@ pub(super) struct StepDispatch {
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
     pub(super) ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
+    pub(super) prompt_lookahead: Vec<onecat_models::deepseek_v41::PromptLookahead>,
     pub(super) token_masks: Vec<Option<(Arc<dyn TokenMaskProvider>, String)>>,
     pub(super) use_restricted_stream: bool,
     pub(super) cancel_gate: Option<Arc<StepCancelGate>>,
@@ -772,3 +785,7 @@ pub(super) fn update_stats(
         *shared.radix_digest_hashes.write() = scheduler.radix_digest(64);
     }
 }
+
+#[cfg(test)]
+#[path = "prefix_gate_tests.rs"]
+mod prefix_gate_tests;

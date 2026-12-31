@@ -21,7 +21,9 @@ use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
 use onecat_weights::{LoadOptions, WeightArena};
 use tracing::{info, warn};
 
+use super::park_host::RankHostTier;
 use super::sampler::SamplerBuffers;
+use super::spec_extra_capture::capture_extra_verify_widths;
 use super::types::{
     OverlapRankState, RankInitReport, hicache_effective_block_bytes, hicache_per_rank_bytes,
 };
@@ -242,7 +244,7 @@ impl Drop for RankHiCacheHost {
 pub(super) struct ActiveRankState {
     pub(super) graph_cache: GraphCache,
     pub(super) overlap: OverlapRankState,
-    pub(super) hicache_host: Option<RankHiCacheHost>,
+    pub(super) hicache_host: Option<RankHostTier>,
     pub(super) sampler_bufs: SamplerBuffers,
     pub(super) runner: Box<dyn ModelRunner>,
     pub(super) captured_decode_buckets: HashSet<usize>,
@@ -349,7 +351,7 @@ pub(super) fn capture_decode_bucket_lockstep(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn capture_mtp_phase(
+pub(super) fn capture_mtp_phase(
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,
     graph_barrier: &Barrier,
@@ -490,6 +492,9 @@ pub(super) fn capture_mtp_bucket_lockstep(
         }
         return Ok(false);
     }
+    if k == max_k {
+        capture_extra_verify_widths(ctx, runner, graph_cache, b, k, stream)?;
+    }
     Ok(true)
 }
 
@@ -555,15 +560,12 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let max_rows =
             max_batch.max(runner.mtp_max_batch().max(16) * (runner.mtp_steps().max(7) + 1));
         let overlap = OverlapRankState::alloc(&ctx.sess, max_batch, stream)?;
-        let has_recurrent_prefix_state = ctx
-            .model_cfg
-            .has_recurrent_prefix_state(runner.num_gdn_prefix_slots());
-        let hicache_host = RankHiCacheHost::alloc(
+        let hicache_host = RankHostTier::alloc(
             &ctx.sess,
             ctx.rank,
             ctx.world_size,
             &ctx.plan,
-            has_recurrent_prefix_state,
+            &ctx.model_cfg,
             runner.as_ref(),
         )?;
         let sampler_bufs = SamplerBuffers::alloc(
