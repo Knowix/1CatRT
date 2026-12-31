@@ -19,6 +19,7 @@ use onecat_ops::{
 use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
+use super::dense_gemv::{GemvLane, GemvXCall};
 use super::types::{
     DSV41_HC_EPS, DSV41_HC_SINKHORN_ITERS, DSV41_RMS_EPS, DSV41_ROUTED_SCALING_FACTOR,
     DSV41_SWIGLU_LIMIT, MhcWeights, MoeWeights, is_qpn8_direct, linear_forward_fast,
@@ -163,25 +164,47 @@ impl DeepseekV41Rank {
             ws_bytes
         };
 
-        linear_forward_fast(
-            &moe.shared_gate_up,
-            sess,
-            DevicePtr::from_buf(&self.d_block_in),
-            DeviceMutPtr::from_buf(&self.d_shared_gate_up),
-            num_tokens,
-            sh_ws_ptr,
-            sh_ws_bytes,
-            sh_stream,
-        )?;
-        ops_norm::silu_and_mul_fp16(
-            DevicePtr::from_buf(&self.d_shared_gate_up),
-            DeviceMutPtr::from_buf(&self.d_shared_mid),
-            num_tokens,
-            self.shared_inter_local,
-            DSV41_SWIGLU_LIMIT,
-            sh_stream,
-        )?;
-        linear_forward_fast(
+        let sh_lane = if overlap_shared {
+            GemvLane::Shared
+        } else {
+            GemvLane::Main
+        };
+        // m8x (opt-in): gate_up GEMV with the SiLU-and-mul epilogue, same rounding points as below.
+        let x_weights = [&moe.shared_gate_up];
+        let x_outputs = [self.d_shared_mid.as_mut_ptr()];
+        let x_call = GemvXCall {
+            silu_inter: self.shared_inter_local,
+            silu_limit: DSV41_SWIGLU_LIMIT,
+            ..GemvXCall::plain(
+                &x_weights,
+                &x_outputs,
+                None,
+                self.d_block_in.as_ptr(),
+                num_tokens,
+                sh_lane,
+            )
+        };
+        if !self.gemv_x(sess, &x_call, sh_stream)? {
+            linear_forward_fast(
+                &moe.shared_gate_up,
+                sess,
+                DevicePtr::from_buf(&self.d_block_in),
+                DeviceMutPtr::from_buf(&self.d_shared_gate_up),
+                num_tokens,
+                sh_ws_ptr,
+                sh_ws_bytes,
+                sh_stream,
+            )?;
+            ops_norm::silu_and_mul_fp16(
+                DevicePtr::from_buf(&self.d_shared_gate_up),
+                DeviceMutPtr::from_buf(&self.d_shared_mid),
+                num_tokens,
+                self.shared_inter_local,
+                DSV41_SWIGLU_LIMIT,
+                sh_stream,
+            )?;
+        }
+        self.dense_fwd(
             &moe.shared_down,
             sess,
             DevicePtr::from_buf(&self.d_shared_mid),
@@ -189,6 +212,7 @@ impl DeepseekV41Rank {
             num_tokens,
             sh_ws_ptr,
             sh_ws_bytes,
+            sh_lane,
             sh_stream,
         )?;
         if overlap_shared {
@@ -350,6 +374,18 @@ impl DeepseekV41Rank {
             } else {
                 ops_moe::moe_mxfp4_qpn_forward_fp32(sess, &mxfp4_desc, stream)?;
             }
+        } else if let Some(ex) = &moe.exl3 {
+            self.run_exl3_routed(sess, ex, top_k, num_tokens, ws_ptr, ws_bytes, stream)?;
+            if overlap_shared {
+                ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
+            }
+            ops_mhc::tensor_add_fp32_fp16(
+                DevicePtr::from_buf(&self.d_moe_out_fp32),
+                DevicePtr::from_buf(&self.d_shared_out_fp16),
+                DeviceMutPtr::from_buf(&self.d_block_out_fp32),
+                hidden_elems as i64,
+                stream,
+            )?;
         } else {
             let moe_desc = OnecatMoeFusedDesc {
                 hidden_states: self.d_block_in.as_ptr(),
