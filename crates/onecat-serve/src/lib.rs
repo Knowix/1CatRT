@@ -2,6 +2,7 @@
 // 1Cat-vLLM 2.0.0 — Production Axum HTTP/SSE server (OpenAI, Responses, Anthropic, Tokenize, Prometheus, Router).
 
 pub mod anthropic;
+mod anthropic_billing;
 mod anthropic_stream;
 mod anthropic_types;
 pub mod chat_template;
