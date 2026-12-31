@@ -6379,6 +6379,26 @@ unsafe extern "C" {
         desc: *const OnecatCommRmsNormDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_prefill_ar_can_split(
+        comm: OnecatComm,
+        desc: *const OnecatCommRmsNormDesc,
+        stream: OnecatStream,
+    ) -> bool;
+    pub fn onecat_comm_prefill_ar_begin_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommRmsNormDesc,
+        row_begin: i32,
+        row_count: i32,
+        residual_chained: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_prefill_ar_finish_fp16(
+        comm: OnecatComm,
+        desc: *const OnecatCommRmsNormDesc,
+        row_begin: i32,
+        row_count: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
         comm: OnecatComm,
         desc: *const OnecatCommRmsNormDesc,

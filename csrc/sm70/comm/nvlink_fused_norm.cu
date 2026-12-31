@@ -7,6 +7,8 @@
 #include <dlfcn.h>
 
 #include <atomic>
+#include <chrono>
+#include <cstdio>
 
 namespace onecat::comm {
 
@@ -762,6 +764,35 @@ __global__ void rms_norm_residual_fp16_kernel(
   }
 }
 
+// ---- Kernel 8: RMSNorm of finished residual rows (host-reduced prefill) ----
+// Same per-thread sums, block reduction and scaling as the prefill push kernels,
+// so the output bits match them when it runs with their block size.
+__global__ void rms_norm_rows_fp16_kernel(const uint4* src, uint4* dst,
+                                          const uint4* __restrict__ weight_v,
+                                          float eps, bool gemma_style,
+                                          int32_t hidden_size) {
+  const int vec_h = hidden_size >> 3;
+  const size_t row =
+      static_cast<size_t>(blockIdx.x) * static_cast<size_t>(vec_h);
+  const float weight_bias = gemma_style ? 1.0f : 0.0f;
+  uint4 reg_x0 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 reg_x1 = make_uint4(0u, 0u, 0u, 0u);
+  float sum_sq = 0.0f;
+  for (int c = threadIdx.x, iter = 0; c < vec_h; c += blockDim.x, ++iter) {
+    const uint4 x = src[row + c];
+    if (iter == 0) reg_x0 = x;
+    if (iter == 1) reg_x1 = x;
+    sum_sq += sum_sq_u4(x);
+  }
+  const float inv_rms = rsqrtf(
+      block_reduce_sum(sum_sq) / static_cast<float>(hidden_size) + eps);
+  for (int c = threadIdx.x, iter = 0; c < vec_h; c += blockDim.x, ++iter) {
+    const uint4 x =
+        (iter == 0) ? reg_x0 : ((iter == 1) ? reg_x1 : src[row + c]);
+    dst[row + c] =
+        norm_scale_u4(x, __ldg(weight_v + c), inv_rms, weight_bias);
+  }
+}
 
 template <bool VEC16>
 void dispatch_ar_rms_norm_fp16(int world_size, int num_tokens, int threads,
@@ -916,6 +947,7 @@ void preload_comm_fused_norm_module(int world_size) {
   cudaFuncAttributes attr{};
   (void)cudaFuncGetAttributes(&attr, rms_norm_residual_fp16_kernel<true>);
   (void)cudaFuncGetAttributes(&attr, rms_norm_residual_fp16_kernel<false>);
+  (void)cudaFuncGetAttributes(&attr, rms_norm_rows_fp16_kernel);
   if (world_size == 2) {
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<2, true>);
     (void)cudaFuncGetAttributes(&attr, p2p_allreduce_rms_norm_fp16_kernel<2, false>);
@@ -935,9 +967,182 @@ void preload_comm_fused_norm_module(int world_size) {
   }
 }
 
+namespace {
+
+// Shapes both prefill AllReduce paths accept. The GPU kernels also need
+// num_tokens to be a multiple of the world size.
+bool prefill_ar_shape_ok(OnecatComm comm, const OnecatCommRmsNormDesc& d) {
+  const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(d.hidden_inout) |
+                             reinterpret_cast<uintptr_t>(d.residual_inout) |
+                             reinterpret_cast<uintptr_t>(d.norm_weight);
+  const int W = comm->p2p_group->world_size;
+  return (W == 2 || W == 4) && (d.hidden_size & 7) == 0 && d.hidden_size <= 8192 &&
+         (ptr_bits & 15u) == 0u;
+}
+
+// The CPU's part of a sum cannot be recorded into a CUDA Graph.
+HostReduce* usable_host_reduce(OnecatComm comm, const OnecatCommRmsNormDesc& d,
+                               cudaStream_t cu_stream) {
+  HostReduce* hr = comm->p2p_group->host_reduce.get();
+  if (hr == nullptr || !hr->fits(d.num_tokens, d.hidden_size)) return nullptr;
+  // Sums this small take a third GPU path, which the CPU does not reproduce.
+  if (d.num_tokens % comm->p2p_group->world_size != 0 &&
+      static_cast<size_t>(d.num_tokens) * static_cast<size_t>(d.hidden_size) <=
+          kOneShotMaxElems) {
+    return nullptr;
+  }
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(cu_stream, &cap) != cudaSuccess ||
+      cap != cudaStreamCaptureStatusNone) {
+    return nullptr;
+  }
+  return hr;
+}
+
+OnecatStatus finish_host_reduce(HostReduce& hr, OnecatComm comm,
+                                const OnecatCommRmsNormDesc& d,
+                                int32_t row_begin, int32_t row_count,
+                                cudaStream_t cu_stream) {
+  OnecatStatus st = hr.finish(comm->rank, cu_stream);
+  if (st != ONECAT_OK) return st;
+  const size_t off = static_cast<size_t>(row_begin) *
+                     static_cast<size_t>(d.hidden_size >> 3);
+  const uint4* src = static_cast<const uint4*>(
+      d.residual_inout ? d.residual_inout : d.hidden_inout);
+  const int32_t threads =
+      (d.hidden_size == 5120) ? 320 : choose_norm_threads(d.hidden_size, true);
+  rms_norm_rows_fp16_kernel<<<row_count, threads, 0, cu_stream>>>(
+      src + off, static_cast<uint4*>(d.hidden_inout) + off,
+      static_cast<const uint4*>(d.norm_weight), d.eps, d.gemma_style,
+      d.hidden_size);
+  ONECAT_CUDA_CHECK(cudaGetLastError());
+  return ONECAT_OK;
+}
+
+}  // namespace
+
+// Which path is faster depends on how the GPUs share PCIe links and on the CPU
+// and its memory, so both are timed once on a 512-token AllReduce.
+void select_host_reduce(P2PGroup& g, OnecatComm const* comms,
+                        const OnecatSession* sessions) {
+  const HostReduceMode mode = host_reduce_mode();
+  const int32_t W = g.world_size;
+  if (mode == HostReduceMode::OFF || (W != 2 && W != 4)) return;
+  std::unique_ptr<HostReduce> hr = HostReduce::create(g.device_ids, W);
+  if (!hr) {
+    std::fprintf(stderr,
+                 "[1cat-comm] CPU-assisted prefill AllReduce unavailable "
+                 "(needs AVX2 + F16C and pinned host memory)\n");
+    return;
+  }
+  constexpr int32_t kTokens = 512;
+  constexpr int32_t kHidden = 4096;
+  constexpr int kReps = 4;
+  constexpr size_t kBytes = static_cast<size_t>(kTokens) * kHidden * 2u;
+  void* buf[kMaxP2PRanks] = {};
+  bool ok = true;
+  for (int32_t r = 0; r < W && ok; ++r) {
+    detail::ScopedDevice sd(g.device_ids[r]);
+    ok = sd.err == cudaSuccess &&
+         cudaMalloc(&buf[r], 2u * kBytes + kHidden * 2u) == cudaSuccess &&
+         cudaMemset(buf[r], 0, 2u * kBytes + kHidden * 2u) == cudaSuccess;
+  }
+  auto run = [&](int reps) -> double {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps && ok; ++i) {
+      for (int32_t r = 0; r < W; ++r) {
+        OnecatCommRmsNormDesc d{};
+        d.hidden_inout = buf[r];
+        d.residual_inout = static_cast<uint8_t*>(buf[r]) + kBytes;
+        d.norm_weight = static_cast<uint8_t*>(buf[r]) + 2u * kBytes;
+        d.num_tokens = kTokens;
+        d.hidden_size = kHidden;
+        d.eps = 1e-6f;
+        ok = onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
+                 comms[r], &d, onecat_session_compute_stream(sessions[r])) ==
+                 ONECAT_OK &&
+             ok;
+      }
+    }
+    for (int32_t r = 0; r < W; ++r) {
+      ok = onecat_stream_sync(onecat_session_compute_stream(sessions[r])) ==
+               ONECAT_OK &&
+           ok;
+    }
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+               .count() /
+           reps;
+  };
+  double gpu_ms = 0.0, cpu_ms = 0.0;
+  if (ok) {
+    (void)run(1);
+    gpu_ms = run(kReps);
+    g.host_reduce = std::move(hr);
+    (void)run(1);
+    cpu_ms = run(kReps);
+  }
+  for (int32_t r = 0; r < W; ++r) {
+    detail::ScopedDevice sd(g.device_ids[r]);
+    if (buf[r]) (void)cudaFree(buf[r]);
+  }
+  const bool use = ok && (mode == HostReduceMode::ON || cpu_ms < gpu_ms);
+  if (!use) g.host_reduce.reset();
+  std::fprintf(stderr,
+               "[1cat-comm] Prefill AllReduce through host memory, %d x %d "
+               "FP16: %.2f ms with GPU kernels, %.2f ms with the CPU adding; "
+               "using %s\n",
+               kTokens, kHidden, gpu_ms, cpu_ms, use ? "the CPU" : "GPU kernels");
+}
+
 }  // namespace onecat::comm
 
 extern "C" {
+
+bool onecat_comm_prefill_ar_can_split(OnecatComm comm,
+                                      const OnecatCommRmsNormDesc* desc,
+                                      OnecatStream stream) {
+  if (!comm || !desc || !desc->hidden_inout || !desc->norm_weight ||
+      desc->num_tokens <= 0 || desc->hidden_size <= 0 ||
+      comm->backend != onecat::comm::CommBackend::LOCAL_P2P ||
+      !comm->p2p_group || !onecat::comm::prefill_ar_shape_ok(comm, *desc)) {
+    return false;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  return sd.err == cudaSuccess &&
+         onecat::comm::usable_host_reduce(
+             comm, *desc, onecat::detail::unwrap_stream(stream)) != nullptr;
+}
+
+OnecatStatus onecat_comm_prefill_ar_begin_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, int32_t row_begin,
+    int32_t row_count, bool residual_chained, OnecatStream stream) {
+  if (!onecat_comm_prefill_ar_can_split(comm, desc, stream)) {
+    onecat::detail::set_last_error(
+        "onecat_comm_prefill_ar_begin_fp16: not splittable here");
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  return comm->p2p_group->host_reduce->begin(
+      comm->rank, *desc, row_begin, row_count, residual_chained,
+      onecat::detail::unwrap_stream(stream));
+}
+
+OnecatStatus onecat_comm_prefill_ar_finish_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, int32_t row_begin,
+    int32_t row_count, OnecatStream stream) {
+  if (!comm || !desc || !comm->p2p_group || !comm->p2p_group->host_reduce ||
+      row_begin < 0 || row_count <= 0 ||
+      row_begin + row_count > desc->num_tokens) {
+    onecat::detail::set_last_error(
+        "onecat_comm_prefill_ar_finish_fp16: invalid arg");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice sd(comm->device_id);
+  ONECAT_CUDA_CHECK(sd.err);
+  return onecat::comm::finish_host_reduce(
+      *comm->p2p_group->host_reduce, comm, *desc, row_begin, row_count,
+      onecat::detail::unwrap_stream(stream));
+}
 
 OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream) {
@@ -963,17 +1168,22 @@ OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
   }
   auto& g = *comm->p2p_group;
   const int W = g.world_size;
-  const uintptr_t ptr_bits = reinterpret_cast<uintptr_t>(hidden_inout) |
-                             reinterpret_cast<uintptr_t>(residual_inout) |
-                             reinterpret_cast<uintptr_t>(norm_weight);
-  if ((W != 2 && W != 4) || (num_tokens % W) != 0 || (hidden_size & 7) != 0 ||
-      hidden_size > 8192 || (ptr_bits & 15u) != 0u) {
+  if (!onecat::comm::prefill_ar_shape_ok(comm, *desc)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
 
   onecat::detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  if (onecat::comm::HostReduce* hr =
+          onecat::comm::usable_host_reduce(comm, *desc, cu_stream)) {
+    OnecatStatus st = hr->begin(comm->rank, *desc, 0, num_tokens, false,
+                                cu_stream);
+    if (st != ONECAT_OK) return st;
+    return onecat::comm::finish_host_reduce(*hr, comm, *desc, 0, num_tokens,
+                                            cu_stream);
+  }
+  if ((num_tokens % W) != 0) return ONECAT_ERR_UNSUPPORTED;
   const onecat::comm::P2PDevTable* tbl = g.dev_tables[comm->rank];
   const int self = comm->rank;
   const int total_tpr = num_tokens / W;

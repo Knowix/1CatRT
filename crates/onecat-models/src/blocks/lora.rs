@@ -262,6 +262,9 @@ pub struct LayerLora<'a> {
     idx: usize,
 }
 impl LayerLora<'_> {
+    pub(crate) fn is_active(self) -> bool {
+        self.pool.is_some()
+    }
     pub(crate) fn has(self, target: Target) -> bool {
         self.pool.is_some_and(|p| {
             p.active

@@ -105,6 +105,28 @@ OnecatStatus onecat_comm_1stage_push_rms_norm_fp16(
 OnecatStatus onecat_comm_prefill_push_rs_rms_norm_ag_fp16(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);
 
+// Split-phase form of the call above, for overlapping it with compute. Rows
+// [row_begin, row_begin + row_count) of a `desc->num_tokens`-row batch:
+//   begin   starts the AllReduce once the work already on `stream` is done.
+//           Until `finish`, `stream` must not touch those rows of
+//           `hidden_inout` or `residual_inout`. `residual_chained` promises
+//           that nothing wrote those rows of `residual_inout` since the last
+//           split AllReduce, of the same rows, on this communicator, so they
+//           need not be sent again. False is always correct.
+//   finish  makes `stream` wait for the sum, then writes the normalized rows.
+// Ranges finish in the order they began, and every rank must issue the same
+// sequence. Results are bit-identical to the unsplit call. Only valid when
+// onecat_comm_prefill_ar_can_split() returns true for `desc` and `stream`.
+bool onecat_comm_prefill_ar_can_split(OnecatComm comm,
+                                      const OnecatCommRmsNormDesc* desc,
+                                      OnecatStream stream);
+OnecatStatus onecat_comm_prefill_ar_begin_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, int32_t row_begin,
+    int32_t row_count, bool residual_chained, OnecatStream stream);
+OnecatStatus onecat_comm_prefill_ar_finish_fp16(
+    OnecatComm comm, const OnecatCommRmsNormDesc* desc, int32_t row_begin,
+    int32_t row_count, OnecatStream stream);
+
 // Wave-3 Low-Latency NVLink P2P Collectives & Mailbox Primitives.
 OnecatStatus onecat_comm_1stage_push_rms_norm_fp16_overwrite_res(
     OnecatComm comm, const OnecatCommRmsNormDesc* desc, OnecatStream stream);

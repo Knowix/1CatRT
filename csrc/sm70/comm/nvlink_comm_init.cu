@@ -1371,6 +1371,9 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   for (int32_t r = 0; r < world_size; ++r) {
     out_comms[r] = handles[static_cast<size_t>(r)].release();
   }
+  if (host_mapped) {
+    onecat::comm::select_host_reduce(*group, out_comms, sessions);
+  }
   return ONECAT_OK;
 }
 

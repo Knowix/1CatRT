@@ -216,6 +216,12 @@ impl LinearWeight {
     }
 
     #[inline]
+    /// True for native GGUF rows that start or end inside a block, as some TP shards do.
+    pub fn is_k_sliced(&self) -> bool {
+        // Every GGUF block holds a divisor of 256 elements.
+        matches!(*self, Self::GgufNative { k, k_offset, .. } if (k | k_offset) % 256 != 0)
+    }
+
     pub fn out_features(&self) -> i32 {
         match *self {
             Self::Fp16 { n, .. }

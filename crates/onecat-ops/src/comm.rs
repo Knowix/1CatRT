@@ -339,6 +339,56 @@ pub fn prefill_push_rs_rms_norm_ag_fp16(
     Ok(())
 }
 
+/// True when the prefill AllReduce of `desc` can be split into [`prefill_ar_begin_fp16`] and
+/// [`prefill_ar_finish_fp16`] so compute can run in between. Every rank gets the same answer.
+#[inline]
+pub fn prefill_ar_can_split(
+    comm: &Comm,
+    desc: &OnecatCommRmsNormDesc,
+    stream: OnecatStream,
+) -> bool {
+    unsafe { ffi::onecat_comm_prefill_ar_can_split(comm.raw(), desc, stream) }
+}
+
+/// Starts the AllReduce of `rows` once the work already on `stream` is done. `residual_chained`
+/// promises that nothing wrote these rows of the residual since their previous split AllReduce.
+#[inline]
+pub fn prefill_ar_begin_fp16(
+    comm: &Comm,
+    desc: &OnecatCommRmsNormDesc,
+    rows: std::ops::Range<i32>,
+    residual_chained: bool,
+    stream: OnecatStream,
+) -> Result<()> {
+    let count = rows.end - rows.start;
+    check(unsafe {
+        ffi::onecat_comm_prefill_ar_begin_fp16(
+            comm.raw(),
+            desc,
+            rows.start,
+            count,
+            residual_chained,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Makes `stream` wait for the sum of `rows`, then writes the normalized rows.
+#[inline]
+pub fn prefill_ar_finish_fp16(
+    comm: &Comm,
+    desc: &OnecatCommRmsNormDesc,
+    rows: std::ops::Range<i32>,
+    stream: OnecatStream,
+) -> Result<()> {
+    let count = rows.end - rows.start;
+    check(unsafe {
+        ffi::onecat_comm_prefill_ar_finish_fp16(comm.raw(), desc, rows.start, count, stream)
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn push_1stage_rms_norm_fp16_overwrite_res(
     comm: &Comm,

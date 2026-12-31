@@ -5,6 +5,8 @@ pub mod ffi;
 pub mod os;
 
 use std::ffi::{CStr, CString, c_void};
+use std::mem::ManuallyDrop;
+use std::ops::Deref;
 use std::ptr;
 
 pub use ffi::{
@@ -351,6 +353,22 @@ impl DeviceBuffer {
     pub fn offset_mut_ptr(&self, byte_offset: usize) -> *mut c_void {
         debug_assert!(byte_offset <= self.nbytes);
         unsafe { (self.ptr as *mut u8).add(byte_offset) as *mut c_void }
+    }
+
+    /// The bytes from `byte_offset` on, usable wherever a whole buffer is. Does not own the memory.
+    pub fn tail(&self, byte_offset: usize) -> Result<impl Deref<Target = DeviceBuffer> + '_> {
+        let Some(nbytes) = self.nbytes.checked_sub(byte_offset) else {
+            return Err(OnecatError::InvalidArg(format!(
+                "offset {byte_offset} is past the {} bytes of the DeviceBuffer",
+                self.nbytes
+            )));
+        };
+        // `ManuallyDrop` keeps the view from freeing what `self` owns.
+        Ok(ManuallyDrop::new(DeviceBuffer {
+            sess_raw: self.sess_raw,
+            ptr: self.ptr.wrapping_byte_add(byte_offset),
+            nbytes,
+        }))
     }
 
     pub fn copy_from_host_slice<T: Copy>(

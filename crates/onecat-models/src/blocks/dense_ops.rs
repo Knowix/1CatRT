@@ -17,7 +17,7 @@ use onecat_ops::{
 use crate::LinearWeight;
 
 use super::kv_arena::PagedKvArena;
-use super::step_io::StepDeviceStaging;
+use super::step_io::{StepDeviceStaging, StepRows};
 use super::{DenseKvProj, DenseMlpWeights, DenseQkvProj, forward_linear_opt_bias, is_unsupported};
 
 /// Shared activation buffers & static model dims for one dense GQA attention block.
@@ -32,6 +32,8 @@ pub struct DenseGqaBuffers<'a> {
     pub cos_sin_cache: &'a DeviceBuffer,
     pub step_io: &'a StepDeviceStaging,
     pub kv_arena: &'a PagedKvArena,
+    /// Set when `d_hidden` holds only some rows of the step in `step_io`.
+    pub rows: Option<StepRows>,
 }
 
 /// Shared static dimensions for dense GQA attention.
@@ -76,6 +78,7 @@ pub fn forward_dense_gqa_attn(
     let q_dim = dims.local_q_heads * dims.head_dim;
     let kv_dim = dims.local_kv_heads * dims.head_dim;
     let hidden_in = DevicePtr::from_buf(bufs.d_hidden);
+    let step = bufs.rows.unwrap_or_else(|| bufs.step_io.all_rows());
 
     match qkv {
         DenseQkvProj::FusedAll {
@@ -239,7 +242,7 @@ pub fn forward_dense_gqa_attn(
                 k_norm_w: k_norm_w.as_ptr(),
                 cos_sin_cache: bufs.cos_sin_cache.as_ptr(),
                 mrope_positions: bufs.step_io.mrope_positions_ptr().as_typed_ptr::<i32>(),
-                slot_mapping: bufs.step_io.d_slot_mapping.as_ptr() as *const i32,
+                slot_mapping: step.slot_mapping.as_typed_ptr(),
                 k_cache: kv.k_cache.as_mut_ptr(),
                 v_cache: kv.v_cache.as_mut_ptr(),
                 k_scales: kv.k_scales_mut_ptr(),
@@ -270,8 +273,8 @@ pub fn forward_dense_gqa_attn(
                 q_norm_w: q_norm_w.as_ptr(),
                 k_norm_w: k_norm_w.as_ptr(),
                 cos_sin_cache: bufs.cos_sin_cache.as_ptr(),
-                positions: bufs.step_io.d_positions.as_ptr() as *const i32,
-                slot_mapping: bufs.step_io.d_slot_mapping.as_ptr() as *const i32,
+                positions: step.positions.as_typed_ptr(),
+                slot_mapping: step.slot_mapping.as_typed_ptr(),
                 k_cache: kv.k_cache.as_mut_ptr(),
                 v_cache: kv.v_cache.as_mut_ptr(),
                 k_scales: kv.k_scales_mut_ptr(),
@@ -298,8 +301,8 @@ pub fn forward_dense_gqa_attn(
         k_scales: kv.k_scales_ptr(),
         v_scales: kv.v_scales_ptr(),
         block_table: bufs.step_io.d_block_table.as_ptr() as *const i32,
-        seq_lens: bufs.step_io.d_seq_lens.as_ptr() as *const i32,
-        query_start_loc: bufs.step_io.d_query_start_loc.as_ptr() as *const i32,
+        seq_lens: step.seq_lens.as_typed_ptr(),
+        query_start_loc: step.query_start_loc.as_typed_ptr(),
         output: bufs.d_attn_out.as_mut_ptr(),
         workspace: ws_ptr.as_mut_ptr(),
         workspace_bytes: ws_bytes,
@@ -352,14 +355,13 @@ pub fn forward_dense_gqa_attn(
     )
 }
 
-/// Runs a dense SwiGLU MLP (fused `gate_up_proj` with optional fused SiLU-mul, or separate)
-/// followed by `down_proj` into `d_hidden`.
+/// First half of `forward_dense_mlp`: writes `SiLU(gate) * up` to `d_mlp_mid` and returns what
+/// `down_proj` needs.
 #[allow(clippy::too_many_arguments)]
-pub fn forward_dense_mlp(
+pub fn forward_dense_mlp_act<'a>(
     sess: &Session,
     lora: super::lora::LayerLora<'_>,
-    mlp: &DenseMlpWeights,
-    rank: usize,
+    mlp: &'a DenseMlpWeights,
     inter_local: i32,
     d_hidden: &DeviceBuffer,
     d_gate_up: &DeviceBuffer,
@@ -369,8 +371,8 @@ pub fn forward_dense_mlp(
     ws_ptr: DeviceMutPtr,
     ws_bytes: usize,
     stream: OnecatStream,
-) -> Result<()> {
-    let (down_proj, down_bias) = match mlp {
+) -> Result<(&'a LinearWeight, DevicePtr)> {
+    Ok(match mlp {
         DenseMlpWeights::FusedGateUp {
             gate_up_proj,
             down_proj,
@@ -452,16 +454,46 @@ pub fn forward_dense_mlp(
             )?;
             (down_proj, *down_bias)
         }
-    };
-    let eff_bias = if rank == 0 {
-        down_bias
-    } else {
-        DevicePtr::null()
-    };
+    })
+}
+
+/// Runs a dense SwiGLU MLP (fused `gate_up_proj` with optional fused SiLU-mul, or separate)
+/// followed by `down_proj` into `d_hidden`.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_dense_mlp(
+    sess: &Session,
+    lora: super::lora::LayerLora<'_>,
+    mlp: &DenseMlpWeights,
+    rank: usize,
+    inter_local: i32,
+    d_hidden: &DeviceBuffer,
+    d_gate_up: &DeviceBuffer,
+    d_mlp_mid: &DeviceBuffer,
+    d_mlp_aux: &DeviceBuffer,
+    num_tokens: i32,
+    ws_ptr: DeviceMutPtr,
+    ws_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    let (down_proj, bias) = forward_dense_mlp_act(
+        sess,
+        lora,
+        mlp,
+        inter_local,
+        d_hidden,
+        d_gate_up,
+        d_mlp_mid,
+        d_mlp_aux,
+        num_tokens,
+        ws_ptr,
+        ws_bytes,
+        stream,
+    )?;
+    let bias = if rank == 0 { bias } else { DevicePtr::null() };
     forward_linear_opt_bias(
         sess,
         down_proj,
-        eff_bias,
+        bias,
         DevicePtr::from_buf(d_mlp_mid),
         DeviceMutPtr::from_buf(d_hidden),
         num_tokens,

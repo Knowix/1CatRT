@@ -67,9 +67,9 @@ flowchart TD
 |---|---|---|---|
 | `csrc/sm70/include/onecat/` | **C ABI** | 唯一对外纯 C 契约：`types.h`, `runtime.h`, `comm.h`, `trace.h`, `ops.h` 及按能力拆分的 `ops_{gemm,attention,moe,norm_quant,ssm,spec_decode,vision}.h` | 100% 纯 C99（零 CUDA/C++/STL/Torch 头文件）；每文件 `<= 800 LOC`；**禁止模型名/形状前缀** |
 | `csrc/sm70/runtime/` | **L0** | `device_session.cpp`, `vram_pool.cpp`, `pinned_ring.cpp`, `graph_cache.cpp`, `abort_coordinator.cpp`, `cuda_trace.cpp`, `error.cpp`, `abi_layout.cpp` | 管理 CUDA 上下文、显存池、Pinned Ring、CUDA Graph 缓存与 119 个 ABI struct 布局表 |
-| `csrc/sm70/comm/` | **L1** | `nvlink_allreduce.cu`, `nvlink_direct_push.cu`, `nvlink_fused_norm.cu`, `nvlink_p2p_ll.cu`, `nvlink_comm_init.cu`, `nccl_comm.cpp` | 节点内 4×V100 NVLink 1-RTT LL 通信、DirectPush 融合 AllReduce+RMSNorm、跨节点 IB NCCL |
+| `csrc/sm70/comm/` | **L1** | `nvlink_allreduce.cu`, `nvlink_direct_push.cu`, `nvlink_fused_norm.cu`, `nvlink_p2p_ll.cu`, `nvlink_comm_init.cu`, `host_reduce.cpp`, `nccl_comm.cpp` | 节点内 4×V100 NVLink 1-RTT LL 通信、DirectPush 融合 AllReduce+RMSNorm、无 P2P 时由 CPU 求和的 Prefill AllReduce、跨节点 IB NCCL |
 | `csrc/sm70/kernels/<family>/` | **L2** | 严格限定 **8 个能力族目录**：`common`, `gemm`, `attention`, `moe`, `norm_quant`, `ssm`, `spec_decode`, `vision` | 每文件 `<= 1,500 LOC`；零 `getenv()`；全 `sm_70` AOT 编译；`max_lmem == 0B` |
-| `csrc/sm70/tests/` | **L0 CI** | 8 套独立 SM70 CTest：`test_abi_layout`, `test_runtime_comm`, `test_gemm_moe_norm`, `test_attn_ssm_spec`, `test_qwen4_v41_inkling`, `test_vision`, `test_wna16`, `test_gguf` | 新增算子必须进入对应能力族 CTest，并在 `test_abi_layout.cu` 注册新描述符 |
+| `csrc/sm70/tests/` | **L0 CI** | 独立 SM70 CTest：`test_abi_layout`, `test_runtime_comm`, `test_host_reduce`, `test_gemm_moe_norm`, `test_attn_ssm_spec`, `test_qwen4_v41_inkling`, `test_vision`, `test_wna16`, `test_gguf` | 新增算子必须进入对应能力族 CTest，并在 `test_abi_layout.cu` 注册新描述符 |
 
 ### 2.2 Rust 2024 工作空间导航（`crates/`，共 10 个 Crate）
 
