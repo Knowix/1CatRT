@@ -101,6 +101,27 @@ pub fn ngram_embed_decode_rows_fp16(
     Ok(())
 }
 
+/// Decodes `num_rows` GGML Q5_K Engram rows (176 B, one `block_q5_K` = one 256-wide row)
+/// into FP16 `[num_rows, 256]`, the same output as the FP8 row decode. Each value is
+/// ggml's `dequantize_row_q5_K` result rounded to FP16 (round to nearest even).
+#[inline]
+pub fn ngram_embed_decode_rows_q5k_fp16(
+    raw_rows: DevicePtr,
+    out_fp16: DeviceMutPtr,
+    num_rows: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_ngram_embed_decode_rows_q5k_fp16(
+            raw_rows.as_typed_ptr::<u8>(),
+            out_fp16.as_mut_ptr(),
+            num_rows,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn ngram_embed_gate_fp32(desc: &OnecatNgramGateDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_ngram_embed_gate_fp32(desc, stream) })?;
