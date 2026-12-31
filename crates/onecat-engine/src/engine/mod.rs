@@ -2,14 +2,20 @@
 // 1Cat-vLLM 2.0.0 — Single-Process Multi-Thread TP1/TP2/TP4 Engine with Fixed-Bucket CUDA Graphs
 // and Full MTP k=1..4 Speculative Decoding.
 
+mod drafter_loan;
+mod graph_boot;
 mod lane_boot;
 mod lane_worker;
+mod local_copy;
 mod lora;
+mod park_host;
 mod pd_api;
 mod pp_loop;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
+mod spec_extra_capture;
+mod spec_multi_buckets;
 mod submit;
 pub use lora::LoraAdapter;
 mod single_node;
@@ -24,7 +30,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use onecat_models::PoolingStrategy;
+use onecat_models::{GraphKvLimits, PoolingStrategy};
 use onecat_ops::{Comm, Session, SmPartition, probe_all_devices, verify_abi_version};
 use onecat_plan::{
     EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan, SchedulerPolicyConfig, SpecAccelPolicy,
@@ -40,7 +46,7 @@ use crate::request::{
 use crate::scheduler::ContinuousScheduler;
 use crate::tokenizer::OnecatTokenizer;
 
-use self::pd_api::intersect_captured_spec_ks;
+use self::pd_api::{agree_spec_solo, intersect_captured_spec_ks};
 use self::rank_worker::rank_worker_main;
 use self::single_node::coordinator_loop;
 pub use self::telemetry::{
@@ -280,6 +286,7 @@ impl OnecatEngine {
             Vec::new()
         };
         let captured_spec_ks = intersect_captured_spec_ks(&reports, active_mtp_steps);
+        let spec_solo = agree_spec_solo(&reports, active_mtp_steps)?;
         let (limiting_rank, usable_kv_blocks) = reports
             .iter()
             .min_by_key(|r| r.usable_kv_blocks)
@@ -299,11 +306,7 @@ impl OnecatEngine {
         let gdn_prefix_slot_start = reports
             .first()
             .map_or((usable_gdn_slots + 1) as i32, |r| r.gdn_prefix_slot_start);
-        let graph_max_kv_len = reports
-            .iter()
-            .map(|r| r.graph_max_kv_len)
-            .min()
-            .unwrap_or(0);
+        let graph_max_kv_len = GraphKvLimits::min_over(reports.iter().map(|r| r.graph_max_kv_len));
         let kv_host_bytes_per_block = reports
             .iter()
             .map(|r| r.kv_host_bytes_per_block)
@@ -341,10 +344,12 @@ impl OnecatEngine {
         }));
 
         // Enable bit-exact RadixAttention prefix caching for pure-attention, DeepSeek-V4.1, and
-        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available.
-        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state(num_gdn_prefix_slots);
-        let uses_ngram_drafter =
-            plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active;
+        // hybrid GDN/SConv models when dedicated recurrent prefix-snapshot slots are available;
+        // a model with such state and 0 slots runs without any prefix reuse (`build`).
+        let has_recurrent_prefix_state = model_cfg.has_recurrent_prefix_state();
+        let uses_ngram_drafter = (plan.accel.spec.policy == SpecAccelPolicy::NgramLookup
+            && plan.accel.spec.active)
+            || onecat_models::deepseek_v41::spec_lookup_requested(model_cfg.family);
         let sched_cfg = SchedulerRebuildConfig {
             block_size: plan.block_size,
             max_concurrency: plan.max_concurrency,
@@ -375,7 +380,13 @@ impl OnecatEngine {
                 kv_host_bytes_per_block,
                 gdn_host_bytes_per_slot,
             )
-            .with_captured_spec_ks(captured_spec_ks);
+            .with_captured_spec_ks(captured_spec_ks)
+            .with_spec_solo(spec_solo)
+            .with_drafter_loan(drafter_loan::agree_from_reports(
+                &reports,
+                usable_kv_blocks,
+                lane_pool.is_some(),
+            )?)?;
 
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);

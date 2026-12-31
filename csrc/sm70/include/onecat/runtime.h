@@ -165,6 +165,21 @@ OnecatStream onecat_sm_partition_stream(OnecatSmPartition part);
 OnecatStatus onecat_sm_partition_query(OnecatSmPartition part,
                                        OnecatSmPartitionInfo* out_info);
 
+// ---- Virtual Memory: fixed addresses, movable physical chunks (W29 drafter loan) ----
+// Driver VMM through cudaGetDriverEntryPoint (no libcuda link). Handles are opaque 64-bit values.
+// onecat_vmm_granularity returns ONECAT_ERR_UNSUPPORTED when the device has no VMM.
+OnecatStatus onecat_vmm_granularity(int32_t device_id, size_t* out_bytes);
+OnecatStatus onecat_vmm_reserve(int32_t device_id, size_t nbytes,
+                                void** out_va);
+void onecat_vmm_unreserve(void* va, size_t nbytes);
+OnecatStatus onecat_vmm_chunk_create(int32_t device_id, size_t nbytes,
+                                     uint64_t* out_handle);
+void onecat_vmm_chunk_release(uint64_t handle);
+// Maps `handle` at `va` and grants read/write to `device_id` only.
+OnecatStatus onecat_vmm_map(int32_t device_id, void* va, size_t nbytes,
+                            uint64_t handle);
+OnecatStatus onecat_vmm_unmap(void* va, size_t nbytes);
+
 // ---- Automated C <-> Rust ABI Layout Verification Table ----
 typedef struct OnecatAbiLayoutEntry {
   const char* struct_name;

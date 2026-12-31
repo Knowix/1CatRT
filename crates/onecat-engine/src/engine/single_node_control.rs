@@ -7,8 +7,9 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use onecat_models::StepInput;
 use onecat_models::blocks::{PoolingStrategy, pool_and_normalize};
+use onecat_models::deepseek_v41::spec_lookup_requested;
+use onecat_models::{GraphKvLimits, StepInput};
 use onecat_plan::SpecAccelPolicy;
 use tracing::{error, warn};
 
@@ -19,8 +20,8 @@ use super::lane_boot::{drain_any_lane_chunk, recreate_lane_runners_after_wake};
 use super::lane_worker::LaneWorkerPool;
 use super::types::{
     ControlCmd, EmbedReplyTx, LoopMetrics, RankInitReport, SchedulerRebuildConfig, SharedState,
-    SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, intersect_captured_spec_ks,
-    reject_incoming_fast, take_control_cmd,
+    SleepReport, SleepState, WakeReport, WorkerCmd, WorkerResult, agree_spec_solo,
+    intersect_captured_spec_ks, reject_incoming_fast, take_control_cmd,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,13 +331,14 @@ pub(super) fn apply_wake_reports(
     graph_buckets: &mut Vec<usize>,
     mtp_graph_buckets: &mut Vec<usize>,
     mtp_steps: &mut usize,
-    graph_max_kv_len: &mut i32,
-) {
+    graph_max_kv_len: &mut GraphKvLimits,
+) -> Result<()> {
     let Some(r0) = reports.first() else {
-        return;
+        return Ok(());
     };
-    *graph_buckets = r0.lazy_buckets.clone();
     let active_mtp = reports.iter().map(|r| r.mtp_steps).min().unwrap_or(0);
+    let spec_solo = agree_spec_solo(reports, active_mtp)?;
+    *graph_buckets = r0.lazy_buckets.clone();
     let active_mtp_mb = reports.iter().map(|r| r.mtp_max_batch).min().unwrap_or(0);
     *mtp_steps = active_mtp;
     *mtp_graph_buckets = if active_mtp > 0 {
@@ -344,11 +346,7 @@ pub(super) fn apply_wake_reports(
     } else {
         Vec::new()
     };
-    *graph_max_kv_len = reports
-        .iter()
-        .map(|r| r.graph_max_kv_len)
-        .min()
-        .unwrap_or(0);
+    *graph_max_kv_len = GraphKvLimits::min_over(reports.iter().map(|r| r.graph_max_kv_len));
     let kv_blocks = reports
         .iter()
         .map(|r| r.usable_kv_blocks)
@@ -376,7 +374,8 @@ pub(super) fn apply_wake_reports(
         .unwrap_or(0);
     let captured_spec_ks = intersect_captured_spec_ks(reports, active_mtp);
     let uses_ngram = r0.accel.as_ref().map_or(sched_cfg.uses_ngram_drafter, |a| {
-        a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active
+        (a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active)
+            || spec_lookup_requested(sched_cfg.model_family)
     });
     *scheduler = sched_cfg
         .build(
@@ -390,7 +389,12 @@ pub(super) fn apply_wake_reports(
             gdn_host_bps,
         )
         .with_ngram_prefix_seed(uses_ngram && active_mtp > 0)
-        .with_captured_spec_ks(captured_spec_ks);
+        .with_captured_spec_ks(captured_spec_ks)
+        .with_spec_solo(spec_solo)
+        .with_drafter_loan(super::drafter_loan::agree_from_reports(
+            reports, kv_blocks, false,
+        )?)?;
+    Ok(())
 }
 
 /// Runs real GPU last-layer hidden-state extraction for one batched `ControlCmd::Embed` using
@@ -451,6 +455,7 @@ pub(super) fn execute_embed_request(
                     max_q_len: chunk_len as i32,
                     max_kv_len: end as i32,
                     is_pure_decode: false,
+                    prompt_skip: Default::default(),
                     mtp_shifted_tokens: Vec::new(),
                     mtp_seq_slots: Vec::new(),
                     mtp_produces_output: Vec::new(),
@@ -551,7 +556,7 @@ pub(super) fn run_sleeping_iteration(
     graph_buckets: &mut Vec<usize>,
     mtp_graph_buckets: &mut Vec<usize>,
     mtp_steps: &mut usize,
-    graph_max_kv_len: &mut i32,
+    graph_max_kv_len: &mut GraphKvLimits,
     seq_generated: &mut HashMap<u64, usize>,
     metrics: &mut LoopMetrics,
     is_sleeping: &mut bool,
@@ -572,7 +577,7 @@ pub(super) fn run_sleeping_iteration(
                             let _ = reply_tx.send(res);
                             return true;
                         }
-                        apply_wake_reports(
+                        if let Err(e) = apply_wake_reports(
                             &reports,
                             sched_cfg,
                             scheduler,
@@ -580,7 +585,11 @@ pub(super) fn run_sleeping_iteration(
                             mtp_graph_buckets,
                             mtp_steps,
                             graph_max_kv_len,
-                        );
+                        ) {
+                            let res = execute_sleep_workers(worker_txs, worker_done_rxs);
+                            let _ = reply_tx.send(res.and_then(|_| Err(e)));
+                            return true;
+                        }
                         if let Some(pool) = lane_pool.as_mut() {
                             match recreate_lane_runners_after_wake(pool, worker_txs) {
                                 Ok(true) => {}

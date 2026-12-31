@@ -12,4 +12,5 @@ tracing.workspace = true
 onecat-ops.workspace = true
 onecat-plan.workspace = true
 onecat-weights.workspace = true
+onecat-exl3.workspace = true
 onecat-vision = { path = "../onecat-vision" }
