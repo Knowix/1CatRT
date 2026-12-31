@@ -16,8 +16,8 @@ pub use crate::gguf_dequant::{
     bf16_to_f16, bf16_to_f32, dequant_iq1_m_to_f16, dequant_iq2_s_to_f16, dequant_iq2_xs_to_f16,
     dequant_iq2_xxs_to_f16, dequant_iq3_s_to_f16, dequant_iq3_xxs_to_f16, dequant_iq4_nl_to_f16,
     dequant_iq4_xs_to_f16, dequant_q2_k_to_f16, dequant_q3_k_to_f16, dequant_q4_0_to_f16,
-    dequant_q4_k_to_f16, dequant_q5_k_to_f16, dequant_q6_k_to_f16, dequant_q8_0_to_f16,
-    dequant_to_f16, f16_to_f32, f32_to_f16,
+    dequant_q4_k_to_f16, dequant_q5_k_to_f16, dequant_q5_k_to_f32, dequant_q6_k_to_f16,
+    dequant_q8_0_to_f16, dequant_to_f16, f16_to_f32, f32_to_f16,
 };
 pub use crate::gguf_meta::{GgufMetadata, GgufValue};
 use crate::slice_io::{pread_col_slice, pread_row_slice};
@@ -53,7 +53,20 @@ impl GgufSource {
     /// all sibling shards `00001..=0000N`), or a directory containing a single `.gguf` file or
     /// complete multi-shard GGUF set.
     pub fn open(path: &Path) -> Result<Self> {
-        let shard_paths = resolve_gguf_paths(path)?;
+        Self::open_paths(resolve_gguf_paths(path)?)
+    }
+
+    /// Opens exactly one `.gguf` file without looking for sibling shards: one shard of a
+    /// split read on its own (e.g. a shard that holds only an Engram table, whose other
+    /// shards are not on disk). Metadata and tensors are that file's alone.
+    pub fn open_file(path: &Path) -> Result<Self> {
+        if !path.is_file() {
+            bail!("GGUF file '{}' not found", path.display());
+        }
+        Self::open_paths(vec![path.to_path_buf()])
+    }
+
+    fn open_paths(shard_paths: Vec<PathBuf>) -> Result<Self> {
         let mut files = Vec::with_capacity(shard_paths.len());
         let mut meta_map: HashMap<String, GgufValue> = HashMap::new();
         let mut entries: HashMap<String, GgufTensorEntry> = HashMap::new();
@@ -217,6 +230,13 @@ impl GgufSource {
 
     pub fn tensor_data_offset(&self) -> u64 {
         self.tensor_data_offset
+    }
+
+    /// The shard file holding `name` and the absolute byte offset of its data in that file.
+    pub fn tensor_file_offset(&self, name: &str) -> Option<(&Path, u64)> {
+        self.entries
+            .get(name)
+            .map(|e| (self.shard_paths[e.shard_idx].as_path(), e.file_offset))
     }
 
     /// Returns the primary (shard-0) GGUF file path.
