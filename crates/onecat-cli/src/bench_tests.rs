@@ -381,7 +381,16 @@ fn rsi_0048_and_0049_full_formatted_bench_report_preserves_verify_ci_parser() {
     let decode_line = format_decode_breakdown_line(&spec);
     assert!(decode_line.contains("spec_batch_rounds=16"));
     assert!(decode_line.contains("reg_steps=1 reg_delivered=1"));
-    assert!(decode_line.contains("active_batch_hist={spec:{1:16},reg:{1:1}}"));
+    assert!(decode_line.ends_with("active_batch_hist={spec:{1:16},reg:{1:1}}"));
+    spec.lookup = Some(onecat_engine::LookupCounters {
+        rounds: 2,
+        proposed: 14,
+        accepted: 7,
+        ..Default::default()
+    });
+    assert!(format_decode_breakdown_line(&spec).ends_with(
+        " prompt_lookup={rounds:2,draft_tokens:14,accepted:7,accept_rate:50.00%,cooldowns:0,declined:0}"
+    ));
 
     let gpu_samples = [SpecGpuTimingSample {
         draft_us: Some(1_100.0),

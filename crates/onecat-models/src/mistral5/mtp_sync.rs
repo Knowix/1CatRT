@@ -11,6 +11,7 @@ use onecat_ops::{
     OnecatStream, Session,
 };
 
+use crate::prompt_lookup::splice_device_rows;
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
     spec_graph_key,
@@ -245,6 +246,12 @@ impl Mistral5Rank {
             self.run_mtp_draft_steps(sess, comm, eff_b, k, base_max_kv, dst_stride, false, stream)?;
         }
         self.spec_timer.mark_after_draft(stream)?;
+        splice_device_rows(
+            round,
+            &self.mtp_ref()?.d_round_out,
+            Some(&self.step_io.d_token_ids),
+            stream,
+        )?;
 
         // Overlap non-greedy draft token D2H on `copy_stream` with the 7.5 ms Target Verify pass
         // so sampling starts immediately without a blocking `stream_sync` before rejection.

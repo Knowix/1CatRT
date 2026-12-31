@@ -925,6 +925,12 @@ impl ContinuousScheduler {
     }
 
     pub(super) fn next_decode(&mut self) -> Option<ScheduledWork> {
+        let work = self.pick_decode();
+        self.note_lookup_step(work.as_ref());
+        work
+    }
+
+    fn pick_decode(&mut self) -> Option<ScheduledWork> {
         let mut draft = Vec::new();
         let mut ordinary = Vec::new();
         for (idx, seq) in self.running.iter().enumerate() {
@@ -936,6 +942,10 @@ impl ContinuousScheduler {
             } else {
                 ordinary.push(idx);
             }
+        }
+        // #87 prompt lookup: one verify round of copied drafts, when that beats all of the steps below.
+        if let Some(round) = self.next_lookup(&draft, &ordinary) {
+            return Some(ScheduledWork::MtpRound(round));
         }
         // W27 solo drafting: two or more writers share one plain step; their draft state stays (spec_solo.rs).
         if let Some(rows) = self.solo_plain_rows(&draft, &ordinary) {
@@ -951,8 +961,9 @@ impl ContinuousScheduler {
                 .map(ScheduledWork::Standard);
         }
         if let Some(k) = self.draft_width(&draft)
-            && let Some(round) = self.build_mtp_round(&draft, k)
+            && let Some(mut round) = self.build_mtp_round(&draft, k)
         {
+            self.override_drafts(&draft, &mut round);
             tracing::debug!(
                 target: "onecat_engine::spec_round",
                 seq_ids = ?round.seq_ids,

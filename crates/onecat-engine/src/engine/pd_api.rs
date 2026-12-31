@@ -363,4 +363,4 @@ impl OnecatEngine {
 
 #[cfg(test)]
 #[path = "spec_solo_wiring_tests.rs"]
-mod spec_solo_wiring_tests;
+pub(super) mod spec_solo_wiring_tests;

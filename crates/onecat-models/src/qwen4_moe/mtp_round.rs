@@ -7,6 +7,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::spec as ops_spec;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 
+use crate::prompt_lookup::splice_device_rows;
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, spec_graph_key,
 };
@@ -460,6 +461,12 @@ impl Qwen4MoeRank {
             )?;
         }
         self.spec_timer.mark_after_draft(stream)?;
+        splice_device_rows(
+            round,
+            &self.mtp_ref()?.d_round_out,
+            Some(&self.step_io.d_token_ids),
+            stream,
+        )?;
 
         if let Some(ref v_rope) = verify_rope_pos {
             self.d_rope_positions.copy_from_host_slice(v_rope, stream)?;
