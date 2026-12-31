@@ -325,6 +325,23 @@ pub(super) fn dispatch_specialized_family(
         };
         return Ok(Some(pack_deepseek_v41_dspark(cfg_dir, out_dir, &ds_opts)?));
     }
+    if (arch.contains("deepseek") || mt.contains("deepseek"))
+        && crate::pack_dsv41_exl3::is_exl3_checkpoint(&root)
+    {
+        // EXL3 checkpoint: pack the raw tensors only; linears are read from the checkpoint at
+        // load time (`ONECAT_EXL3_DIR`).
+        let v41_opts = Dsv41PackOptions {
+            tp_size: opts.tp_size,
+            pp_size: opts.pp_size,
+            pp_stage: opts.pp_stage,
+            layer_split: opts.layer_split.clone(),
+            dedup_replicated: opts.dedup_replicated,
+            ..Dsv41PackOptions::default()
+        };
+        return Ok(Some(
+            crate::pack_dsv41_exl3::pack_deepseek_v41_exl3_aux_stage(cfg_dir, out_dir, &v41_opts)?,
+        ));
+    }
     if arch.contains("deepseek") || mt.contains("deepseek") {
         let v41_opts = Dsv41PackOptions {
             tp_size: opts.tp_size,
