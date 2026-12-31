@@ -587,3 +587,55 @@ fn paged_kv_pool_and_hybrid_cache_unit_eviction_reclaims_exclusive_kv_and_offloa
     pool.register_sequence(3, &p3, true).unwrap();
     pool.free_sequence(3);
 }
+
+#[test]
+fn touch_chain_keeps_the_restore_points_of_a_waiting_chat() {
+    // W29 `ONECAT_PREFIX_PROTECT_WAITING`: a waiting chat's points (blocks 1 and 3 of its chain, the last one
+    // included) become the most recently used; another chat's point is the one a new point evicts.
+    let mut cache = HybridPrefixCache::new_gdn(16, 3);
+    let chain = [0xA1u64, 0xA2, 0xA3];
+    for (hash, tokens) in [(0xA1u64, 16usize), (0xA3, 48), (0xB1, 16)] {
+        let slot = cache.alloc_checkpoint_slot().unwrap();
+        assert!(
+            cache
+                .insert_checkpoint(hash, tokens, HybridStateKind::GdnSlot(slot))
+                .is_empty()
+        );
+    }
+    assert_eq!(cache.touch_chain(&chain, 16), 2);
+    // A chain cut short at block 2 marks the first point only; an empty chain marks nothing.
+    assert_eq!(cache.touch_chain(&chain[..2], 16), 1);
+    assert_eq!(cache.touch_chain(&[], 16), 0);
+    let slot = cache.alloc_checkpoint_slot().unwrap();
+    assert!(cache.contains(0xA1) && cache.contains(0xA3) && !cache.contains(0xB1));
+    assert!(
+        cache
+            .insert_checkpoint(0xC1, 16, HybridStateKind::GdnSlot(slot))
+            .is_empty()
+    );
+}
+
+#[test]
+fn touch_chain_loses_the_deepest_restore_point_last() {
+    // CP-84 F-1: under the LRU policy the points of one marked chain differ only in their tick. They must go
+    // shallowest first, in every fresh cache (each has its own hash-map order).
+    let chain = [0xA1u64, 0xA2, 0xA3];
+    for _ in 0..64 {
+        let mut cache = HybridPrefixCache::new_gdn(16, 3);
+        cache.set_eviction_policy(RadixEvictionPolicy::Lru);
+        for (blk, &hash) in chain.iter().enumerate() {
+            let slot = cache.alloc_checkpoint_slot().unwrap();
+            let kind = HybridStateKind::GdnSlot(slot);
+            assert!(
+                cache
+                    .insert_checkpoint(hash, (blk + 1) * 16, kind)
+                    .is_empty()
+            );
+        }
+        assert_eq!(cache.touch_chain(&chain, 16), 3);
+        cache.alloc_checkpoint_slot().unwrap();
+        assert!(!cache.contains(0xA1) && cache.contains(0xA2) && cache.contains(0xA3));
+        cache.alloc_checkpoint_slot().unwrap();
+        assert!(!cache.contains(0xA2) && cache.contains(0xA3));
+    }
+}
