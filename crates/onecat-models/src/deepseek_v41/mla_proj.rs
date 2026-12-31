@@ -307,6 +307,11 @@ impl DeepseekV41Rank {
                         k,
                     }
                 }
+                LinearWeight::Int8Qpn8 { block_rows, .. } => {
+                    // Bound weights are validated at init (`block_rows == o_lora_rank` when grouped).
+                    debug_assert_eq!(block_rows, g_out);
+                    wo_a.int8_qpn8_row_block(g).unwrap_or(*wo_a)
+                }
                 LinearWeight::Nvfp4 { .. }
                 | LinearWeight::Wna16 { .. }
                 | LinearWeight::GgufNative { .. } => *wo_a,

@@ -17,6 +17,7 @@ use crate::blocks::{
     resolve_max_batch,
 };
 
+use super::dense_fmt::{DSV41_WO_A_GROUP_ROWS, DenseStore, Dsv41DenseFormat};
 use super::engram_host::{EngramDmaRing, load_shared_engram_host};
 use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
@@ -26,6 +27,7 @@ use super::types::{
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
+use onecat_weights::official_dense::{Dsv41DenseSource, OfficialDenseSource};
 
 impl DeepseekV41Rank {
     pub fn new(
@@ -96,16 +98,58 @@ impl DeepseekV41Rank {
             );
         }
 
+        // Dense projection store: empty for the official FP8 `.1cw` (everything resolves from the arena).
+        // EXL3 checkpoints (`ONECAT_EXL3_DIR`): the EXL3 loader dequantises every dense linear of this rank to
+        // FP16 and hands it to `DenseStore::insert_fp16` here, BEFORE the routed experts are loaded (VRAM peak);
+        // the store converts it to `ONECAT_DSV41_DENSE_FORMAT` (fp16 | fp8 (default) | int8).
+        // Option X (`ONECAT_DSV41_DENSE_SOURCE=official`, `ONECAT_DSV41_OFFICIAL_DENSE_DIR`): the official FP8
+        // dense tensors of this rank are inserted first, unchanged; the EXL3 loader then skips every prefix
+        // already in the store (`DenseStore::contains`).
+        let dense_format = Dsv41DenseFormat::from_env()?;
+        let mut dense_store = DenseStore::new(dense_format, DSV41_WO_A_GROUP_ROWS);
+        if let Dsv41DenseSource::Official(dir) = Dsv41DenseSource::from_env()? {
+            if arena.has(&format!("layers.{start_layer}.attn.wq_a.weight")) {
+                bail!(
+                    "ONECAT_DSV41_DENSE_SOURCE=official: the arena already holds the official dense \
+                     tensors (official `.1cw`); option X is for EXL3 checkpoints"
+                );
+            }
+            let src = OfficialDenseSource::open(&dir)?;
+            let load_stream = sess.compute_stream();
+            let tp_rank = rank % tp_size;
+            let mut n = 0;
+            for l in start_layer..end_layer {
+                n += dense_store.load_official_layer(
+                    sess,
+                    &src,
+                    l,
+                    tp_size,
+                    tp_rank,
+                    load_stream,
+                )?;
+            }
+            info!(
+                rank,
+                tp_rank,
+                tp_size,
+                tensors = n,
+                dir = %dir.display(),
+                "DeepSeek-V4.1 option X: official dense tensors loaded"
+            );
+        }
+        dense_store.finish(rank);
+        let dense = &dense_store;
+
         // Derive runtime dimensions directly from loaded arena weights.
         let first_lp = format!("layers.{start_layer}");
-        let wq_a_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.attn.wq_a"))?;
-        let wq_b_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.attn.wq_b"))?;
-        let wkv_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.attn.wkv"))?;
-        let wo_a_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.attn.wo_a"))?;
+        let wq_a_0 = dense.resolve(&arena, &format!("{first_lp}.attn.wq_a"))?;
+        let wq_b_0 = dense.resolve(&arena, &format!("{first_lp}.attn.wq_b"))?;
+        let wkv_0 = dense.resolve(&arena, &format!("{first_lp}.attn.wkv"))?;
+        let wo_a_0 = dense.resolve(&arena, &format!("{first_lp}.attn.wo_a"))?;
         let hc_fn_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.hc_attn_fn"))?;
         let gate_0 = LinearWeight::resolve(&arena, &format!("{first_lp}.ffn.gate"))?;
         let sh_down_0 =
-            LinearWeight::resolve(&arena, &format!("{first_lp}.ffn.shared_experts.down_proj"))?;
+            dense.resolve(&arena, &format!("{first_lp}.ffn.shared_experts.down_proj"))?;
         let (w13_meta_0, _) = arena.get(&format!("{first_lp}.ffn.experts.w13.weight"))?;
 
         let hidden_size = wq_a_0.in_features();
@@ -123,6 +167,15 @@ impl DeepseekV41Rank {
             1
         };
         let o_lora_rank = (wo_a_out_dim / local_o_groups).max(1);
+        if let LinearWeight::Int8Qpn8 { block_rows, n, .. } = wo_a_0
+            && local_o_groups > 1
+            && block_rows != o_lora_rank
+        {
+            bail!(
+                "DeepseekV41Rank: INT8-QPN8 wo_a has scale blocks of {block_rows} rows (n={n}); grouped \
+                 wo_a needs one block per group of o_lora_rank={o_lora_rank} rows"
+            );
+        }
 
         let num_experts = gate_0.out_features();
         let top_k = if model_cfg.num_experts_per_tok > 0 {
@@ -230,6 +283,7 @@ impl DeepseekV41Rank {
         } = bind_stage_layers(
             sess,
             &arena,
+            dense,
             &model_cfg.sources.model_dir,
             start_layer,
             end_layer,
@@ -665,6 +719,7 @@ impl DeepseekV41Rank {
 
         Ok(Self {
             _arena: arena,
+            _dense_store: dense_store,
             rank,
             tp_size,
             dcp_size,
