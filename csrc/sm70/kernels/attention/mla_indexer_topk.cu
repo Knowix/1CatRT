@@ -1041,8 +1041,11 @@ OnecatStatus onecat_attn_mla_index_topk_local(
   const bool mcta_vec_ok =
       ((reinterpret_cast<uintptr_t>(desc->scores_fp16) & 15u) == 0u) &&
       ((desc->score_stride & 7) == 0);
-  if (!mode_b && desc->elem_group_size == 1 && desc->num_rows <= kMctaMaxRows &&
-      desc->score_stride > 4096 && mcta_vec_ok) {
+  // Multi-CTA path: above-pivot slots come from idx_warp_alloc (global atomicAdd on meta[5]), so the pair order is
+  // run-dependent. ONECAT_MLA_TOPK_FLAG_DETERMINISTIC keeps the single-CTA kernels.
+  const bool deterministic = (desc->flags & ONECAT_MLA_TOPK_FLAG_DETERMINISTIC) != 0;
+  if (!deterministic && !mode_b && desc->elem_group_size == 1 &&
+      desc->num_rows <= kMctaMaxRows && desc->score_stride > 4096 && mcta_vec_ok) {
     uint32_t* part_hist = nullptr;
     uint32_t* meta = nullptr;
     onecat::detail::unwrap_mla_topk_mcta_scratch(stream, &part_hist, &meta);
