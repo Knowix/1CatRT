@@ -8,8 +8,8 @@ use onecat_engine::request::TokenMaskProvider;
 
 use crate::grammar_tok::{active_structured_prefix, unpack_bitmask_u32};
 use crate::parsers::{
-    ParserFamily, find_gemma4_close_tag, find_hermes_close_tag, find_json_close_tag,
-    has_mistral_closed_call,
+    DSML_V32_IMPLICIT_TOOL_OPENS, DSML_V41_IMPLICIT_TOOL_OPENS, ParserFamily,
+    find_gemma4_close_tag, find_hermes_close_tag, find_json_close_tag, has_mistral_closed_call,
 };
 
 /// Lightweight, lock-free `TokenMaskProvider` enforcing `parallel_tool_calls: false` under
@@ -67,6 +67,16 @@ impl SingleToolStopMask {
                     .find("<tool_call>")
                     .is_some_and(|p| has_closed_hermes_tool_call(&prefix[p..]))
             }
+            ParserFamily::DeepSeekV41 => DSML_V41_IMPLICIT_TOOL_OPENS
+                .iter()
+                .filter_map(|tag| prefix.find(tag))
+                .min()
+                .is_some_and(|p| family_has_closed_tool_call(self.family, &prefix[p..])),
+            ParserFamily::DeepSeekV32 => DSML_V32_IMPLICIT_TOOL_OPENS
+                .iter()
+                .filter_map(|tag| prefix.find(tag))
+                .min()
+                .is_some_and(|p| family_has_closed_tool_call(self.family, &prefix[p..])),
             ParserFamily::Gemma4 => prefix
                 .find("<|tool_call>")
                 .is_some_and(|p| has_gemma4_close(&prefix[p + "<|tool_call>".len()..])),
@@ -284,5 +294,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(unpack_bitmask_u32(&m5_bits, sz), vec![0, 0, 0, 0, 1, 0]);
+    }
+
+    fn assert_stops_only_when_closed(family: ParserFamily, open: &str, closed: &str) {
+        let sz = 6;
+        let vocab = Arc::new(vec!["x".to_string(); sz]);
+        let mask = SingleToolStopMask::new(family, vec![4], vocab, true);
+        assert!(mask.allowed_token_bitmask(open, sz).is_none(), "{open}");
+        let bits = mask.allowed_token_bitmask(closed, sz).expect(closed);
+        assert_eq!(unpack_bitmask_u32(&bits, sz), vec![0, 0, 0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn single_tool_stop_mask_dsml_block_without_think_close() {
+        assert_stops_only_when_closed(
+            ParserFamily::DeepSeekV41,
+            "Plan.\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">",
+            concat!(
+                "Plan.\n<｜DSML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke></｜DSML｜ calls>",
+            ),
+        );
+        assert_stops_only_when_closed(
+            ParserFamily::DeepSeekV32,
+            "Plan.\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\">",
+            "Plan.\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\"></｜DSML｜invoke>",
+        );
+    }
+
+    #[test]
+    fn single_tool_stop_mask_bare_dsml_invoke_without_think_close() {
+        assert_stops_only_when_closed(
+            ParserFamily::DeepSeekV41,
+            "Plan.\n<｜DSML｜ invoke name=\"bash\">",
+            "Plan.\n<｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke>",
+        );
+        assert_stops_only_when_closed(
+            ParserFamily::DeepSeekV32,
+            "Plan.\n<｜DSML｜invoke name=\"bash\">",
+            "Plan.\n<｜DSML｜invoke name=\"bash\"></｜DSML｜invoke>",
+        );
+    }
+
+    #[test]
+    fn single_tool_stop_mask_paired_thinking_drift() {
+        assert_stops_only_when_closed(
+            ParserFamily::DeepSeekV41,
+            "<thinking>\nPlan.\n</thinking>\n<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\">",
+            concat!(
+                "<thinking>\nPlan.\n</thinking>\n",
+                "<｜DSML｜ calls><｜DSML｜ invoke name=\"bash\"></｜DSML｜ invoke></｜DSML｜ calls>",
+            ),
+        );
     }
 }

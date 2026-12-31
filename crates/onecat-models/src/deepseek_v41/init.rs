@@ -22,7 +22,7 @@ use super::types::{
     DSPARK_BLOCK_SIZE, DSPARK_MAX_DRAFT_BATCH, DSPARK_VERIFY_K, DSV41_CAND_TOPK_BLOCKS,
     DSV41_DCP_CHUNK_ROWS, DSV41_ENGRAM_HEADS, DSV41_ENGRAM_ROW_BYTES, DSV41_INDEX_TOPK,
     DSV41_PREFIX_SNAPSHOT_SLOTS_MAX, DSV41_WIN_RING_LEN, PP_ASYNC_MAX_TOKENS, PipelineStageConfig,
-    dsv41_engram_channel, resolve_dsv41_prefix_snapshot_slots,
+    dsv41_engram_channel, ensure_tp4_head_group, resolve_dsv41_prefix_snapshot_slots,
 };
 use super::weights::{BoundStageLayers, StageKvTopology, bind_stage_layers, prepack_stage_weights};
 use super::{DeepseekV41Rank, EngramChannel};
@@ -113,6 +113,7 @@ impl DeepseekV41Rank {
         let kv_lora_rank = wkv_0.out_features();
         let head_dim = kv_lora_rank; // 512
         let local_q_heads = (wq_b_0.out_features() / head_dim).max(1);
+        ensure_tp4_head_group(local_q_heads, tp_size)?;
         let hc_count = (hc_fn_0.in_features() / hidden_size).max(1);
         let wo_a_in_dim = wo_a_0.in_features();
         let wo_a_out_dim = wo_a_0.out_features();

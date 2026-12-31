@@ -137,6 +137,13 @@ onecat serve \
 
 > 多机 InfiniBand 通信通过 `libnccl.so.2` 延迟动态加载（`dlopen`），仅多机 PP 部署需要在宿主机安装 NCCL 运行时。
 
+#### 单机多 stage（同一主机上的 PP，测试/验证用）
+
+- DeepSeek-V4.1 的 MLA 注意力核（`onecat_attn_mla_dcp_int8` 及其 P2P / DSpark 变体）每个 rank 只处理 16 个 query head，因此 64 头模型**只能以 TP4 运行**（`tp=2` 时初始化即报错）。PP 必须是 `PP×TP4`，4 卡单机上无法组成真正的 `PP2×TP2`。
+- 同一主机上可以让多个 stage 进程共享 GPU 做功能验证（例如 `PP2×TP4` 两个进程都用 4 张卡，各自 `--gpu-memory-util 0.42`；stage 1 用 `--devices 2,3,0,1` 让 rank0→rank0 的交接走跨交换芯片路径）。
+- `--pp-master 127.0.0.1:<port>`（或 `localhost` / `[::1]`）时，Stage 0 的 PP/PD 旁路 TCP 监听只绑定回环地址；其他地址仍绑定 `0.0.0.0`（多机行为不变）。
+- stage 间交接仍走 NCCL send/recv（`libnccl.so.2` 需在 `LD_LIBRARY_PATH` 中）。单机建议 `NCCL_SOCKET_IFNAME=lo NCCL_IB_DISABLE=1`；GPU 之间若为 PHB 路径（跨 CPU 根复合体），NCCL 默认走 `SHM`（经主机内存），`NCCL_P2P_LEVEL=PHB` 可改为直接 P2P。实测（4×V100 PCIe，两颗 PCIe 交换芯片）：decode 的 1–4 token 交接两者相差 <10 µs，16 token 以上 SHM 更快（8 MiB：SHM 3.18 GB/s，P2P 1.77 GB/s），所以 prefill 较多时保持默认 SHM 即可。
+
 ---
 
 ## 四、多实例前缀感知负载均衡（`onecat router`）

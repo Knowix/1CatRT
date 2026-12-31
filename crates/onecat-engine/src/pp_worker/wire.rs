@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -78,20 +78,40 @@ pub(super) fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
     Ok((tag, buf))
 }
 
-pub(super) fn parse_master_port(master: Option<&str>) -> Result<u16> {
-    match master {
-        None => Ok(29500),
-        Some(s) => {
-            if let Some((_, port_str)) = s.rsplit_once(':') {
-                let port: u16 = port_str
-                    .parse()
-                    .with_context(|| format!("invalid port in --pp-master '{s}'"))?;
-                Ok(port)
-            } else {
-                Ok(29500)
-            }
-        }
+/// Splits `--pp-master` into host and port; the port is absent for `127.0.0.1` or `[::1]`.
+fn split_master(master: &str) -> (&str, Option<&str>) {
+    match master.rsplit_once(':') {
+        Some((host, port)) if !master.ends_with(']') => (host, Some(port)),
+        _ => (master, None),
     }
+}
+
+pub(super) fn parse_master_port(master: Option<&str>) -> Result<u16> {
+    match master.and_then(|s| split_master(s).1.map(|port| (s, port))) {
+        None => Ok(29500),
+        Some((s, port)) => port
+            .parse()
+            .with_context(|| format!("invalid port in --pp-master '{s}'")),
+    }
+}
+
+/// Address Stage 0 binds its PP and PD sideband listeners on. A loopback `--pp-master` host
+/// (single-host PP, e.g. `127.0.0.1:29500`) binds that same loopback address, so the TCP
+/// rendezvous and step stream are not exposed on other interfaces. Any other host binds
+/// `0.0.0.0` (multi-node).
+pub(super) fn master_bind_addr(master: Option<&str>, port: u16) -> SocketAddr {
+    let host = master.map_or("", |m| split_master(m).0);
+    let ip = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse()
+            .ok()
+            .filter(IpAddr::is_loopback)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    };
+    SocketAddr::new(ip, port)
 }
 
 pub(super) fn connect_with_retry(addr_str: &str, timeout: Duration) -> Result<TcpStream> {
@@ -312,6 +332,28 @@ mod tests {
             mrope_positions: None,
             rope_pos_deltas: Vec::new(),
         }
+    }
+
+    #[test]
+    fn master_bind_addr_is_loopback_only_for_loopback_masters() {
+        for (master, port, bind) in [
+            (Some("127.0.0.1:29600"), 29600, "127.0.0.1:29600"),
+            (Some("127.0.0.1"), 29500, "127.0.0.1:29500"),
+            (Some("127.0.0.5:29600"), 29600, "127.0.0.5:29600"),
+            (Some("localhost:29600"), 29600, "127.0.0.1:29600"),
+            (Some("LOCALHOST"), 29500, "127.0.0.1:29500"),
+            (Some("[::1]:29600"), 29600, "[::1]:29600"),
+            (Some("[::1]"), 29500, "[::1]:29500"),
+            (Some("10.0.0.5:29600"), 29600, "0.0.0.0:29600"),
+            (Some("[fd00::5]:29600"), 29600, "0.0.0.0:29600"),
+            (Some("node0:29600"), 29600, "0.0.0.0:29600"),
+            (Some("node0"), 29500, "0.0.0.0:29500"),
+            (None, 29500, "0.0.0.0:29500"),
+        ] {
+            assert_eq!(parse_master_port(master).unwrap(), port, "{master:?}");
+            assert_eq!(master_bind_addr(master, port).to_string(), bind);
+        }
+        assert!(parse_master_port(Some("127.0.0.1:x")).is_err());
     }
 
     #[test]

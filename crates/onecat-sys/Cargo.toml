@@ -7,3 +7,7 @@ license.workspace = true
 [dependencies]
 thiserror.workspace = true
 libc.workspace = true
+
+[features]
+# Test-only constructors; enabled through dev-dependencies, never in a release build.
+test-support = []
