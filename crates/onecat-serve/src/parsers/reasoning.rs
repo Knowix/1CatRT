@@ -3,6 +3,8 @@
 
 const THINK_START: &str = "<think>";
 const THINK_END: &str = "</think>";
+const THINKING_START: &str = "<thinking>";
+const THINKING_END: &str = "</thinking>";
 const TOOL_CALL_START: &str = "<tool_call>";
 
 const INKLING_MODEL_THINK_START: &str = "<|message_model|><|content_thinking|>";
@@ -55,6 +57,7 @@ enum State {
     Inside {
         at_think_start: bool,
         implicit: bool,
+        allow_thinking_end: bool,
     },
     After {
         strip_newlines: u8,
@@ -97,6 +100,7 @@ pub struct ReasoningStreamParser {
     held_close: String,
     strip_leading_close: bool,
     leading_close_tag: &'static str,
+    extra_tool_end_tags: &'static [&'static str],
 }
 
 impl ReasoningStreamParser {
@@ -117,6 +121,7 @@ impl ReasoningStreamParser {
             _ if implicit_thinking => State::Inside {
                 at_think_start: true,
                 implicit: true,
+                allow_thinking_end: false,
             },
             _ => State::Before { at_start: true },
         };
@@ -127,7 +132,16 @@ impl ReasoningStreamParser {
             held_close: String::new(),
             strip_leading_close: false,
             leading_close_tag: THINK_END,
+            extra_tool_end_tags: &[],
         }
+    }
+
+    /// Registers protocol-unique tool-call opening markers (e.g. DeepSeek DSML `<｜DSML｜ calls>`)
+    /// that implicitly close an active reasoning block and stay preserved for the downstream
+    /// tool-call parser when the model omits `</think>`.
+    pub(crate) fn with_extra_tool_end_tags(mut self, tags: &'static [&'static str]) -> Self {
+        self.extra_tool_end_tags = tags;
+        self
     }
 
     /// Creates a pass-through parser for `enable_thinking=false` on `<think>`-family models
@@ -151,6 +165,7 @@ impl ReasoningStreamParser {
             held_close: String::new(),
             strip_leading_close: true,
             leading_close_tag: tag,
+            extra_tool_end_tags: &[],
         }
     }
 
@@ -186,8 +201,9 @@ impl ReasoningStreamParser {
                 State::Inside {
                     at_think_start,
                     implicit,
+                    allow_thinking_end,
                 } => {
-                    if !self.step_in_think(at_think_start, implicit, &mut out) {
+                    if !self.step_in_think(at_think_start, implicit, allow_thinking_end, &mut out) {
                         break;
                     }
                 }
@@ -242,12 +258,24 @@ impl ReasoningStreamParser {
         }
     }
 
-    fn end_tags(&self, implicit: bool) -> &'static [&'static str] {
+    fn end_tags(&self, implicit: bool, allow_thinking_end: bool) -> &'static [&'static str] {
         match self.style {
             ReasoningStyle::ThinkTag {
                 allow_implicit_tool_end: true,
-            } if implicit => &[THINK_END, TOOL_CALL_START],
-            ReasoningStyle::ThinkTag { .. } => &[THINK_END],
+            } if implicit => {
+                if allow_thinking_end {
+                    &[THINK_END, THINKING_END, TOOL_CALL_START]
+                } else {
+                    &[THINK_END, TOOL_CALL_START]
+                }
+            }
+            ReasoningStyle::ThinkTag { .. } => {
+                if allow_thinking_end {
+                    &[THINK_END, THINKING_END]
+                } else {
+                    &[THINK_END]
+                }
+            }
             ReasoningStyle::MistralThink if implicit => &[MISTRAL_THINK_END, MISTRAL_TOOL_START],
             ReasoningStyle::MistralThink => &[MISTRAL_THINK_END],
             ReasoningStyle::Inkling => &[INKLING_TEXT_START, INKLING_END_MSG, INKLING_TOOL_START],
@@ -287,6 +315,7 @@ impl ReasoningStreamParser {
                     self.state = State::Inside {
                         at_think_start: false,
                         implicit: false,
+                        allow_thinking_end: false,
                     };
                     return !self.buf.is_empty();
                 }
@@ -335,6 +364,7 @@ impl ReasoningStreamParser {
             self.state = State::Inside {
                 at_think_start: false,
                 implicit: false,
+                allow_thinking_end: false,
             };
             return !self.buf.is_empty();
         }
@@ -376,63 +406,92 @@ impl ReasoningStreamParser {
         &mut self,
         at_think_start: bool,
         implicit: bool,
+        allow_thinking_end: bool,
         out: &mut Vec<ReasoningDelta>,
     ) -> bool {
-        // Guard against models duplicating `<think>` / `[THINK]` right at the start of implicit thinking.
+        // Guard against models duplicating `<think>` / `[THINK]` or drifting to paired
+        // `<thinking>...</thinking>` right at the start of implicit thinking.
         if at_think_start {
-            if matches!(
-                self.style,
-                ReasoningStyle::ThinkTag { .. } | ReasoningStyle::MistralThink
-            ) {
-                let open_tag = if self.style == ReasoningStyle::MistralThink {
-                    MISTRAL_THINK_START
-                } else {
-                    THINK_START
-                };
+            if matches!(self.style, ReasoningStyle::ThinkTag { .. }) {
                 let trimmed_len = self.buf.len() - self.buf.trim_start().len();
                 let rest = &self.buf[trimmed_len..];
                 if rest.is_empty() {
                     return false;
                 }
-                if rest.starts_with(open_tag) {
-                    self.buf.drain(..trimmed_len + open_tag.len());
+                if rest.starts_with(THINK_START) {
+                    self.buf.drain(..trimmed_len + THINK_START.len());
                     self.state = State::Inside {
                         at_think_start: false,
                         implicit: false,
+                        allow_thinking_end: false,
                     };
                     return !self.buf.is_empty();
                 }
-                if open_tag.starts_with(rest) {
+                if implicit && rest.starts_with(THINKING_START) {
+                    self.buf.drain(..trimmed_len + THINKING_START.len());
+                    self.state = State::Inside {
+                        at_think_start: false,
+                        implicit: true,
+                        allow_thinking_end: true,
+                    };
+                    return !self.buf.is_empty();
+                }
+                if THINK_START.starts_with(rest) || (implicit && THINKING_START.starts_with(rest)) {
+                    return false;
+                }
+            } else if self.style == ReasoningStyle::MistralThink {
+                let trimmed_len = self.buf.len() - self.buf.trim_start().len();
+                let rest = &self.buf[trimmed_len..];
+                if rest.is_empty() {
+                    return false;
+                }
+                if rest.starts_with(MISTRAL_THINK_START) {
+                    self.buf.drain(..trimmed_len + MISTRAL_THINK_START.len());
+                    self.state = State::Inside {
+                        at_think_start: false,
+                        implicit: false,
+                        allow_thinking_end: false,
+                    };
+                    return !self.buf.is_empty();
+                }
+                if MISTRAL_THINK_START.starts_with(rest) {
                     return false;
                 }
             }
             self.state = State::Inside {
                 at_think_start: false,
                 implicit,
+                allow_thinking_end,
             };
         }
 
-        let end_tags = self.end_tags(implicit);
+        let end_tags = self.end_tags(implicit, allow_thinking_end);
         let earliest = end_tags
             .iter()
+            .chain(self.extra_tool_end_tags.iter())
             .filter_map(|&tag| self.buf.find(tag).map(|pos| (pos, tag)))
-            .min_by_key(|(pos, _)| *pos);
+            .min_by_key(|(pos, tag)| (*pos, std::cmp::Reverse(tag.len())));
 
         if let Some((pos, tag)) = earliest {
             if pos > 0 {
                 out.push(ReasoningDelta::Reasoning(self.buf[..pos].to_string()));
             }
-            // Implicit end tags (like `<tool_call>` or Inkling/Gemma4/Mistral tool start) are preserved for the tool parser.
+            // Implicit end tags (like `<tool_call>` or DeepSeek/Inkling/Gemma4/Mistral tool start)
+            // are preserved for the downstream tool parser.
             let preserve_tag = tag == TOOL_CALL_START
                 || tag == INKLING_TOOL_START
                 || tag == GEMMA4_TOOL_START
-                || tag == MISTRAL_TOOL_START;
+                || tag == MISTRAL_TOOL_START
+                || self.extra_tool_end_tags.contains(&tag);
             if preserve_tag {
                 self.buf.drain(..pos);
                 self.state = State::After { strip_newlines: 0 };
             } else {
                 self.buf.drain(..pos + tag.len());
-                let strip_nl = if matches!(tag, THINK_END | GEMMA4_THINK_END | MISTRAL_THINK_END) {
+                let strip_nl = if matches!(
+                    tag,
+                    THINK_END | THINKING_END | GEMMA4_THINK_END | MISTRAL_THINK_END
+                ) {
                     2
                 } else {
                     0
@@ -444,7 +503,8 @@ impl ReasoningStreamParser {
             return !self.buf.is_empty();
         }
 
-        let keep = max_partial_tag_overlap(&self.buf, end_tags);
+        let keep = max_partial_tag_overlap(&self.buf, end_tags)
+            .max(max_partial_tag_overlap(&self.buf, self.extra_tool_end_tags));
         let emit_len = self.buf.len() - keep;
         if emit_len > 0 {
             out.push(ReasoningDelta::Reasoning(self.buf[..emit_len].to_string()));
