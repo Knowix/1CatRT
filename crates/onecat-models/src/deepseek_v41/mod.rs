@@ -14,24 +14,44 @@
 //   - Rank-0 IB NCCL PP4 boundary transfer + local NVLink P2P broadcast (supports both 8,12,12,8
 //     KV-boundary-aligned and 10,10,10,10 packs) and per-stage CUDA Graph decode/verify capture.
 
+pub mod dense_fmt;
+mod diag_capture;
 mod dspark;
 mod dspark_load;
+mod embed_vp;
 mod engram;
+mod engram_dump;
 mod engram_host;
 mod engram_io;
 mod engram_peer;
+mod exl3_dense;
 mod forward;
 mod init;
 mod mla;
 mod mla_dcp;
 mod mla_proj;
 mod moe;
+mod moe_dump;
+mod moe_exl3;
 mod pd_kv;
 mod pp_io;
 mod types;
 mod verify;
+mod vram_trace;
 mod weights;
 
+#[cfg(test)]
+mod dense_gpu_check;
+#[cfg(test)]
+mod dense_official_gpu_check;
+#[cfg(test)]
+mod engram_tests;
+#[cfg(test)]
+mod engram_v9c_check;
+#[cfg(test)]
+mod engram_wkv_tests;
+#[cfg(test)]
+mod exl3_gpu_check;
 #[cfg(test)]
 mod tests;
 
@@ -64,7 +84,11 @@ struct EngramChannel {
 }
 
 pub struct DeepseekV41Rank {
+    /// First field: dropped first, so its end-of-run VRAM sample sees every buffer still alive.
+    vram_rt: vram_trace::VramRuntime,
     _arena: WeightArena,
+    /// Converted dense projections of non-FP8 checkpoints (kept alive; empty on the official path).
+    _dense_store: dense_fmt::DenseStore,
     rank: usize,
     tp_size: usize,
     dcp_size: usize,
@@ -122,6 +146,9 @@ pub struct DeepseekV41Rank {
 
     // Stage boundary weights & shared runtime blocks
     embed_tokens: DevicePtr,
+    /// Vocab-parallel embedding (pack has `embed_tokens.vp.weight`); `embed_tokens` then points at
+    /// the local table so `is_first_stage` still holds.
+    embed_vp: Option<embed_vp::EmbedVocabParallel>,
     final_norm: DevicePtr,
     lm_head: UnifiedLmHead,
     step_io: StepDeviceStaging,
@@ -178,6 +205,8 @@ pub struct DeepseekV41Rank {
     d_idx_blk_max: DeviceBuffer, // [idx_score_chunk_rows, idx_score_stride / 8] FP16
     d_idx_owned_lb: DeviceBuffer, // [max_batch, max_blocks_per_seq_cap] INT32
     d_idx_owned_counts: DeviceBuffer, // [max_batch] INT32
+    idx_topk_flags: i32, // OnecatMlaTopkLocalDesc::flags (ONECAT_DSV41_DETERMINISTIC_TOPK=1 -> DETERMINISTIC)
+    hostgap: bool, // ONECAT_DSV41_HOSTGAP=1: Engram fetch hidden behind GPU work (same rows, same stream order)
     d_idx_pairs_local: DeviceBuffer, // [idx_score_chunk_rows, 2048] UINT64
     d_idx_pairs_ag: DeviceBuffer, // [dcp_size, idx_score_chunk_rows, 2048] UINT64
     d_idx_topk: DeviceBuffer, // [max_tokens, 512] INT32

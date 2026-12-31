@@ -3533,6 +3533,154 @@ impl Default for OnecatMoeWna16Desc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3GemvDesc {
+    pub trellis: *const c_void,
+    pub expert_offsets: *const i64,
+    pub expert_k2: *const i32,
+    pub slot_expert: *const i32,
+    pub group_expert: *const i32,
+    pub group_rows: *const i32,
+    pub x: *const c_void,
+    pub y: *mut f32,
+    pub num_slots: i32,
+    pub num_groups: i32,
+    pub k: i32,
+    pub n: i32,
+    pub ksplit: i32,
+    pub uniform_k2: i32,
+    pub codebook: i32,
+}
+
+impl Default for OnecatMoeExl3GemvDesc {
+    fn default() -> Self {
+        Self {
+            trellis: std::ptr::null(),
+            expert_offsets: std::ptr::null(),
+            expert_k2: std::ptr::null(),
+            slot_expert: std::ptr::null(),
+            group_expert: std::ptr::null(),
+            group_rows: std::ptr::null(),
+            x: std::ptr::null(),
+            y: std::ptr::null_mut(),
+            num_slots: 0,
+            num_groups: 0,
+            k: 0,
+            n: 0,
+            ksplit: 0,
+            uniform_k2: 0,
+            codebook: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatMoeExl3Desc {
+    pub hidden_states: *const c_void,
+    pub expert_ids: *const i32,
+    pub expert_weights: *const f32,
+    pub w1_trellis: *const c_void,
+    pub w3_trellis: *const c_void,
+    pub w2_trellis: *const c_void,
+    pub w13_offsets: *const i64,
+    pub w13_k2: *const i32,
+    pub w2_offsets: *const i64,
+    pub w2_k2: *const i32,
+    pub w1_suh: *const c_void,
+    pub w1_svh: *const c_void,
+    pub w3_suh: *const c_void,
+    pub w3_svh: *const c_void,
+    pub w2_suh: *const c_void,
+    pub w2_svh: *const c_void,
+    pub output: *mut f32,
+    pub workspace: *mut c_void,
+    pub workspace_bytes: usize,
+    pub num_tokens: i32,
+    pub num_experts: i32,
+    pub top_k: i32,
+    pub hidden_size: i32,
+    pub intermediate_size: i32,
+    pub ksplit: i32,
+    pub uniform_k2: i32,
+    pub codebook: i32,
+    pub swiglu_limit: f32,
+}
+
+impl Default for OnecatMoeExl3Desc {
+    fn default() -> Self {
+        Self {
+            hidden_states: std::ptr::null(),
+            expert_ids: std::ptr::null(),
+            expert_weights: std::ptr::null(),
+            w1_trellis: std::ptr::null(),
+            w3_trellis: std::ptr::null(),
+            w2_trellis: std::ptr::null(),
+            w13_offsets: std::ptr::null(),
+            w13_k2: std::ptr::null(),
+            w2_offsets: std::ptr::null(),
+            w2_k2: std::ptr::null(),
+            w1_suh: std::ptr::null(),
+            w1_svh: std::ptr::null(),
+            w3_suh: std::ptr::null(),
+            w3_svh: std::ptr::null(),
+            w2_suh: std::ptr::null(),
+            w2_svh: std::ptr::null(),
+            output: std::ptr::null_mut(),
+            workspace: std::ptr::null_mut(),
+            workspace_bytes: 0,
+            num_tokens: 0,
+            num_experts: 0,
+            top_k: 0,
+            hidden_size: 0,
+            intermediate_size: 0,
+            ksplit: 0,
+            uniform_k2: 0,
+            codebook: 0,
+            swiglu_limit: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDequantExl3Desc {
+    pub trellis: *const c_void,
+    pub suh: *const c_void,
+    pub svh: *const c_void,
+    pub out_fp16: *mut c_void,
+    pub scratch: *mut f32,
+    pub k: i32,
+    pub n_total: i32,
+    pub n_start: i32,
+    pub n_count: i32,
+    pub ldo: i32,
+    pub k2: i32,
+    pub codebook: i32,
+    pub apply_hadamard: bool,
+}
+
+impl Default for OnecatDequantExl3Desc {
+    fn default() -> Self {
+        Self {
+            trellis: std::ptr::null(),
+            suh: std::ptr::null(),
+            svh: std::ptr::null(),
+            out_fp16: std::ptr::null_mut(),
+            scratch: std::ptr::null_mut(),
+            k: 0,
+            n_total: 0,
+            n_start: 0,
+            n_count: 0,
+            ldo: 0,
+            k2: 0,
+            codebook: 0,
+            apply_hadamard: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatMoeGgufDesc {
     pub hidden_states: *const c_void,
     pub w13_weight: *const c_void,
@@ -5322,7 +5470,11 @@ pub struct OnecatMlaTopkLocalDesc {
     pub elem_group_size: i32,
     pub num_cand_blocks: i32,
     pub topk: i32,
+    pub flags: i32,
 }
+
+/// `OnecatMlaTopkLocalDesc::flags`: never take the multi-CTA local top-k (see ops_attention_mla.h).
+pub const ONECAT_MLA_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 
 impl Default for OnecatMlaTopkLocalDesc {
     fn default() -> Self {
@@ -5343,6 +5495,7 @@ impl Default for OnecatMlaTopkLocalDesc {
             elem_group_size: 1,
             num_cand_blocks: 0,
             topk: 512,
+            flags: 0,
         }
     }
 }
@@ -6880,6 +7033,12 @@ unsafe extern "C" {
         row_bias: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_ngram_embed_decode_rows_q5k_fp16(
+        raw_rows: *const u8,
+        out_fp16: *mut c_void,
+        num_rows: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_ngram_embed_gate_fp32(
         desc: *const OnecatNgramGateDesc,
         stream: OnecatStream,
@@ -7455,6 +7614,24 @@ unsafe extern "C" {
     pub fn onecat_moe_wna16_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeWna16Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_gemv(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3GemvDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_workspace_size(
+        desc: *const OnecatMoeExl3Desc,
+        out_bytes: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_dequant_exl3_to_fp16(
+        desc: *const OnecatDequantExl3Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_moe_gguf_forward(

@@ -212,15 +212,26 @@ impl DeepseekV41Rank {
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
         if run_ingress {
             if self.is_first_stage() {
-                ops_tensor::embedding_lookup_fp16(
-                    DevicePtr::from_buf(&self.step_io.d_token_ids),
-                    self.embed_tokens,
-                    DeviceMutPtr::from_buf(&self.d_block_in),
-                    num_tokens,
-                    self.hidden_size,
-                    self.vocab_size,
-                    stream,
-                )?;
+                if let Some(vp) = &self.embed_vp {
+                    vp.lookup(
+                        comm,
+                        DevicePtr::from_buf(&self.step_io.d_token_ids),
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        self.hidden_size,
+                        stream,
+                    )?;
+                } else {
+                    ops_tensor::embedding_lookup_fp16(
+                        DevicePtr::from_buf(&self.step_io.d_token_ids),
+                        self.embed_tokens,
+                        DeviceMutPtr::from_buf(&self.d_block_in),
+                        num_tokens,
+                        self.hidden_size,
+                        self.vocab_size,
+                        stream,
+                    )?;
+                }
                 if let Some(dv) = self.dsv41_vision.as_mut() {
                     let staged = self.step_io.take_staged_vision_inputs();
                     if !staged.is_empty() {
@@ -288,7 +299,7 @@ impl DeepseekV41Rank {
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
             if let Some(engram) = &layer.engram {
                 debug_assert!(!attn_mhc_precomputed);
-                self.run_engram(sess, comm, engram, num_tokens, stream)?;
+                self.run_engram(sess, comm, engram, layer.global_id, num_tokens, stream)?;
             }
 
             // ---- Optional DSpark5 Target Aux Feature Capture (BEFORE layers 37, 38, 39) ----
@@ -381,6 +392,8 @@ impl DeepseekV41Rank {
                 fuse_moe_ar,
                 stream,
             )?;
+            // V9b capture (diagnostic, off unless ONECAT_DSV41_MOE_DUMP_DIR is set; see moe_dump.rs).
+            self.maybe_dump_moe(layer, num_tokens, stream)?;
 
             // ---- Post-FFN 1-RTT LL AR + FP32 mHC Transition (fused with next layer's Attn mHC + collapse!) ----
             if can_fuse_next_attn {
@@ -467,7 +480,12 @@ impl ModelRunner for DeepseekV41Rank {
         input: &StepInput,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vram_rt.before_step(input.num_tokens);
+        // Diagnostic captures record the step's first token ids / positions (no-op unless armed).
+        super::diag_capture::note_step(self.rank, &input.token_ids, &input.positions);
         self.step_io.validate_step(input)?;
+        // V9c-s dump (diagnostic): no-op unless ONECAT_DSV41_ENGRAM_DUMP_DIR is set.
+        super::engram_dump::note_step(self.rank, input);
         self.step_image_runs.clear();
         if !input.is_pure_decode && input.token_ids.contains(&DSV41_IMAGE_TOKEN_ID) {
             let mut run_start = 0i32;
@@ -493,7 +511,8 @@ impl ModelRunner for DeepseekV41Rank {
         }
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
         // Overlap CPU Engram pread with Layer 0 GPU compute during eager prefill (M > 32)!
-        let async_engram = input.num_tokens > 32;
+        // ONECAT_DSV41_HOSTGAP=1: every step (decode too) waits for its rows at the Engram layer instead.
+        let async_engram = input.num_tokens > 32 || self.hostgap;
         self.prepare_engram_rows(input, input.num_tokens as usize, async_engram, stream)?;
         self.step_io.upload_step(input, |s| s, stream)
     }
@@ -504,6 +523,8 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<GraphCaptureDims> {
+        // Diagnostic dumps sync the stream: none may arm once a graph capture is prepared.
+        super::engram_dump::note_graph_capture();
         let dims = self.step_io.prepare_decode_graph_capture(
             bucket_size,
             self.dummy_kv_block,
@@ -530,8 +551,24 @@ impl ModelRunner for DeepseekV41Rank {
         bucket_size: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.vram_rt.before_step(input.num_tokens);
         self.step_image_runs.clear();
         self.reset_c2_slots(&input.reset_state_slots, stream)?;
+        if self.hostgap {
+            // Both channels fetch in parallel behind the step_io uploads; both uploads are still enqueued on
+            // `stream` before the caller's graph launch.
+            self.prepare_engram_rows(input, bucket_size, true, stream)?;
+            self.step_io.prepare_decode_graph_replay(
+                input,
+                bucket_size,
+                self.dummy_kv_block,
+                self.block_size,
+                self.dummy_state_slot,
+                |s| s,
+                stream,
+            )?;
+            return self.finish_engram_upload(stream);
+        }
         self.prepare_engram_rows(input, bucket_size, false, stream)?;
         self.step_io.prepare_decode_graph_replay(
             input,

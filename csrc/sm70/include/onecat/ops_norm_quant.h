@@ -348,6 +348,13 @@ OnecatStatus onecat_ngram_embed_decode_rows_fp16(const uint8_t* raw_rows,
                                                  int32_t row_bias,
                                                  OnecatStream stream);
 
+// GGML Q5_K Engram rows (176 B each, read in place from an Engram .gguf) -> FP16
+// [num_rows, 256], each value ggml's dequantize_row_q5_K result rounded to nearest even.
+OnecatStatus onecat_ngram_embed_decode_rows_q5k_fp16(const uint8_t* raw_rows,
+                                                     void* out_fp16,
+                                                     int32_t num_rows,
+                                                     OnecatStream stream);
+
 OnecatStatus onecat_ngram_embed_gate_fp32(const OnecatNgramGateDesc* desc,
                                           OnecatStream stream);
 

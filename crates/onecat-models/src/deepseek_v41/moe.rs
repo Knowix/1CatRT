@@ -350,6 +350,18 @@ impl DeepseekV41Rank {
             } else {
                 ops_moe::moe_mxfp4_qpn_forward_fp32(sess, &mxfp4_desc, stream)?;
             }
+        } else if let Some(ex) = &moe.exl3 {
+            self.run_exl3_routed(sess, ex, top_k, num_tokens, ws_ptr, ws_bytes, stream)?;
+            if overlap_shared {
+                ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
+            }
+            ops_mhc::tensor_add_fp32_fp16(
+                DevicePtr::from_buf(&self.d_moe_out_fp32),
+                DevicePtr::from_buf(&self.d_shared_out_fp16),
+                DeviceMutPtr::from_buf(&self.d_block_out_fp32),
+                hidden_elems as i64,
+                stream,
+            )?;
         } else {
             let moe_desc = OnecatMoeFusedDesc {
                 hidden_states: self.d_block_in.as_ptr(),

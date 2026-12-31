@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: Apache-2.0
+// 1CatRT — DeepSeek-V4.1 routed experts read straight from an EXL3 safetensors checkpoint
+// (Mia-AiLab DeepSeek-V4.1-Flash-1214 1.55 bpw: mixed K = 1 / 1.5 / 2 / 2.5 per expert).
+//
+// Modeled on PR #1939's moe_gguf.rs: `MoeWeights.exl3` carries the rank's experts; when set,
+// `run_moe_block` routes through `run_exl3_routed` instead of the MXFP4 paths, and the block's
+// existing FP32 all-reduce sums the partial outputs. Two splits:
+// - "Inter" (TP2): every rank holds a 1/tp slice of every expert's intermediate;
+// - "EP" (TP4, inter 576 is not whole had128 blocks): every rank holds whole experts (LPT by
+//   bytes, ~96 per layer). The router's global ids are copied into the head of the workspace and
+//   remapped in place to local ids (-1 = other rank, the kernel skips the slot) with the existing
+//   `onecat_remap_ids_i32`; non-local slots contribute 0 and the all-reduce adds the other ranks.
+//
+// No repack on disk: experts are `pread` from the shards; each rank keeps its tile window of every
+// expert in exllamav3's own tile order (what optb/m2's `onecat_moe_exl3_forward` reads), uploaded
+// one expert linear at a time through a bounded staging buffer (default 64 MiB).
+//
+// The routed MoE runs in token chunks sized to the rank's existing `d_workspace` (m2's workspace
+// is ~52 KB per (token, expert) slot at ksplit 1, i.e. ~0.6 GB for a 2048-token step otherwise).
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, Result, bail, ensure};
+use onecat_exl3::exl3::Exl3Linear;
+use onecat_exl3::expert_pack::{
+    ExpertLayerTables, PACK_PARTS, PackPart, PackSink, RankSlice, pack_layer, plan_layer,
+};
+use onecat_exl3::plan::ExpertSplit;
+use onecat_exl3::st::ShardedSafetensors;
+use onecat_ops::lm_head as ops_lm_head;
+use onecat_ops::mem as ops_mem;
+use onecat_ops::moe as ops_moe;
+use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeExl3Desc, OnecatStream, Session};
+
+use super::DeepseekV41Rank;
+use super::types::DSV41_SWIGLU_LIMIT;
+
+/// Host staging bound for the expert upload (pageable; flushed with a stream sync).
+pub(super) const EXL3_STAGING_BYTES: usize = 64 * 1024 * 1024;
+/// exllamav3 codebook id of `mul1` (the only codebook in Mia's checkpoint).
+pub(super) const EXL3_CODEBOOK_MUL1: i32 = 2;
+
+/// `ONECAT_EXL3_KSPLIT` (1..8, default 1): split-K factor of m2's gemv.
+fn exl3_ksplit() -> i32 {
+    std::env::var("ONECAT_EXL3_KSPLIT")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| (1..=8).contains(v))
+        .unwrap_or(1)
+}
+
+/// `ONECAT_EXL3_MOE_TOKEN_CHUNK` (default 256): max tokens per routed MoE launch.
+fn exl3_token_chunk() -> i32 {
+    std::env::var("ONECAT_EXL3_MOE_TOKEN_CHUNK")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| *v >= 1)
+        .unwrap_or(256)
+}
+
+/// One layer's rank-local routed experts on the device.
+pub(super) struct Exl3MoeExperts {
+    /// Bulk parts (`W1`, `W3`, `W2` trellis words; `Suh*`/`Svh*` FP16 scales).
+    pub(super) parts: BTreeMap<PackPart, DeviceBuffer>,
+    /// `[E_local] i64` word offsets of w1/w3 (shared) and w2; `[E_local] i32` 2*K.
+    pub(super) offs13: DeviceBuffer,
+    pub(super) kx2_13: DeviceBuffer,
+    pub(super) offs2: DeviceBuffer,
+    pub(super) kx2_2: DeviceBuffer,
+    pub(super) tables: ExpertLayerTables,
+    pub(super) ksplit: i32,
+    /// EP only: `[num_experts] i32` global -> local id (-1 = owned by another rank).
+    pub(super) g2l: Option<DeviceBuffer>,
+}
+
+impl Exl3MoeExperts {
+    fn part(&self, p: PackPart) -> DevicePtr {
+        DevicePtr::from_buf(&self.parts[&p])
+    }
+    pub(super) fn device_bytes(&self) -> usize {
+        self.parts.values().map(DeviceBuffer::len).sum::<usize>()
+            + self.offs13.len()
+            + self.kx2_13.len()
+            + self.offs2.len()
+            + self.kx2_2.len()
+            + self.g2l.as_ref().map_or(0, DeviceBuffer::len)
+    }
+
+    /// Descriptor for `num_tokens` tokens starting at token `t0` (pointers into the block buffers).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn desc(
+        &self,
+        hidden: DevicePtr,
+        ids: DevicePtr,
+        weights: DevicePtr,
+        out: DeviceMutPtr,
+        ws: DeviceMutPtr,
+        ws_bytes: usize,
+        t0: usize,
+        num_tokens: i32,
+        top_k: i32,
+    ) -> OnecatMoeExl3Desc {
+        let h = self.tables.hidden;
+        let k = top_k as usize;
+        OnecatMoeExl3Desc {
+            hidden_states: hidden.byte_add(t0 * h * 2).as_ptr(),
+            expert_ids: ids.byte_add(t0 * k * 4).as_typed_ptr::<i32>(),
+            expert_weights: weights.byte_add(t0 * k * 4).as_typed_ptr::<f32>(),
+            w1_trellis: self.part(PackPart::W1).as_ptr(),
+            w3_trellis: self.part(PackPart::W3).as_ptr(),
+            w2_trellis: self.part(PackPart::W2).as_ptr(),
+            w13_offsets: DevicePtr::from_buf(&self.offs13).as_typed_ptr::<i64>(),
+            w13_k2: DevicePtr::from_buf(&self.kx2_13).as_typed_ptr::<i32>(),
+            w2_offsets: DevicePtr::from_buf(&self.offs2).as_typed_ptr::<i64>(),
+            w2_k2: DevicePtr::from_buf(&self.kx2_2).as_typed_ptr::<i32>(),
+            w1_suh: self.part(PackPart::Suh1).as_ptr(),
+            w1_svh: self.part(PackPart::Svh1).as_ptr(),
+            w3_suh: self.part(PackPart::Suh3).as_ptr(),
+            w3_svh: self.part(PackPart::Svh3).as_ptr(),
+            w2_suh: self.part(PackPart::Suh2).as_ptr(),
+            w2_svh: self.part(PackPart::Svh2).as_ptr(),
+            output: out.byte_add(t0 * h * 4).as_typed_mut_ptr::<f32>(),
+            workspace: ws.as_mut_ptr(),
+            workspace_bytes: ws_bytes,
+            num_tokens,
+            // Local experts: the ids the kernel sees are local (EP remaps them first).
+            num_experts: self.tables.local_experts.len() as i32,
+            top_k,
+            hidden_size: h as i32,
+            intermediate_size: self.tables.inter_local as i32,
+            ksplit: self.ksplit,
+            uniform_k2: 0,
+            codebook: EXL3_CODEBOOK_MUL1,
+            swiglu_limit: DSV41_SWIGLU_LIMIT,
+        }
+    }
+}
+
+/// Uploads packed parts through a bounded host staging buffer.
+struct DeviceSink<'a> {
+    bufs: &'a BTreeMap<PackPart, DeviceBuffer>,
+    cursor: BTreeMap<PackPart, usize>,
+    staged: Vec<(PackPart, Vec<u8>)>,
+    staged_bytes: usize,
+    limit: usize,
+    stream: OnecatStream,
+}
+
+impl DeviceSink<'_> {
+    fn flush(&mut self) -> Result<()> {
+        for (p, bytes) in self.staged.drain(..) {
+            let off = self.cursor.entry(p).or_default();
+            let buf = &self.bufs[&p];
+            if *off + bytes.len() > buf.len() {
+                bail!(
+                    "EXL3 pack overflow in {p:?}: {} + {} > {}",
+                    off,
+                    bytes.len(),
+                    buf.len()
+                );
+            }
+            ops_mem::memcpy_h2d_slice_async(
+                DeviceMutPtr::from_buf_offset(buf, *off),
+                &bytes,
+                self.stream,
+            )?;
+            *off += bytes.len();
+        }
+        // The staging vectors are dropped after this sync, so pageable copies are complete.
+        ops_mem::stream_sync(self.stream)?;
+        self.staged_bytes = 0;
+        Ok(())
+    }
+}
+
+impl PackSink for DeviceSink<'_> {
+    fn append(&mut self, part: PackPart, bytes: &[u8]) -> Result<()> {
+        match self.staged.last_mut() {
+            Some((p, v)) if *p == part => v.extend_from_slice(bytes),
+            _ => self.staged.push((part, bytes.to_vec())),
+        }
+        self.staged_bytes += bytes.len();
+        if self.staged_bytes >= self.limit {
+            self.flush()?;
+        }
+        Ok(())
+    }
+}
+
+fn upload<T: Copy>(sess: &Session, v: &[T], stream: OnecatStream) -> Result<DeviceBuffer> {
+    let buf = sess.alloc_buffer(std::mem::size_of_val(v))?;
+    buf.copy_from_host_slice(v, stream)?;
+    Ok(buf)
+}
+
+/// Loads layer `layer`'s experts for `slice` from the EXL3 checkpoint onto the device.
+pub(super) fn load_exl3_layer_experts(
+    sess: &Session,
+    st: &ShardedSafetensors,
+    lins: &BTreeMap<String, Exl3Linear>,
+    layer: usize,
+    num_experts: usize,
+    slice: RankSlice,
+    stream: OnecatStream,
+) -> Result<Exl3MoeExperts> {
+    let (tables, local) = plan_layer(st, lins, layer, num_experts, slice)
+        .with_context(|| format!("EXL3 experts of layer {layer}"))?;
+    let mut parts = BTreeMap::new();
+    for p in PACK_PARTS {
+        parts.insert(p, sess.alloc_buffer(tables.part_bytes[&p] as usize)?);
+    }
+    let mut sink = DeviceSink {
+        bufs: &parts,
+        cursor: BTreeMap::new(),
+        staged: Vec::new(),
+        staged_bytes: 0,
+        limit: EXL3_STAGING_BYTES,
+        stream,
+    };
+    pack_layer(st, &tables, &local, &mut sink)?;
+    sink.flush()?;
+    for p in PACK_PARTS {
+        let got = sink.cursor.get(&p).copied().unwrap_or(0);
+        if got as u64 != tables.part_bytes[&p] {
+            bail!(
+                "layer {layer} {p:?}: uploaded {got} B, planned {}",
+                tables.part_bytes[&p]
+            );
+        }
+    }
+    // The kernel indexes its tables with the ids it is given: with whole experts on each rank
+    // (EP) the router's global ids are remapped to local ones first.
+    let g2l = if tables.local_experts.len() < tables.num_experts {
+        ensure!(
+            slice.split == ExpertSplit::ExpertParallel,
+            "layer {layer}: {} of {} experts local without EP",
+            tables.local_experts.len(),
+            tables.num_experts
+        );
+        Some(upload(sess, &tables.global_to_local, stream)?)
+    } else {
+        None
+    };
+    let ex = Exl3MoeExperts {
+        g2l,
+        offs13: upload(sess, &tables.offs13_words, stream)?,
+        kx2_13: upload(sess, &tables.kx2_13, stream)?,
+        offs2: upload(sess, &tables.offs2_words, stream)?,
+        kx2_2: upload(sess, &tables.kx2_2, stream)?,
+        parts,
+        tables,
+        ksplit: exl3_ksplit(),
+    };
+    ops_mem::stream_sync(stream)?;
+    tracing::info!(
+        layer,
+        rank = slice.rank,
+        tp = slice.tp,
+        local_experts = ex.tables.local_experts.len(),
+        device_mib = ex.device_bytes() as f64 / (1024.0 * 1024.0),
+        "loaded EXL3 routed experts"
+    );
+    Ok(ex)
+}
+
+impl DeepseekV41Rank {
+    /// Routed experts of an EXL3 checkpoint into `d_moe_out_fp32` (partial; the block
+    /// all-reduce after the shared-expert add sums the ranks). Runs in token chunks that fit
+    /// `ws` (the block's routed-expert workspace); every launch is shape-static and graph-safe.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_exl3_routed(
+        &self,
+        sess: &Session,
+        ex: &Exl3MoeExperts,
+        top_k: i32,
+        num_tokens: i32,
+        ws: DeviceMutPtr,
+        ws_bytes: usize,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        exl3_routed_forward(
+            sess,
+            ex,
+            DevicePtr::from_buf(&self.d_block_in),
+            DevicePtr::from_buf(&self.d_expert_ids),
+            DevicePtr::from_buf(&self.d_expert_weights),
+            DeviceMutPtr::from_buf(&self.d_moe_out_fp32),
+            top_k,
+            num_tokens,
+            ws,
+            ws_bytes,
+            stream,
+        )
+    }
+}
+
+/// The routed EXL3 MoE of one layer: `hidden` FP16 `[T, H]`, router `ids` (global, `[T, top_k]`
+/// i32) and `weights` (`[T, top_k]` f32) -> `out` FP32 `[T, H]` (overwritten; partial over the
+/// rank's experts). EP: the ids are copied into the head of `ws` and remapped to local ids there.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exl3_routed_forward(
+    sess: &Session,
+    ex: &Exl3MoeExperts,
+    hidden: DevicePtr,
+    ids: DevicePtr,
+    weights: DevicePtr,
+    out: DeviceMutPtr,
+    top_k: i32,
+    num_tokens: i32,
+    ws: DeviceMutPtr,
+    ws_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    let mut ids = ids;
+    let (mut ws, mut ws_bytes) = (ws, ws_bytes);
+    if let Some(g2l) = &ex.g2l {
+        // EP: local ids in the first bytes of the workspace (graph-safe: D2D copy + remap).
+        let count = num_tokens as usize * top_k as usize;
+        let ids_bytes = (count * 4).div_ceil(256) * 256;
+        ensure!(
+            ws_bytes > ids_bytes,
+            "EXL3 MoE (EP): workspace {ws_bytes} B < local ids {ids_bytes} B"
+        );
+        ops_mem::memcpy_d2d_async(ws, ids, count * 4, stream)?;
+        ops_lm_head::remap_ids_i32(ws, DevicePtr::from_buf(g2l), count as i32, stream)?;
+        ids = ws.as_const();
+        ws = ws.byte_add(ids_bytes);
+        ws_bytes -= ids_bytes;
+    }
+    // Bytes of one token's slots (host-only size query, no CUDA call).
+    let per_tok =
+        ops_moe::moe_exl3_workspace_size(&ex.desc(hidden, ids, weights, out, ws, 0, 0, 1, top_k))?;
+    let fit = (ws_bytes / per_tok.max(1)) as i32;
+    ensure!(
+        fit >= 1,
+        "EXL3 MoE: workspace {ws_bytes} B < one token ({per_tok} B)"
+    );
+    let chunk = fit.min(exl3_token_chunk()).max(1);
+    let mut t0 = 0i32;
+    while t0 < num_tokens {
+        let nt = chunk.min(num_tokens - t0);
+        let d = ex.desc(
+            hidden,
+            ids,
+            weights,
+            out,
+            ws,
+            ws_bytes,
+            t0 as usize,
+            nt,
+            top_k,
+        );
+        ops_moe::moe_exl3_forward(sess, &d, stream)?;
+        t0 += nt;
+    }
+    Ok(())
+}
