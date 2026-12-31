@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use onecat_ops::comm as ops_comm;
 use onecat_ops::linear as ops_linear;
 use onecat_ops::mhc as ops_mhc;
@@ -18,18 +18,130 @@ use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::engram_host::wait_engram_ticket_and_upload;
-use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS};
-use onecat_weights::{SafetensorsSource, WeightSource};
+use super::types::{DSV41_ENGRAM_HEADS, DSV41_RMS_EPS, EngramRowCodec};
+use onecat_weights::{SafetensorsSource, SourceDtype, WeightSource};
 
 pub(super) struct EngramGpuWeights {
     pub(super) channel: usize,
+    pub(super) codec: EngramRowCodec,
     pub(super) row_bias: i32,
     pub(super) q_weight_fp32: DeviceBuffer,   // [4, H] FP32
     pub(super) k_weight_fp32: DeviceBuffer,   // [4, H] FP32
     pub(super) wkv_codes_fp8: DeviceBuffer,   // [local_cols, 6144] FP8 E4M3 (prepacked to QPN8)
     pub(super) wkv_scales_fp32: DeviceBuffer, // [local_cols/32, 192] FP32
-    pub(super) local_cols: i32,               // 5*H / tp_size = 6400
+    pub(super) local_cols: i32,               // 5*H / tp_size (TP2 12800, TP4 6400)
     pub(super) wkv_qpn8: bool,
+}
+
+/// Width of one Engram wkv input row: 24 heads x 256.
+pub(super) const DSV41_ENGRAM_WKV_IN: usize = DSV41_ENGRAM_HEADS * 256;
+
+/// One TP rank's Engram weights on the host, read from `engram_small.safetensors` before upload:
+/// the `[4, H]` gate vectors widened to FP32, this rank's `wkv.weight` row slice (FP8 E4M3 codes,
+/// `[local_cols, 6144]`) and its E8M0 block scales expanded to FP32 (`[local_cols/32, 192]`,
+/// divided by `2^row_bias` to undo the row bias the row decode applied).
+pub(super) struct EngramSmallHost {
+    pub(super) q_f32: Vec<f32>,
+    pub(super) k_f32: Vec<f32>,
+    pub(super) wkv_codes: Vec<u8>,
+    pub(super) wkv_scales: Vec<f32>,
+    pub(super) local_cols: usize,
+}
+
+/// E8M0 block scale byte -> FP32 `2^(b - 127 - row_bias)` (255 = NaN), exact down to `2^-149`.
+pub(super) fn engram_wkv_scale_f32(b: u8, row_bias: i32) -> f32 {
+    if b == 255 {
+        return f32::NAN;
+    }
+    let shifted = (b as i32) - row_bias;
+    if shifted <= 0 {
+        f32::from_bits(0x0040_0000) * 2.0f32.powi(shifted)
+    } else {
+        f32::from_bits((shifted as u32) << 23)
+    }
+}
+
+/// Reads and checks one TP rank's share of layer `layer_id`'s Engram weights. `wkv.weight` is split
+/// by output rows: rank r of tp owns rows `[r*5H/tp, (r+1)*5H/tp)` (TP2: 12,800 rows each) and the
+/// matching `5H/32/tp` scale rows, so `5H/tp` must be a multiple of the 32-row scale block.
+pub(super) fn read_engram_small_host(
+    sf: &SafetensorsSource,
+    layer_id: usize,
+    row_bias: i32,
+    rank: usize,
+    tp_size: usize,
+    hidden_size: usize,
+) -> Result<EngramSmallHost> {
+    let prefix = format!("layers.{layer_id}.engram");
+    let total_cols = 5 * hidden_size; // 25600
+    anyhow::ensure!(
+        tp_size > 0 && rank < tp_size && total_cols % (32 * tp_size) == 0,
+        "{prefix}: wkv rows {total_cols} cannot be split in 32-row scale blocks over TP{tp_size} (rank {rank})"
+    );
+    let want = [
+        ("q_weight", SourceDtype::Bf16, vec![4, hidden_size]),
+        ("k_weight", SourceDtype::Bf16, vec![4, hidden_size]),
+        (
+            "wkv.weight",
+            SourceDtype::Fp8E4m3,
+            vec![total_cols, DSV41_ENGRAM_WKV_IN],
+        ),
+        (
+            "wkv.scale",
+            SourceDtype::Fp8E8m0,
+            vec![total_cols / 32, DSV41_ENGRAM_WKV_IN / 32],
+        ),
+    ];
+    for (name, dtype, shape) in want {
+        let name = format!("{prefix}.{name}");
+        let meta = sf
+            .meta(&name)
+            .with_context(|| format!("{name} missing from the Engram small weights"))?;
+        anyhow::ensure!(
+            meta.dtype == dtype && meta.shape == shape,
+            "{name}: {:?} {:?}, expected {dtype:?} {shape:?}",
+            meta.dtype,
+            meta.shape
+        );
+    }
+
+    let bf16_to_f32 = |raw: &[u8]| -> Vec<f32> {
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16))
+            .collect()
+    };
+    let q_f32 = bf16_to_f32(&sf.read_tensor_vec(&format!("{prefix}.q_weight"))?);
+    let k_f32 = bf16_to_f32(&sf.read_tensor_vec(&format!("{prefix}.k_weight"))?);
+
+    let local_cols = total_cols / tp_size; // TP2: 12800, TP4: 6400
+    let wkv_codes = sf.read_row_slice(
+        &format!("{prefix}.wkv.weight"),
+        rank * local_cols,
+        local_cols,
+    )?;
+    anyhow::ensure!(
+        wkv_codes.len() == local_cols * DSV41_ENGRAM_WKV_IN,
+        "invalid {prefix} wkv weight slice"
+    );
+    let local_sn = local_cols / 32; // TP2: 400, TP4: 200
+    let s_u8 = sf.read_row_slice(&format!("{prefix}.wkv.scale"), rank * local_sn, local_sn)?;
+    anyhow::ensure!(
+        s_u8.len() == local_sn * (DSV41_ENGRAM_WKV_IN / 32),
+        "invalid {prefix} wkv scale slice"
+    );
+    let wkv_scales = s_u8
+        .into_iter()
+        .map(|b| engram_wkv_scale_f32(b, row_bias))
+        .collect();
+    Ok(EngramSmallHost {
+        q_f32,
+        k_f32,
+        wkv_codes,
+        wkv_scales,
+        local_cols,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -38,6 +150,7 @@ pub(super) fn load_engram_gpu_weights(
     small_path: &Path,
     layer_id: usize,
     channel: usize,
+    codec: EngramRowCodec,
     row_bias: i32,
     rank: usize,
     tp_size: usize,
@@ -45,77 +158,21 @@ pub(super) fn load_engram_gpu_weights(
     stream: OnecatStream,
 ) -> Result<EngramGpuWeights> {
     let sf = SafetensorsSource::open(small_path)?;
-    let prefix = format!("layers.{layer_id}.engram");
-
-    let bf16_to_f32 = |raw: &[u8]| -> Vec<f32> {
-        raw.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| {
-                let bits = u16::from_le_bytes([c[0], c[1]]) as u32;
-                f32::from_bits(bits << 16)
-            })
-            .collect()
-    };
-
-    let q_f32 = bf16_to_f32(&sf.read_tensor_vec(&format!("{prefix}.q_weight"))?);
-    let k_f32 = bf16_to_f32(&sf.read_tensor_vec(&format!("{prefix}.k_weight"))?);
-    anyhow::ensure!(
-        q_f32.len() == 4 * hidden_size && k_f32.len() == q_f32.len(),
-        "invalid {prefix} gate shape"
-    );
-    let q_weight_fp32 = sess.alloc_buffer(q_f32.len() * 4)?;
-    let k_weight_fp32 = sess.alloc_buffer(k_f32.len() * 4)?;
-    q_weight_fp32.copy_from_host_slice(&q_f32, stream)?;
-    k_weight_fp32.copy_from_host_slice(&k_f32, stream)?;
-
-    let total_cols = 5 * hidden_size; // 25600
-    let local_cols = total_cols / tp_size; // 6400
-    let w_bytes = sf.read_row_slice(
-        &format!("{prefix}.wkv.weight"),
-        rank * local_cols,
-        local_cols,
-    )?;
-    anyhow::ensure!(
-        w_bytes.len() == local_cols * 6144,
-        "invalid {prefix} wkv weight shape"
-    );
-    let wkv_codes_fp8 = sess.alloc_buffer(w_bytes.len())?;
-    wkv_codes_fp8.copy_from_host_slice(&w_bytes, stream)?;
-
-    let total_sn = total_cols / 32; // 800
-    let local_sn = total_sn / tp_size; // 200
-    let s_u8 = sf.read_row_slice(&format!("{prefix}.wkv.scale"), rank * local_sn, local_sn)?;
-    anyhow::ensure!(
-        s_u8.len() == local_sn * 192,
-        "invalid {prefix} wkv scale shape"
-    );
-    let s_f32: Vec<f32> = s_u8
-        .into_iter()
-        .map(|b| {
-            if b == 255 {
-                f32::NAN
-            } else {
-                let shifted = (b as i32) - row_bias;
-                if shifted <= 0 {
-                    f32::from_bits(0x0040_0000) * 2.0f32.powi(shifted)
-                } else {
-                    f32::from_bits((shifted as u32) << 23)
-                }
-            }
-        })
-        .collect();
-    let wkv_scales_fp32 = sess.alloc_buffer(s_f32.len() * 4)?;
-    wkv_scales_fp32.copy_from_host_slice(&s_f32, stream)?;
-
+    let h = read_engram_small_host(&sf, layer_id, row_bias, rank, tp_size, hidden_size)?;
+    fn upload<T: Copy>(sess: &Session, data: &[T], stream: OnecatStream) -> Result<DeviceBuffer> {
+        let buf = sess.alloc_buffer(std::mem::size_of_val(data))?;
+        buf.copy_from_host_slice(data, stream)?;
+        Ok(buf)
+    }
     Ok(EngramGpuWeights {
         channel,
+        codec,
         row_bias,
-        q_weight_fp32,
-        k_weight_fp32,
-        wkv_codes_fp8,
-        wkv_scales_fp32,
-        local_cols: local_cols as i32,
+        q_weight_fp32: upload(sess, &h.q_f32, stream)?,
+        k_weight_fp32: upload(sess, &h.k_f32, stream)?,
+        wkv_codes_fp8: upload(sess, &h.wkv_codes, stream)?,
+        wkv_scales_fp32: upload(sess, &h.wkv_scales, stream)?,
+        local_cols: h.local_cols as i32,
         wkv_qpn8: false,
     })
 }
@@ -186,13 +243,21 @@ impl DeepseekV41Rank {
             wait_engram_ticket_and_upload(&ticket, &channel.raw, &channel.dma_ring, stream)?;
         }
         let num_rows = num_tokens * (DSV41_ENGRAM_HEADS as i32);
-        ops_mhc::ngram_embed_decode_rows_fp16(
-            DevicePtr::from_buf(&channel.raw),
-            DeviceMutPtr::from_buf(&self.d_engram_emb),
-            num_rows,
-            engram.row_bias,
-            stream,
-        )?;
+        match engram.codec {
+            EngramRowCodec::Fp8Rows264 => ops_mhc::ngram_embed_decode_rows_fp16(
+                DevicePtr::from_buf(&channel.raw),
+                DeviceMutPtr::from_buf(&self.d_engram_emb),
+                num_rows,
+                engram.row_bias,
+                stream,
+            )?,
+            EngramRowCodec::Q5K176 => ops_mhc::ngram_embed_decode_rows_q5k_fp16(
+                DevicePtr::from_buf(&channel.raw),
+                DeviceMutPtr::from_buf(&self.d_engram_emb),
+                num_rows,
+                stream,
+            )?,
+        }
 
         let wkv_layout = if engram.wkv_qpn8 {
             OnecatQuantLayout::ONECAT_LAYOUT_FP8_QPN8

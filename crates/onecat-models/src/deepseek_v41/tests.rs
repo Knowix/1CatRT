@@ -288,17 +288,18 @@ fn engram_pack_paths_and_parallel_rows_are_isolated() -> Result<()> {
         path.with_extension("json"),
         br#"{"layer":1,"rows":32,"row_bytes":264,"row_bias":11}"#,
     )?;
-    let (file, bias) = open_engram_rows(&path, 1, 32)?;
-    assert_eq!(bias, 11);
+    let rows = open_engram_rows(&path, 1, 32)?;
+    assert_eq!(rows.row_bias, 11);
+    assert_eq!(rows.codec, super::types::EngramRowCodec::Fp8Rows264);
     assert!(open_engram_rows(&path, 14, 32).is_err());
     let pool = EngramPreadPool::new(4)?;
     std::thread::scope(|scope| {
         for offset in 0..8 {
-            let (pool, file) = (&pool, &file);
+            let (pool, rows) = (&pool, &rows);
             scope.spawn(move || {
                 let ids: Vec<u64> = (offset..offset + 16).rev().collect();
                 let mut data = vec![0; WIDTH * ids.len()];
-                pool.read_rows(file, &ids, &mut data).unwrap();
+                pool.read_rows(rows, &ids, &mut data).unwrap();
                 for (chunk, id) in data.as_chunks::<WIDTH>().0.iter().zip(ids) {
                     assert!(chunk.iter().all(|&b| b == id as u8));
                 }
