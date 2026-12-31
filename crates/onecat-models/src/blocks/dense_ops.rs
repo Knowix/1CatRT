@@ -655,6 +655,17 @@ fn extract_weight_slot(
             );
             (m, weight, null, null, 1.0, n)
         }
+        // Not an `onecat_dense_linear_ex` format: `try_forward_dense_linear_ex` returns unhandled first.
+        LinearWeight::Int8Qpn8 {
+            codes,
+            scales_f16,
+            n,
+            k,
+            ..
+        } => {
+            (m.dtype, m.k) = (OnecatDtype::ONECAT_DTYPE_INT8, k);
+            (m, codes, scales_f16, null, 1.0, n)
+        }
     }
 }
 
@@ -673,6 +684,9 @@ pub fn try_forward_dense_linear_ex(
     let (mut global_scales, mut w_n_list) = ([1.0f32; 4], [0i32; 4]);
     let mut meta0 = None;
     for (i, w) in call.weights.iter().enumerate() {
+        if matches!(w, LinearWeight::Int8Qpn8 { .. }) {
+            return Ok((false, false));
+        }
         let (mi, ci, si, zi, gsi, ni) = extract_weight_slot(w);
         if *meta0.get_or_insert(mi) != mi {
             return Ok((false, false));
