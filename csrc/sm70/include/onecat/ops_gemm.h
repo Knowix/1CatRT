@@ -456,6 +456,32 @@ OnecatStatus onecat_dequant_wna16_to_fp16(OnecatSession sess,
                                           const OnecatDequantWna16Desc* desc,
                                           OnecatStream stream);
 
+// ---- EXL3 trellis (ExLlamaV3) -> FP16 load-time dequant ----
+// trellis: ExLlamaV3 native int16 [k/16, n_total/16, 8 * k2]; k2 = 2 * bits
+// in 2..16 (odd = half-integer, mul1 only); codebook = ExLlamaV3 cb id
+// (0 3INST, 1 MCG, 2 MUL1). Writes columns [n_start, n_start + n_count) to
+// out_fp16[k, ldo]: What (apply_hadamard = false) or the original-basis
+// W = diag(suh) H128 What H128 diag(svh) (apply_hadamard = true; needs
+// 128-aligned k / n_start / n_count and FP32 scratch [k, n_count]).
+typedef struct OnecatDequantExl3Desc {
+  const void* trellis;
+  const void* suh;       // [k] FP16
+  const void* svh;       // [n_total] FP16
+  void* out_fp16;
+  float* scratch;
+  int32_t k;
+  int32_t n_total;
+  int32_t n_start;
+  int32_t n_count;
+  int32_t ldo;
+  int32_t k2;
+  int32_t codebook;
+  bool apply_hadamard;
+} OnecatDequantExl3Desc;
+
+OnecatStatus onecat_dequant_exl3_to_fp16(const OnecatDequantExl3Desc* desc,
+                                         OnecatStream stream);
+
 // ---- Wave-F1 Full 15-Format Native GGUF (__dp4a Decode + Tile-Dequant Prefill) ----
 typedef struct OnecatGemmGgufDesc {
   const void* input;    // [M, K] FP16 (or Q8_1 [M, K/32] when input_is_q8_1=true)

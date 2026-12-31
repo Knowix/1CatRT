@@ -142,6 +142,7 @@ onecat_add_test_if_exists(test_prefix_numerics "tests/test_prefix_numerics")
 onecat_add_test_if_exists(test_gdp_kernel "tests/test_gdp_kernel")
 onecat_add_test_if_exists(test_wide_res_router "tests/test_wide_res_router")
 onecat_add_test_if_exists(test_dsa_indexer_prep "tests/test_dsa_indexer_prep")
+onecat_add_test_if_exists(test_exl3_moe "tests/test_exl3_moe")
 
 # ---- Build-Time Hygiene & SM70 Silicon Audit Target ----
 get_filename_component(ONECAT_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
