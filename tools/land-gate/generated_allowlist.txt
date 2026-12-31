@@ -1,0 +1,3 @@
+# Generated kernels that do not count toward the size limit: one path glob per line, "*" also matches "/".
+# None today: every source under csrc/sm70/kernels is hand-written and compiled ahead of time by CMake.
+# Example, if a generator is ever added: csrc/sm70/kernels/generated/*
