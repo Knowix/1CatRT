@@ -219,6 +219,7 @@ pub(super) struct StepDispatch {
     pub(super) hicache_evict_ops: Vec<HiCacheEvictOp>,
     pub(super) hicache_prefetch_ops: Vec<HiCachePrefetchOp>,
     pub(super) ngram_prefix_seeds: Vec<(i32, Vec<i32>)>,
+    pub(super) prompt_lookahead: Vec<onecat_models::deepseek_v41::PromptLookahead>,
     pub(super) token_masks: Vec<Option<(Arc<dyn TokenMaskProvider>, String)>>,
     pub(super) use_restricted_stream: bool,
     pub(super) cancel_gate: Option<Arc<StepCancelGate>>,
