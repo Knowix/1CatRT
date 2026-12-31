@@ -13,7 +13,7 @@ use super::*;
 use crate::engine::EngineStats;
 use crate::request::{CancellationToken, FinishReason, GenerateRequest, SamplingParams};
 
-fn test_tokenizer() -> Arc<Tokenizer> {
+pub(super) fn test_tokenizer() -> Arc<Tokenizer> {
     let entries: Vec<String> = (0..64u32).map(|i| format!("\"t{i}\":{i}")).collect();
     let json = format!(
         r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{{"type":"WordLevel","vocab":{{{}}},"unk_token":"t0"}}}}"#,
@@ -22,7 +22,7 @@ fn test_tokenizer() -> Arc<Tokenizer> {
     Arc::new(Tokenizer::from_bytes(json.as_bytes()).unwrap())
 }
 
-fn large_prefill_cfg(tp_size: usize) -> SchedulerRebuildConfig {
+pub(super) fn large_prefill_cfg(tp_size: usize) -> SchedulerRebuildConfig {
     SchedulerRebuildConfig {
         block_size: 16,
         max_concurrency: 4,
@@ -44,7 +44,7 @@ fn large_prefill_cfg(tp_size: usize) -> SchedulerRebuildConfig {
     }
 }
 
-fn push_cancelable_req(
+pub(super) fn push_cancelable_req(
     shared: &SharedState,
     id: u64,
     prompt_tokens: Vec<i32>,

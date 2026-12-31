@@ -35,6 +35,7 @@ impl DeepseekV41Rank {
     pub(super) fn run_dspark_ctx_commit_raw(
         &self,
         sess: &Session,
+        comm: Option<&Comm>,
         count: i32,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -44,16 +45,19 @@ impl DeepseekV41Rank {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
 
-        linear_forward_fast(
-            &dspark.main_proj,
-            sess,
-            DevicePtr::from_buf(&dspark.d_aux_cat),
-            DeviceMutPtr::from_buf(&self.d_block_in),
-            count,
-            ws_ptr,
-            ws_bytes,
-            stream,
-        )?;
+        match &dspark.main_proj_col {
+            None => linear_forward_fast(
+                &dspark.main_proj,
+                sess,
+                DevicePtr::from_buf(&dspark.d_aux_cat),
+                DeviceMutPtr::from_buf(&self.d_block_in),
+                count,
+                ws_ptr,
+                ws_bytes,
+                stream,
+            )?,
+            Some(local) => self.dspark_main_proj_col(sess, comm, local, count, stream)?,
+        }
         ops_norm::rms_norm_fp16(
             &OnecatRmsNormDesc {
                 input: self.d_block_in.as_ptr(),
@@ -67,7 +71,7 @@ impl DeepseekV41Rank {
             },
             stream,
         )?;
-        let rope_ptr = DevicePtr::from_buf(&self.window_rope_cache);
+        let rope_ptr = self.window_rope_cache.ptr();
         for (li, layer) in dspark.layers.iter().enumerate() {
             linear_forward_fast(
                 &layer.wkv,
@@ -110,6 +114,18 @@ impl DeepseekV41Rank {
         positions: &[i32],
         stream: OnecatStream,
     ) -> Result<()> {
+        self.dspark_commit_context_kv_tp(sess, None, state_slots, positions, stream)
+    }
+
+    /// [`Self::dspark_commit_context_kv`] with the TP comm (needed when main_proj is Col-split).
+    pub(super) fn dspark_commit_context_kv_tp(
+        &mut self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        state_slots: &[i32],
+        positions: &[i32],
+        stream: OnecatStream,
+    ) -> Result<()> {
         let count = state_slots
             .len()
             .min(positions.len())
@@ -139,7 +155,7 @@ impl DeepseekV41Rank {
                 .ctx_runner
                 .launch_bucket(bucket, stream)?;
         } else {
-            self.run_dspark_ctx_commit_raw(sess, count as i32, stream)?;
+            self.run_dspark_ctx_commit_raw(sess, comm, count as i32, stream)?;
         }
         Ok(())
     }
@@ -163,17 +179,29 @@ impl DeepseekV41Rank {
         let ws_bytes = self.d_workspace.len();
         let hidden_elems = (t as usize) * (self.hidden_size as usize);
         let softmax_scale = (self.head_dim as f32).sqrt().recip();
-        let rope_ptr = DevicePtr::from_buf(&self.window_rope_cache);
+        let rope_ptr = self.window_rope_cache.ptr();
 
-        ops_tensor::embedding_lookup_fp16(
-            dspark.draft_tokens_ptr(),
-            dspark.embed_tokens,
-            DeviceMutPtr::from_buf(&self.d_block_in),
-            t,
-            self.hidden_size,
-            self.vocab_size,
-            stream,
-        )?;
+        if let Some(vp) = &self.embed_vp {
+            // Vocab-parallel table (VP_EMBED=1): same rows as the full table, one FP16 all-reduce.
+            vp.lookup(
+                tp_comm,
+                dspark.draft_tokens_ptr(),
+                DeviceMutPtr::from_buf(&self.d_block_in),
+                t,
+                self.hidden_size,
+                stream,
+            )?;
+        } else {
+            ops_tensor::embedding_lookup_fp16(
+                dspark.draft_tokens_ptr(),
+                dspark.embed_tokens,
+                DeviceMutPtr::from_buf(&self.d_block_in),
+                t,
+                self.hidden_size,
+                self.vocab_size,
+                stream,
+            )?;
+        }
         ops_mhc::hc_init_fp32(
             DevicePtr::from_buf(&self.d_block_in),
             DeviceMutPtr::from_buf(&self.d_hidden_fp32),
@@ -384,7 +412,12 @@ impl DeepseekV41Rank {
         // TP4 top-1 exchange (replaces 20 kernel launches + 5x 2-RTT AllGathers!).
         let p2p_ll = self.lm_head.p2p_ll_handle();
         let steps_i32 = steps as i32;
-        if self.tp_size == 1 || p2p_ll.is_some() {
+        // The persistent fast path has no probability output: ONECAT_DSV41_SPEC_CONF uses the
+        // per-step path below.
+        if dspark.conf_buf.is_none()
+            && dspark.markov_host.is_none()
+            && (self.tp_size == 1 || (p2p_ll.is_some() && !dspark.markov_force_gather))
+        {
             let p2p_raw = if self.tp_size > 1 {
                 p2p_ll.map_or(ptr::null_mut(), P2pLlHandle::raw)
             } else {
@@ -410,14 +443,17 @@ impl DeepseekV41Rank {
                 },
                 stream,
             )?;
+        } else if dspark.conf_buf.is_some() {
+            self.run_dspark_markov_conf(tp_comm, batch_size, steps_i32, ws_ptr, ws_bytes, stream)?;
         } else {
             for step in 0..steps_i32 {
+                let (embed, prev) = dspark.stage_markov_rows(b, stream)?;
                 ops_spec::spec_markov_step_local_argmax_bf16(
                     &OnecatSpecMarkovDesc {
                         base_logits_fp16: self.lm_head.d_logits.as_ptr(),
-                        markov_embed_fp16: dspark.markov_embed.as_ptr(),
+                        markov_embed_fp16: embed.as_ptr(),
                         markov_head_bf16: dspark.markov_head_bf16.as_ptr(),
-                        prev_or_anchor_tokens: dspark.markov_prev_ptr().as_typed_ptr::<i32>(),
+                        prev_or_anchor_tokens: prev.as_typed_ptr::<i32>(),
                         out_pair_fp32: DeviceMutPtr::from_buf(&dspark.d_markov_local_pair)
                             .as_typed_mut_ptr::<f32>(),
                         workspace: ws_ptr.as_mut_ptr(),
@@ -653,8 +689,33 @@ impl DeepseekV41Rank {
         if actual_b == 0 || self.dspark.is_none() {
             return Ok(None);
         }
-        let dummy_slot = self.dummy_state_slot;
         let (run_b, launch_key, eff_steps) = self.resolve_draft_launch(actual_b, draft_steps)?;
+        self.dspark_stage_draft_meta(
+            anchor_tokens,
+            anchor_positions,
+            state_slots,
+            run_b,
+            stream,
+            ev_meta_done,
+        )?;
+        self.launch_draft_and_enqueue_d2h(
+            sess, tp_comm, actual_b, run_b, launch_key, eff_steps, None, 0, stream,
+        )
+    }
+
+    /// Packs `[tokens, positions, slots, anchors, markov_prev]` for `anchor_tokens.len()` real
+    /// sequences padded with dummy ones to `run_b`, and uploads it in one H2D copy.
+    pub(super) fn dspark_stage_draft_meta(
+        &mut self,
+        anchor_tokens: &[i32],
+        anchor_positions: &[i32],
+        state_slots: &[i32],
+        run_b: usize,
+        stream: OnecatStream,
+        ev_meta_done: Option<&Event>,
+    ) -> Result<()> {
+        let actual_b = anchor_tokens.len();
+        let dummy_slot = self.dummy_state_slot;
         {
             let dspark = self.dspark_mut()?;
             for s in 0..actual_b {
@@ -689,9 +750,7 @@ impl DeepseekV41Rank {
                 ev.record(stream)?;
             }
         }
-        self.launch_draft_and_enqueue_d2h(
-            sess, tp_comm, actual_b, run_b, launch_key, eff_steps, None, 0, stream,
-        )
+        Ok(())
     }
 
     /// Runs `DSpark5` synchronously to draft 5 speculative tokens per sequence from

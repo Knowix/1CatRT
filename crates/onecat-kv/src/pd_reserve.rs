@@ -60,11 +60,8 @@ impl PagedKvPool {
         let Some(&id) = evicted.block_ids.first() else {
             return false;
         };
-        if let Some(&ev_hash) = evicted.hashes.first()
-            && let Some(ref mut l2) = self.hicache
-            && let Some(op) = l2.record_evict(ev_hash, id as usize, None, None)
-        {
-            self.pending_evict_ops.push(op);
+        if let Some(&ev_hash) = evicted.hashes.first() {
+            self.offload_block(ev_hash, id as usize);
         }
         self.evicted_hashes.extend(evicted.hashes);
         let blk = &mut self.blocks[id as usize];

@@ -396,7 +396,7 @@ impl SM70ExecutionPlan {
         // surface that here and plan with the budget that can actually be used.
         let (hicache_cpu_gb, hicache_note) = model_cfg
             .family
-            .resolve_hicache_cpu_gb(config.hicache_cpu_gb);
+            .resolve_hicache_cpu_gb(config.hicache_cpu_gb, config.pp_size);
         if let Some(note) = hicache_note {
             warn!("{note}");
         }
@@ -519,10 +519,7 @@ impl SM70ExecutionPlan {
         vram.validate_requested_max_context(&effective, model_cfg, dcp_size)?;
 
         let graph_buckets = if config.enable_cudagraph {
-            DEFAULT_GRAPH_BUCKETS
-                .into_iter()
-                .filter(|&b| b <= resolved_max_concurrency.max(1))
-                .collect()
+            crate::graph_rows::graph_buckets_from_env(resolved_max_concurrency)?
         } else {
             Vec::new()
         };
