@@ -292,6 +292,18 @@ pub fn attn_mla_dcp_int8(
     Ok(())
 }
 
+/// One head group against one key shard (`desc.q_fp16` = [rows, 16, 512]; O/LSE of that group only).
+/// Byte-identical to the group's slot of [`attn_mla_dcp_int8`]; needs dcp_size 4 and rows >= 16.
+#[inline]
+pub fn attn_mla_dcp_int8_one_group(
+    sess: &Session,
+    desc: &OnecatMlaDcpInt8AttnDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_mla_dcp_int8_one_group(sess.raw(), desc, stream) })?;
+    Ok(())
+}
+
 #[inline]
 pub fn attn_mla_dcp_int8_p2p(
     sess: &Session,
