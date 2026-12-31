@@ -281,6 +281,63 @@ pub fn spec_markov_pick_global_argmax(
     Ok(())
 }
 
+/// optb/w20-spec: local argmax plus the local sum of exp (4 floats per sequence in
+/// `out_pair_fp32`: value, id bits, sum_exp, 0). Same argmax as
+/// [`spec_markov_step_local_argmax_bf16`].
+#[inline]
+pub fn spec_markov_step_local_argmax_lse_bf16(
+    desc: &OnecatSpecMarkovDesc,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe { ffi::onecat_spec_markov_step_local_argmax_lse_bf16(desc, stream) })?;
+    Ok(())
+}
+
+/// optb/w20-spec: global pick over gathered 4-float quads, plus the drafter's top-1 probability
+/// of each draft in `conf_out` (`[num_seqs, block_size]` FP32).
+#[inline]
+pub fn spec_markov_pick_global_argmax_conf(
+    desc: &OnecatSpecMarkovDesc,
+    conf_out: DeviceMutPtr,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_markov_pick_global_argmax_conf(
+            desc,
+            conf_out.as_typed_mut_ptr::<f32>(),
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// optb/w21-relax (`ONECAT_DSV41_SPEC_RELAX`): per-row statistics of a vocab shard
+/// `[num_rows, local_vocab]` FP16 into `out` (`[num_rows, 8]` FP32): top-1 / top-2 (logit, global
+/// id bits), sum exp(l - m), sum exp(l - m) * (l - m), the draft's logit (or -inf), 0.
+#[inline]
+pub fn spec_relax_stats_fp16(
+    logits: DevicePtr,
+    draft_ids: DevicePtr,
+    out: DeviceMutPtr,
+    num_rows: i32,
+    local_vocab: i32,
+    vocab_offset: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_spec_relax_stats_fp16(
+            logits.as_ptr(),
+            draft_ids.as_typed_ptr::<i32>(),
+            out.as_typed_mut_ptr::<f32>(),
+            num_rows,
+            local_vocab,
+            vocab_offset,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn spec_markov_multi_step_bf16(
     desc: &OnecatSpecMarkovDesc,

@@ -28,6 +28,8 @@ pub(crate) struct BenchOptions<'a> {
     pub(crate) bench_sampling: SamplingParams,
     pub(crate) prefix_mode: BenchPrefixMode,
     pub(crate) spec_gpu_timing: bool,
+    /// (repeats, top-K logprobs) for `bench_greedy_diag`; (0, _) = off.
+    pub(crate) greedy_diag: (usize, usize),
     pub(crate) scheduler_policy: SchedulerPolicyConfig,
 }
 
@@ -405,6 +407,7 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
         bench_sampling,
         prefix_mode,
         spec_gpu_timing,
+        greedy_diag,
         scheduler_policy,
     } = opts;
     let engine = Arc::new(OnecatEngine::start_with_scheduler_config(
@@ -494,6 +497,12 @@ pub(crate) async fn run_bench(cfg: EngineConfig, opts: BenchOptions<'_>) -> Resu
             "MTP    : spec={spec_tag} mtp_steps={} rounds={} accepted={} avg_accept_len={:.2}",
             st.mtp_steps, rounds, accepted, avg_acc
         );
+    }
+
+    if greedy_diag.0 > 0 {
+        let (reps, k) = greedy_diag;
+        crate::bench_greedy_diag::run_greedy_diag(&engine, prompt, bench_sampling.seed, reps, k)
+            .await?;
     }
 
     // 2. Prefill & Decode throughput sweep

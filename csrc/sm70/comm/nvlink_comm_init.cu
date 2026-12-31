@@ -835,6 +835,22 @@ OnecatStatus p2p_barrier(OnecatComm comm, OnecatStream stream) {
 OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
                             void* recv_buf, size_t slice_count,
                             OnecatDtype dtype, OnecatStream stream) {
+  // Pair-first path first (bytes only, identical result); UNSUPPORTED -> flat.
+  if (slice_count != 0 && comm->p2p_group &&
+      comm->p2p_group->hgather.mode != HierGatherMode::OFF) {
+    const size_t eb = dtype_element_bytes(dtype);
+    if (eb != 0) {
+      const OnecatStatus hs =
+          hier_tp4_all_to_all(comm, send_buf, recv_buf, slice_count * eb, stream);
+      if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
+    }
+  }
+  return p2p_all_to_all_flat(comm, send_buf, recv_buf, slice_count, dtype, stream);
+}
+
+OnecatStatus p2p_all_to_all_flat(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t slice_count,
+                                 OnecatDtype dtype, OnecatStream stream) {
   if (slice_count == 0) {
     return ONECAT_OK;
   }
@@ -843,6 +859,13 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     detail::set_last_error("onecat_comm_all_to_all: unsupported dtype %d",
                            static_cast<int>(dtype));
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  // Prefill-sized slices: pipelined pair-first path (bytes only, identical
+  // output); UNSUPPORTED -> unchanged path below.
+  if (comm->p2p_group && comm->p2p_group->pcomm.mode != PcMode::OFF) {
+    const OnecatStatus ps =
+        prefill_bulk_all_to_all(comm, send_buf, recv_buf, slice_count * elem_bytes, stream);
+    if (ps != ONECAT_ERR_UNSUPPORTED) return ps;
   }
 
   auto& g = *comm->p2p_group;
@@ -858,8 +881,9 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
-    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4) {
+    // Host-mapped PCIe: same reasoning as p2p_all_gather (no per-word LL spin grid).
+    if (!g.host_mapped && (W == 2 || W == 4) && slice_bytes >= 8u &&
+        (slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= kAgLlChanU4) {
       if (W == 4) {
         p2p_alltoall_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(
             tbl, sb, rb, slice_bytes, self);
@@ -1282,6 +1306,17 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
     }
   }
 
+  // Optional switch-aware pair-first TP4 all_gather / all_to_all (init-time env
+  // + PCI topology probe); stays OFF and keeps the flat host-mapped path otherwise.
+  onecat::comm::hier_gather_setup(*group);
+
+  // Optional pipelined pair-first TP4 bulk collectives for prefill-sized calls
+  // (init-time env + PCI topology probe); stays OFF and keeps the flat path otherwise.
+  onecat::comm::prefill_comm_setup(*group);
+  // Optional switch-aware hierarchical TP4 AllReduce (init-time env + PCI
+  // topology probe); stays OFF and keeps the flat host-mapped path otherwise.
+  onecat::comm::hier_tp4_setup(*group);
+
   // Publish full-mesh peer pointer table to each rank's device memory.
   // In host_mapped mode, resolve each pinned portable buffer's device pointer
   // on rank `r`'s context via cudaHostGetDevicePointer.
@@ -1347,6 +1382,15 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       onecat::comm::preload_comm_allreduce_module(world_size);
       onecat::comm::preload_comm_fused_norm_module(world_size);
       onecat::comm::preload_comm_direct_push_module(world_size);
+      if (group->hgather.mode != onecat::comm::HierGatherMode::OFF) {
+        onecat::comm::preload_comm_hier_gather_module();
+      }
+      if (group->pcomm.mode != onecat::comm::PcMode::OFF) {
+        onecat::comm::preload_comm_prefill_bulk_module();
+      }
+      if (group->hier.mode != onecat::comm::HierTp4Mode::OFF) {
+        onecat::comm::preload_comm_hier_module();
+      }
       (void)cudaGetLastError();
     }
   }
