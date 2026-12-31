@@ -6,6 +6,7 @@ pub mod backend;
 pub mod capabilities;
 mod capacity;
 pub mod config;
+pub mod dsv41_nodcp;
 pub mod inkling2_layout;
 pub mod lane;
 pub mod mistral5_config;
