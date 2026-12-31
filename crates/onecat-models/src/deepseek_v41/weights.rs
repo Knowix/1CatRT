@@ -39,7 +39,8 @@ use super::weight_block::WeightBlocks;
 /// `ONECAT_EXL3_PLACEMENT=<map>` (EP only): expert -> rank per layer instead of the LPT default
 /// (W9) and, optionally, other EXL3 checkpoints for some experts (W10, e.g. higher-K copies of
 /// hot experts; `onecat_exl3::placement`). Refused when a rank would hold more routed bytes than
-/// the fullest LPT rank plus `ONECAT_EXL3_PLACEMENT_SLACK_MIB` (default 0).
+/// it does under LPT; with `ONECAT_EXL3_PLACEMENT_SLACK_MIB` set, than the fullest LPT rank plus
+/// that slack. Maps for the shortest barrier wait: `dsv41_ep_place --objective barrier` (#90).
 pub(super) type Exl3Source = (
     ShardedSafetensors,
     BTreeMap<String, Exl3Linear>,
@@ -77,25 +78,25 @@ fn open_placement(
         packs: &packs,
     };
     let pb = placement_bytes(&src, &map, 0..map.num_layers())?;
-    let slack_mib: u64 = match std::env::var("ONECAT_EXL3_PLACEMENT_SLACK_MIB") {
-        Ok(v) => v
-            .parse()
-            .map_err(|e| anyhow::anyhow!("ONECAT_EXL3_PLACEMENT_SLACK_MIB={v}: {e}"))?,
-        Err(_) => 0,
+    let slack_mib: Option<u64> = match std::env::var("ONECAT_EXL3_PLACEMENT_SLACK_MIB") {
+        Ok(v) => Some(
+            v.parse()
+                .map_err(|e| anyhow::anyhow!("ONECAT_EXL3_PLACEMENT_SLACK_MIB={v}: {e}"))?,
+        ),
+        Err(_) => None,
     };
+    pb.check_budget(slack_mib)?;
     let mib = |b: &[u64]| -> Vec<f64> { b.iter().map(|&x| x as f64 / 1048576.0).collect() };
-    anyhow::ensure!(
-        pb.excess_over_lpt() <= slack_mib << 20,
-        "placement map puts {:.1} MiB more routed experts on a rank than the fullest LPT rank \
-         (map {:?} MiB, LPT {:?} MiB, slack {slack_mib} MiB)",
-        pb.excess_over_lpt() as f64 / 1048576.0,
-        mib(&pb.map),
-        mib(&pb.lpt)
-    );
+    if pb.moved == 0 {
+        tracing::warn!("EXL3 placement map equals the LPT default: it changes nothing");
+    }
     tracing::info!(
         path = %Path::new(&path).display(),
         fnv64 = format!("{:016x}", fnv64(text.as_bytes())),
+        tp = map.tp,
         layers = map.num_layers(),
+        moved_experts = pb.moved,
+        total_experts = map.num_layers() * map.num_experts,
         sources = ?packs.iter().map(|p| p.dir.display().to_string()).collect::<Vec<_>>(),
         upgraded_experts = map.upgrades.len(),
         map_mib = ?mib(&pb.map),

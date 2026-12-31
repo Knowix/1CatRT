@@ -9,12 +9,14 @@
 //   route_log   router-id log format (W9) and per-layer routes
 //   placement   EP placement map file (expert -> rank per layer), LPT map, byte budget
 //   ep_opt      EP placement optimizer by routing frequency and co-routing
+//   ep_balance  EP placement for the shortest barrier wait at 1-4 rows, and its replay scores
 //   mtp         DSpark drafter (`mtp.*`) load plan: roles, EP experts, dense FP8 jobs, per-rank bytes
 //   engram_gguf Engram rows read in place from a Q5_K GGUF (pread + RAM cache + reference dequant)
 
 pub mod dense;
 pub mod dsv41;
 pub mod engram_gguf;
+pub mod ep_balance;
 pub mod ep_opt;
 pub mod exl3;
 pub mod expert_pack;
