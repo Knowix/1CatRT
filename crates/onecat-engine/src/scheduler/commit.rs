@@ -906,6 +906,9 @@ impl ContinuousScheduler {
 
             let old_kv_len = seq.kv_len;
             self.adaptive_spec.observe_round(seq.req.id, j, k);
+            if self.spec_solo.is_some_and(|s| s.multi >= 2) {
+                self.multi_gate.observe(seq.req.id, j); // W30 spec_multi.rs
+            }
             stats.mtp_rounds += 1;
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;
@@ -1092,6 +1095,9 @@ impl ContinuousScheduler {
 
             let old_kv_len = seq.kv_len;
             self.adaptive_spec.observe_round(seq.req.id, j, k);
+            if self.spec_solo.is_some_and(|s| s.multi >= 2) {
+                self.multi_gate.observe(seq.req.id, j); // W30 spec_multi.rs
+            }
             stats.mtp_rounds += 1;
             stats.mtp_draft_proposed += k;
             stats.mtp_draft_accepted += j;

@@ -47,8 +47,7 @@ impl PagedKvPool {
     }
 
     fn take_unhashed_for_shard(&mut self, shard: usize) -> Option<i32> {
-        let id = self.free_unhashed_shards[shard].pop_front()?;
-        self.free_unhashed_count -= 1;
+        let id = self.pop_free_unhashed(shard)?;
         let blk = &mut self.blocks[id as usize];
         debug_assert!(blk.ref_count == 0 && !blk.in_radix);
         blk.ref_count = 1;
@@ -60,19 +59,14 @@ impl PagedKvPool {
         let Some(&id) = evicted.block_ids.first() else {
             return false;
         };
-        if let Some(&ev_hash) = evicted.hashes.first()
-            && let Some(ref mut l2) = self.hicache
-            && let Some(op) = l2.record_evict(ev_hash, id as usize, None, None)
-        {
-            self.pending_evict_ops.push(op);
+        if let Some(&ev_hash) = evicted.hashes.first() {
+            self.offload_block(ev_hash, id as usize);
         }
         self.evicted_hashes.extend(evicted.hashes);
         let blk = &mut self.blocks[id as usize];
         debug_assert!(blk.ref_count == 0 && blk.in_radix);
         blk.in_radix = false;
-        let shard = (id as usize) % self.dcp_size;
-        self.free_unhashed_shards[shard].push_back(id);
-        self.free_unhashed_count += 1;
+        self.push_free_unhashed(id);
         true
     }
 
