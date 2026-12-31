@@ -6588,6 +6588,14 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_hier_all_reduce_add_fp32(
+        comm: OnecatComm,
+        send_fp32: *const f32,
+        add_fp16: *const c_void,
+        recv_fp32: *mut f32,
+        count: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_broadcast(
         comm: OnecatComm,
         buf: *mut c_void,
