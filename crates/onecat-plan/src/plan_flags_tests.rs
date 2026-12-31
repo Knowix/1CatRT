@@ -170,7 +170,7 @@ fn dsv41_reports_the_fixed_int8_kv_codec_and_rejects_other_codecs() {
 }
 
 #[test]
-fn dsv41_drops_the_hicache_budget_and_reports_zero() {
+fn dsv41_pipeline_split_drops_the_hicache_budget_and_reports_zero() {
     let plain = dsv41_plan(&dsv41_pp4_tp4_cfg()).unwrap();
     let with_hicache = dsv41_plan(&EngineConfig {
         hicache_cpu_gb: 64.0,
@@ -178,7 +178,7 @@ fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     })
     .unwrap();
 
-    // The family has no host KV offload path, so rank init never allocates an L2 slab.
+    // The stages of a pipeline split hold different layouts, so no rank allocates an L2 slab.
     assert_eq!(with_hicache.hicache_cpu_gb, 0.0);
     assert_eq!(with_hicache.vram.num_kv_blocks, plain.vram.num_kv_blocks);
     assert_eq!(with_hicache.vram.kv_cache_bytes, plain.vram.kv_cache_bytes);
