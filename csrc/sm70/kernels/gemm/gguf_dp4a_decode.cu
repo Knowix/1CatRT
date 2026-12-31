@@ -43,6 +43,12 @@ using onecat::sm70::gguf::load_u32_b4;
 using onecat::sm70::gguf::unpack_k4_scale_min;
 using onecat::sm70::gguf::unpack_q3_scale;
 
+// Elements in the whole blocks that cover [k_offset, k_offset + k).
+inline int padded_k(OnecatGgmlType type, int k_offset, int k) {
+  const int qk = ggml_type_block_elems(type);
+  return ceil_div(k_offset + k, qk) * qk;
+}
+
 constexpr int kMaxSmemQ8Groups = 256;  // 256 * 36B = 9 KiB per Split-K slice.
 
 // ============================================================================
@@ -780,7 +786,7 @@ template <OnecatGgmlType Type, int kTileM, bool FuseSilu>
 __global__ __launch_bounds__(128, 4) void gguf_dp4a_gemv_kernel(
     const BlockQ8_1* __restrict__ x_q8, const uint8_t* __restrict__ weight,
     const half* __restrict__ bias, half* __restrict__ output, int m, int n_out,
-    int num_groups, size_t row_bytes) {
+    int num_groups, size_t row_bytes, int w_g0) {
   using Fmt = GgufFormat<Type>;
   constexpr int kAllocWords = (Fmt::kSmemBookWords > 0) ? Fmt::kSmemBookWords : 1;
   __shared__ __align__(16) uint32_t s_book[kAllocWords];
@@ -814,7 +820,7 @@ __global__ __launch_bounds__(128, 4) void gguf_dp4a_gemv_kernel(
     float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
     for (int g = lane; g < num_groups; g += 32) {
       Fmt::template dot_group_multi<kTileM>(
-          w_row0, g, x0 + g, x1 ? (x1 + g) : nullptr, x2 ? (x2 + g) : nullptr,
+          w_row0, w_g0 + g, x0 + g, x1 ? (x1 + g) : nullptr, x2 ? (x2 + g) : nullptr,
           x3 ? (x3 + g) : nullptr, s_book, g0, g1, g2, g3);
     }
     g0 = warp_reduce_sum(g0);
@@ -826,7 +832,7 @@ __global__ __launch_bounds__(128, 4) void gguf_dp4a_gemv_kernel(
     if constexpr (FuseSilu) {
       for (int g = lane; g < num_groups; g += 32) {
         Fmt::template dot_group_multi<kTileM>(
-            w_row1, g, x0 + g, x1 ? (x1 + g) : nullptr, x2 ? (x2 + g) : nullptr,
+            w_row1, w_g0 + g, x0 + g, x1 ? (x1 + g) : nullptr, x2 ? (x2 + g) : nullptr,
             x3 ? (x3 + g) : nullptr, s_book, u0, u1, u2, u3);
       }
       u0 = warp_reduce_sum(u0);
@@ -976,10 +982,12 @@ OnecatStatus launch_m1_adaptive_typed(const void* input, const void* weight,
 template <OnecatGgmlType Type>
 OnecatStatus launch_dp4a_gemv_typed(const BlockQ8_1* x_q8, const void* weight,
                                     const void* bias, void* output, int m,
-                                    int n_out, int k, bool fuse_silu_mul,
+                                    int n_out, int k, int k_offset,
+                                    bool fuse_silu_mul,
                                     cudaStream_t cu_stream) {
   const int num_groups = k / 32;
-  const size_t row_bytes = ggml_row_bytes(Type, k);
+  const int w_g0 = k_offset / 32;
+  const size_t row_bytes = ggml_row_bytes(Type, padded_k(Type, k_offset, k));
   const int grid_x = ceil_div(n_out, 4);
   const auto* w_u8 = static_cast<const uint8_t*>(weight);
   const auto* b_h = static_cast<const half*>(bias);
@@ -988,19 +996,19 @@ OnecatStatus launch_dp4a_gemv_typed(const BlockQ8_1* x_q8, const void* weight,
   if (m == 1) {
     if (!fuse_silu_mul) {
       gguf_dp4a_gemv_kernel<Type, 1, false><<<dim3(grid_x, 1, 1), 128, 0, cu_stream>>>(
-          x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes);
+          x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes, w_g0);
     } else {
       gguf_dp4a_gemv_kernel<Type, 1, true><<<dim3(grid_x, 1, 1), 128, 0, cu_stream>>>(
-          x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes);
+          x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes, w_g0);
     }
   } else {
     const dim3 grid(grid_x, std::min<int>(ceil_div(m, 4), 65535), 1);
     if (!fuse_silu_mul) {
       gguf_dp4a_gemv_kernel<Type, 4, false><<<grid, 128, 0, cu_stream>>>(
-          x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes);
+          x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes, w_g0);
     } else {
       gguf_dp4a_gemv_kernel<Type, 4, true><<<grid, 128, 0, cu_stream>>>(
-          x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes);
+          x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes, w_g0);
     }
   }
   return check_kernel_launch("gguf_dp4a_gemv_kernel");
@@ -1102,7 +1110,9 @@ OnecatStatus run_gguf_dp4a_path(OnecatSession sess,
 
   // Use Split-K SMEM kernel when N is small (under-saturates 80 SMs with 4 rows/CTA);
   // for N >= 1024 the L2-cached Q8_1 GEMV already launches >= 256 CTAs with higher occupancy.
-  if (m == 1 && n_out < 1024) {
+  // It splits K on whole blocks, so rows that start or end inside one take the GEMV.
+  if (m == 1 && n_out < 1024 &&
+      padded_k(desc->ggml_type, desc->k_offset, k) == k) {
     bool handled = false;
     OnecatStatus st = ONECAT_DISPATCH_GGML_TYPE(
         desc->ggml_type, launch_m1_adaptive_typed, desc->input, desc->weight,
@@ -1115,7 +1125,8 @@ OnecatStatus run_gguf_dp4a_path(OnecatSession sess,
     return ONECAT_DISPATCH_GGML_TYPE(
         desc->ggml_type, launch_dp4a_gemv_typed,
         static_cast<const BlockQ8_1*>(desc->input), desc->weight, desc->bias,
-        desc->output, m, n_out, k, desc->fuse_silu_mul, cu_stream);
+        desc->output, m, n_out, k, desc->k_offset, desc->fuse_silu_mul,
+        cu_stream);
   }
 
   const size_t q8_row_bytes = static_cast<size_t>(k / 32) * sizeof(BlockQ8_1);
@@ -1140,7 +1151,7 @@ OnecatStatus run_gguf_dp4a_path(OnecatSession sess,
         desc->ggml_type, launch_dp4a_gemv_typed,
         static_cast<const BlockQ8_1*>(scratch), desc->weight, desc->bias,
         out_fp16 + static_cast<size_t>(m0) * n_out, cur_m, n_out, k,
-        desc->fuse_silu_mul, cu_stream);
+        desc->k_offset, desc->fuse_silu_mul, cu_stream);
     if (st != ONECAT_OK) return st;
   }
   return ONECAT_OK;
@@ -1257,9 +1268,14 @@ extern "C" OnecatStatus onecat_gemm_gguf(OnecatSession sess,
     return ONECAT_ERR_UNSUPPORTED;
   }
   const int qk = ggml_type_block_elems(desc->ggml_type);
-  if ((desc->k % qk) != 0) {
+  const bool k_sliced = desc->k_offset != 0 || (desc->k % qk) != 0;
+  if (desc->k_offset < 0 || desc->k_offset >= qk ||
+      ((desc->k | desc->k_offset) & 31) != 0 ||
+      (k_sliced && desc->fuse_silu_mul)) {
     onecat::detail::set_last_error(
-        "onecat_gemm_gguf: k (%d) must be a multiple of %d", desc->k, qk);
+        "onecat_gemm_gguf: k (%d) and k_offset (%d) must be multiples of 32 "
+        "with k_offset < %d, and whole blocks when fuse_silu_mul is set",
+        desc->k, desc->k_offset, qk);
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->fuse_silu_mul && (desc->n & 1) != 0) {
@@ -1283,18 +1299,20 @@ extern "C" OnecatStatus onecat_gemm_gguf(OnecatSession sess,
   const int m = desc->m;
   const int n = desc->n;
   const int k = desc->k;
-  const size_t row_bytes = ggml_row_bytes(desc->ggml_type, k);
+  const int w_k = padded_k(desc->ggml_type, desc->k_offset, k);
+  const size_t row_bytes = ggml_row_bytes(desc->ggml_type, w_k);
   const auto* weight_u8 = static_cast<const uint8_t*>(desc->weight);
   auto* out_ptr = static_cast<half*>(desc->output);
 
   if (!desc->fuse_silu_mul) {
-    const size_t bytes_per_row_fp16 = static_cast<size_t>(k) * sizeof(half);
+    const size_t bytes_per_row_fp16 = static_cast<size_t>(w_k) * sizeof(half);
     size_t chunk_n = desc->workspace_bytes / bytes_per_row_fp16;
     if (chunk_n == 0) return run_gguf_dp4a_path(sess, desc, stream, cu_stream);
     if (chunk_n > static_cast<size_t>(n)) chunk_n = static_cast<size_t>(n);
     auto* w_buf = static_cast<half*>(desc->workspace);
 
-    if (chunk_n == static_cast<size_t>(n)) {
+    // onecat_gemm_fp16 needs packed rows; K-sliced rows use the lda below.
+    if (chunk_n == static_cast<size_t>(n) && !k_sliced) {
       OnecatStatus st = onecat_dequant_gguf_to_fp16(desc->weight, w_buf, n, k,
                                                     desc->ggml_type, stream);
       if (st != ONECAT_OK) return st;
@@ -1312,14 +1330,14 @@ extern "C" OnecatStatus onecat_gemm_gguf(OnecatSession sess,
     for (int n0 = 0; n0 < n; n0 += static_cast<int>(chunk_n)) {
       const int cur = std::min<int>(static_cast<int>(chunk_n), n - n0);
       st = onecat_dequant_gguf_to_fp16(
-          weight_u8 + static_cast<size_t>(n0) * row_bytes, w_buf, cur, k,
+          weight_u8 + static_cast<size_t>(n0) * row_bytes, w_buf, cur, w_k,
           desc->ggml_type, stream);
       if (st != ONECAT_OK) return st;
       st = check_cublas(
           cublasGemmEx(cublas, CUBLAS_OP_T, CUBLAS_OP_N, cur, m, k, &alpha,
-                       w_buf, CUDA_R_16F, k, desc->input, CUDA_R_16F, k, &beta,
-                       out_ptr + n0, CUDA_R_16F, n, CUBLAS_COMPUTE_32F,
-                       CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                       w_buf + desc->k_offset, CUDA_R_16F, w_k, desc->input,
+                       CUDA_R_16F, k, &beta, out_ptr + n0, CUDA_R_16F, n,
+                       CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
           "onecat_gemm_gguf prefill cublasGemmEx");
       if (st != ONECAT_OK) return st;
       if (desc->bias != nullptr) {

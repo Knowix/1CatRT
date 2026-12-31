@@ -558,7 +558,8 @@ fn extract_gguf_spec(src: &GgufSource, tp_size: usize) -> Result<GgufModelSpec> 
     }
     let has_output_weight = src.meta("output.weight").is_some();
     let lm_head_sharded = has_output_weight && tp_size > 1 && vocab_size.is_multiple_of(tp_size);
-    let (primary_ggml_quant, avg_bits_per_weight) = summarize_layer0_quant(src, tp_size);
+    let (primary_ggml_quant, avg_bits_per_weight) =
+        summarize_layer0_quant(src, tp_size, num_experts == 0 && !has_gdn && !has_hc);
 
     Ok(GgufModelSpec {
         gguf_arch,
@@ -598,7 +599,11 @@ fn extract_gguf_spec(src: &GgufSource, tp_size: usize) -> Result<GgufModelSpec> 
     })
 }
 
-fn summarize_layer0_quant(src: &GgufSource, tp_size: usize) -> (Option<String>, f32) {
+fn summarize_layer0_quant(
+    src: &GgufSource,
+    tp_size: usize,
+    half_blocks: bool,
+) -> (Option<String>, f32) {
     let keys = [
         ("blk.0.attn_q.weight", false),
         ("blk.0.attn_qkv.weight", false),
@@ -629,12 +634,12 @@ fn summarize_layer0_quant(src: &GgufSource, tp_size: usize) -> (Option<String>, 
         } else {
             inner
         };
-        let bpw = if let Some(tag) = can_pack_native_gguf(m.dtype, 0, k_loc) {
+        let bpw = if let Some((tag, _, read)) = native_k_slice(m.dtype, 0, k_loc, half_blocks) {
             if elems > best_elems {
                 best_elems = elems;
                 primary = Some(tag.strip_prefix("gguf_").unwrap_or(tag).to_string());
             }
-            m.dtype.bits_per_weight() as f64
+            m.dtype.bits_per_weight() as f64 * read as f64 / k_loc as f64
         } else {
             16.0
         };
@@ -658,6 +663,28 @@ pub(super) fn can_pack_native_gguf(
     let tag = dtype.onecw_gguf_dtype_str()?;
     let blk = dtype.block_elements();
     (col_start.is_multiple_of(blk) && col_count.is_multiple_of(blk)).then_some(tag)
+}
+
+/// Native K-slice of `[col_start, col_start + col_count)`: dtype tag plus the first column and the
+/// number of columns to read. With `half_blocks` the slice may start or end halfway through a
+/// 256-element superblock; the read then covers whole superblocks and is equally large on every rank.
+pub(super) fn native_k_slice(
+    dtype: SourceDtype,
+    col_start: usize,
+    col_count: usize,
+    half_blocks: bool,
+) -> Option<(&'static str, usize, usize)> {
+    let blk = dtype.block_elements();
+    if let Some(tag) = can_pack_native_gguf(dtype, col_start, col_count) {
+        return Some((tag, col_start, col_count));
+    }
+    let half = blk / 2;
+    if !half_blocks || blk != 256 || col_count % blk != half || !col_start.is_multiple_of(half) {
+        return None;
+    }
+    let start = col_start / blk * blk;
+    let end = (col_start + col_count).next_multiple_of(blk);
+    Some((dtype.onecw_gguf_dtype_str()?, start, end - start))
 }
 
 /// Read-only GGUF metadata inspection that synthesizes HuggingFace `config.json` in memory

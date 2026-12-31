@@ -3427,6 +3427,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatGemmGgufDesc, fuse_silu_mul),
     ),
     (
+        "OnecatGemmGgufDesc",
+        Some("k_offset"),
+        offset_of!(ffi::OnecatGemmGgufDesc, k_offset),
+    ),
+    (
         "OnecatGemmBf16Desc",
         None,
         size_of::<ffi::OnecatGemmBf16Desc>(),

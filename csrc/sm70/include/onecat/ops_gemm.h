@@ -470,6 +470,8 @@ typedef struct OnecatGemmGgufDesc {
   OnecatGgmlType ggml_type;  // All 15 native SM70 formats (Q4_0..IQ1_M incl. IQ3_S)
   bool input_is_q8_1;        // true = `input` is pre-quantized Q8_1 (36B per 32 elems)
   bool fuse_silu_mul;        // true = gate+up [2*N_out, K] -> silu(gate)*up [M, N_out]
+  int32_t k_offset;          // Elements to skip in each row's first block (multiple of 32).
+                             // Rows then hold ceil((k_offset + k) / block) blocks.
 } OnecatGemmGgufDesc;
 
 OnecatStatus onecat_gguf_quantize_q8_1(const void* input_fp16, void* out_q8_1,
