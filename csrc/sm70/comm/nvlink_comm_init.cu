@@ -628,7 +628,13 @@ OnecatStatus p2p_pair_exchange(OnecatComm comm, const void* send_buf,
   if (g.has_device_comm()) {
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf), *sdst = static_cast<uint8_t*>(self_dst);
-    if (nbytes <= kPairLlMaxPayload && (nbytes & 7u) == 0u) {
+    if (g.host_mapped) {
+      // PCIe: no per-word LL spin (every poll is a PCIe read of host RAM). The
+      // bulk kernel polls one flag per block, so size the grid to the payload.
+      const int blocks = (nbytes <= 4096u) ? 1 : std::min(choose_ar_blocks(nbytes, 16), kPairBulkBlocks);
+      const int threads = (nbytes <= 128u) ? 32 : ((nbytes <= 4096u) ? 128 : kThreadsPerBlock);
+      p2p_pair_exchange_bulk_kernel<<<blocks, threads, 0, cu_stream>>>(g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
+    } else if (nbytes <= kPairLlMaxPayload && (nbytes & 7u) == 0u) {
       p2p_pair_exchange_kernel<<<kPairLlBlocks, 256, 0, cu_stream>>>(g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
     } else {
       p2p_pair_exchange_bulk_kernel<<<kPairBulkBlocks, 256, 0, cu_stream>>>(g.dev_tables[self], sb, rb, sdst, nbytes, self, peer_rank);
@@ -858,8 +864,9 @@ OnecatStatus p2p_all_to_all(OnecatComm comm, const void* send_buf,
     const P2PDevTable* tbl = g.dev_tables[self];
     const auto* sb = static_cast<const uint8_t*>(send_buf);
     auto* rb = static_cast<uint8_t*>(recv_buf);
-    if ((W == 2 || W == 4) && slice_bytes >= 8u && (slice_bytes & 7u) == 0u &&
-        (slice_bytes >> 3) <= kAgLlChanU4) {
+    // Host-mapped PCIe: no per-word LL spin grid (see p2p_all_gather).
+    if (!g.host_mapped && (W == 2 || W == 4) && slice_bytes >= 8u &&
+        (slice_bytes & 7u) == 0u && (slice_bytes >> 3) <= kAgLlChanU4) {
       if (W == 4) {
         p2p_alltoall_ll_kernel<4><<<kAgLlBlocks, kAgLlThreads, 0, cu_stream>>>(
             tbl, sb, rb, slice_bytes, self);
