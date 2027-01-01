@@ -63,6 +63,7 @@ impl DeepseekV41Rank {
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
         if run_ingress {
+            self.stage_rope_rows(num_tokens, stream)?;
             if self.is_first_stage() {
                 if let Some(vp) = &self.embed_vp {
                     vp.lookup(
