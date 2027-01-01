@@ -63,6 +63,7 @@ impl DeepseekV41Rank {
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
         if run_ingress {
+            self.stage_rope_rows(num_tokens, stream)?;
             if self.is_first_stage() {
                 if let Some(vp) = &self.embed_vp {
                     vp.lookup(
@@ -616,16 +617,21 @@ impl ModelRunner for DeepseekV41Rank {
     }
 
     fn has_mtp(&self) -> bool {
-        self.spec.is_some()
+        self.own_drafter().is_some()
     }
 
     fn mtp_steps(&self) -> usize {
-        self.spec.as_ref().map_or(0, |s| s.cfg.k)
+        self.own_drafter().map_or(0, |s| s.cfg.k)
     }
 
     fn mtp_max_batch(&self) -> usize {
-        self.spec.as_ref().map_or(0, |s| s.max_batch)
+        self.own_drafter().map_or(0, |s| s.max_batch)
     }
+
+    fn prompt_lookup(&self) -> Option<crate::LookupCaps> {
+        self.host_lookup_caps()
+    }
+
     fn spec_solo(&self) -> Option<crate::SpecSolo> {
         super::spec_solo::runner_spec_solo(self.spec.as_ref(), self.graph_max_kv_len)
     }
@@ -733,11 +739,6 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
         self.lend_check_drafter("round")?;
-        // CP-81 F-2: a cut round of 2+ chats that got no sync (all its chats finished) must not leave its row
-        // stride behind for a later eager round.
-        if let Ok(s) = self.spec_mut() {
-            s.cut_w1 = None;
-        }
         match self.spec_graph_round(sess, comm, graph_cache, round, bucket_size, stream)? {
             Some(out) => Ok(out),
             None => self.spec_execute_round(sess, comm, round, stream),

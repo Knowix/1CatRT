@@ -8,6 +8,7 @@ use onecat_ops::{
     Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatMtpCommitSyncDesc, OnecatStream, Session,
 };
 
+use crate::prompt_lookup::splice_device_rows;
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput,
     StepInput, spec_graph_key,
@@ -441,6 +442,12 @@ impl Qwen35DenseRank {
         if let Some((dk, vk)) = split_graphs {
             graph_cache.launch(dk, stream)?;
             self.spec_timer.mark_after_draft(stream)?;
+            splice_device_rows(
+                round,
+                &self.mtp_ref()?.d_round_out,
+                Some(&self.step_io.d_token_ids),
+                stream,
+            )?;
             graph_cache.launch(vk, stream)?;
         } else {
             // Step D: Run K - 1 autoregressive MTP Draft steps (s = 1..K) with ZERO H2D/D2D memcpys!
@@ -479,6 +486,12 @@ impl Qwen35DenseRank {
 
             // Step E: Target Verify (64 layers, B*(K+1) tokens, zero-copy GDN out_state_slots!)
             self.spec_timer.mark_after_draft(stream)?;
+            splice_device_rows(
+                round,
+                &self.mtp_ref()?.d_round_out,
+                Some(&self.step_io.d_token_ids),
+                stream,
+            )?;
             match if use_graph { verify_key } else { None } {
                 Some(key) if graph_cache.has(key) => {
                     graph_cache.launch(key, stream)?;

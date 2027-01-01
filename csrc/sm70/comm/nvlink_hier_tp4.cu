@@ -28,6 +28,9 @@
 // when the element count (grid size) changes between calls. Writers re-stamp
 // every slot of their block on calls 0 and 1 mod 16,384, so a stale word is at
 // most 16,386 calls old and a 16-bit tag never aliases.
+// ONECAT_HIER_TP4_F32PACK=1 (off by default) sends 3 x FP32 as 2 words of 48 bits + a
+// 16-bit tag instead of 3 words (nvlink_hier_f32pack.cuh): same calls, same sum order,
+// same bits, 2/3 of the bytes on every link. It takes over the FP32 inboxes and counters.
 // Spins are bounded (~2 s). On timeout the shared pinned abort word is raised
 // (sticky). A block that saw a failed wait, or found the abort word set at
 // kernel start, writes NaN to all of its outputs: no call ever returns stale
@@ -45,7 +48,15 @@ namespace onecat::comm {
 
 namespace {
 
-enum HierFmt : int { kFmtH16 = 0, kFmtH16Exact = 1, kFmtF32 = 2 };
+enum HierFmt : int {
+  kFmtH16 = 0,
+  kFmtH16Exact = 1,
+  kFmtF32 = 2,
+  kFmtF32Pack = 3,     // packed FP32 wire
+  kFmtF32PackAdd = 4,  // the same, input = FP32 `in` + FP16 `add`
+};
+constexpr int kHierPlainFmts = 3;
+constexpr int kHierFmts = 5;
 
 constexpr long long kHierSpinCycles = 3000000000LL;  // ~2 s at 1.4-1.5 GHz
 constexpr uint32_t kHierStampMask = 0x3FFEu;          // calls 0,1 mod 16384
@@ -151,12 +162,27 @@ __device__ __forceinline__ void hier_store_unit(void* out, int u, int count,
   }
 }
 
-// Push one unit (raw inputs or finals) as 1 H16 word or 3 F32 words.
-template <bool F32>
+// in[e] + add[e], the FP32 sum v41_add_fp32_fp16_kernel writes.
+__device__ __forceinline__ void hier_add_unit(const void* add, int u, int count,
+                                              uint32_t (&b)[3]) {
+#pragma unroll
+  for (int j = 0; j < 3; ++j) {
+    const int e = u * 3 + j;
+    if (e < count) {
+      b[j] = __float_as_uint(__uint_as_float(b[j]) + h2f(static_cast<const uint16_t*>(add)[e]));
+    }
+  }
+}
+
+// Push one unit (raw inputs or finals) as 1 H16 word, 3 F32 words or 2 packed F32 words.
+template <bool F32, bool PACK = false>
 __device__ __forceinline__ void hier_push_unit(uint64_t* dst,
                                                const uint32_t (&b)[3],
                                                uint32_t tag) {
-  if constexpr (F32) {
+  if constexpr (PACK) {
+    hv_st(dst, hier_f32p_w0(b[0], b[1], tag));
+    hv_st(dst + kHierPlane, hier_f32p_w1(b[1], b[2], tag));
+  } else if constexpr (F32) {
     hv_st(dst, pack_f1(b[0], tag));
     hv_st(dst + kHierPlane, pack_f1(b[1], tag));
     hv_st(dst + 2 * kHierPlane, pack_f1(b[2], tag));
@@ -165,13 +191,18 @@ __device__ __forceinline__ void hier_push_unit(uint64_t* dst,
   }
 }
 
-template <bool F32>
+template <bool F32, bool PACK = false>
 __device__ __forceinline__ bool hier_recv_unit(const uint64_t* src, uint32_t tag,
                                                uint32_t* abort_flag,
                                                uint32_t (&b)[3]) {
   uint64_t w = 0;
   bool ok = true;
-  if constexpr (F32) {
+  if constexpr (PACK) {
+    uint64_t w1 = 0;
+    ok = hier_wait<false>(src, tag, abort_flag, w);
+    ok = ok && hier_wait<false>(src + kHierPlane, tag, abort_flag, w1);
+    hier_f32p_unpack(w, w1, b);
+  } else if constexpr (F32) {
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
       ok = ok && hier_wait<true>(src + j * kHierPlane, tag, abort_flag, w);
@@ -188,8 +219,10 @@ __device__ __forceinline__ bool hier_recv_unit(const uint64_t* src, uint32_t tag
 template <int FMT>
 __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel(
     HierTp4Args a) {
-  constexpr bool kF32 = (FMT == kFmtF32);
-  constexpr size_t kW2 = kF32 ? 3u : (FMT == kFmtH16Exact ? 2u : 1u);  // L2 planes
+  constexpr bool kPack = (FMT == kFmtF32Pack || FMT == kFmtF32PackAdd);
+  constexpr bool kF32 = (FMT == kFmtF32) || kPack;
+  constexpr size_t kW2 =
+      kPack ? 2u : (kF32 ? 3u : (FMT == kFmtH16Exact ? 2u : 1u));  // L2 planes
 
   const uint32_t seq = hv_ld_u32(a.ctr + blockIdx.x);
   // Sticky abort: one pinned-host read per block, issued now, consumed at the end
@@ -210,18 +243,22 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
   uint32_t mine[3], prt[3];
   hier_load_unit<kF32>(a.in, u_own, a.count, mine);
   hier_load_unit<kF32>(a.in, u_prt, a.count, prt);
+  if constexpr (FMT == kFmtF32PackAdd) {
+    hier_add_unit(a.add, u_own, a.count, mine);
+    hier_add_unit(a.add, u_prt, a.count, prt);
+  }
 
   // L1 push: partner-owned raw inputs (or a tag refresh of an unused slot).
   if (has_prt || stamp) {
-    hier_push_unit<kF32>(a.l1_peer + base + static_cast<size_t>(u_prt), prt, tag);
+    hier_push_unit<kF32, kPack>(a.l1_peer + base + static_cast<size_t>(u_prt), prt, tag);
   }
 
   bool ok = true;
   if (has_own) {
     // L1 receive + pair partial (FP32, commutative within the pair).
     uint32_t pr[3];
-    ok = hier_recv_unit<kF32>(a.l1_mine + base + static_cast<size_t>(u_own),
-                              tag, a.abort_flag, pr);
+    ok = hier_recv_unit<kF32, kPack>(a.l1_mine + base + static_cast<size_t>(u_own),
+                                     tag, a.abort_flag, pr);
     float s[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
@@ -232,7 +269,15 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
     uint64_t* x = a.l2_cross + base + static_cast<size_t>(u_own);
     const uint64_t* y = a.l2_mine + base + static_cast<size_t>(u_own);
     uint32_t fin[3];
-    if constexpr (kF32) {
+    if constexpr (kPack) {
+      const uint32_t sb[3] = {__float_as_uint(s[0]), __float_as_uint(s[1]),
+                              __float_as_uint(s[2])};
+      if (ok) hier_push_unit<true, true>(x, sb, tag);
+      uint32_t q[3] = {0u, 0u, 0u};
+      if (ok) ok = hier_recv_unit<true, true>(y, tag, a.abort_flag, q);
+#pragma unroll
+      for (int j = 0; j < 3; ++j) fin[j] = __float_as_uint(s[j] + __uint_as_float(q[j]));
+    } else if constexpr (kF32) {
       if (ok) {
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
@@ -266,23 +311,23 @@ __global__ __launch_bounds__(kHierThreads, 4) void p2p_hier_tp4_allreduce_kernel
     // L3: publish own finals locally and to the in-pair partner.
     if (ok) {
       hier_store_unit<kF32>(a.out, u_own, a.count, fin);
-      hier_push_unit<kF32>(a.l3_peer + base + static_cast<size_t>(u_own), fin, tag);
+      hier_push_unit<kF32, kPack>(a.l3_peer + base + static_cast<size_t>(u_own), fin, tag);
     }
   } else if (stamp) {
     const uint32_t z[3] = {0u, 0u, 0u};
     uint64_t* x = a.l2_cross + base + static_cast<size_t>(u_own);
 #pragma unroll
     for (size_t j = 0; j < kW2; ++j) {
-      hv_st(x + j * kHierPlane, kF32 ? pack_f1(0u, tag) : pack_h3(0u, 0u, 0u, tag));
+      hv_st(x + j * kHierPlane, (kF32 && !kPack) ? pack_f1(0u, tag) : pack_h3(0u, 0u, 0u, tag));
     }
-    hier_push_unit<kF32>(a.l3_peer + base + static_cast<size_t>(u_own), z, tag);
+    hier_push_unit<kF32, kPack>(a.l3_peer + base + static_cast<size_t>(u_own), z, tag);
   }
 
   // L3 receive: finals of the partner-owned unit.
   if (has_prt && ok) {
     uint32_t o[3];
-    ok = hier_recv_unit<kF32>(a.l3_mine + base + static_cast<size_t>(u_prt), tag,
-                              a.abort_flag, o);
+    ok = hier_recv_unit<kF32, kPack>(a.l3_mine + base + static_cast<size_t>(u_prt), tag,
+                                     a.abort_flag, o);
     if (ok) hier_store_unit<kF32>(a.out, u_prt, a.count, o);
   }
 
@@ -306,6 +351,10 @@ HierKernel hier_pick(int fmt) {
       return p2p_hier_tp4_allreduce_kernel<kFmtH16>;
     case kFmtH16Exact:
       return p2p_hier_tp4_allreduce_kernel<kFmtH16Exact>;
+    case kFmtF32Pack:
+      return p2p_hier_tp4_allreduce_kernel<kFmtF32Pack>;
+    case kFmtF32PackAdd:
+      return p2p_hier_tp4_allreduce_kernel<kFmtF32PackAdd>;
     default:
       return p2p_hier_tp4_allreduce_kernel<kFmtF32>;
   }
@@ -550,6 +599,7 @@ void HierTp4State::release() noexcept {
   abort_host = nullptr;
   mode = HierTp4Mode::OFF;
   multirow = false;
+  f32pack = HierF32PackSwitch{};
 }
 
 void hier_tp4_setup(P2PGroup& g) {
@@ -665,6 +715,19 @@ void hier_tp4_setup(P2PGroup& g) {
                  "ONECAT_HIER_MULTIROW value); calls above %zu bytes flat\n",
                  kHierMaxBytes);
   }
+  h.f32pack = hier_f32pack_parse(std::getenv("ONECAT_HIER_TP4_F32PACK"),
+                                 std::getenv("ONECAT_HIER_TP4_F32PACK_ADD"));
+  if (h.f32pack.unknown) {
+    std::fprintf(stderr,
+                 "[1cat-comm] unknown ONECAT_HIER_TP4_F32PACK / ONECAT_HIER_TP4_F32PACK_ADD value "
+                 "(treated as off)\n");
+  }
+  if (h.f32pack.pack) {
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical TP4 AR packed FP32 wire on: 3 values in 2 words, <= %zu "
+                 "bytes per launch, fused FP16 add %s\n",
+                 kHierF32PackArBytes, h.f32pack.add ? "on" : "off");
+  }
 }
 
 bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept {
@@ -708,16 +771,18 @@ namespace {
 // abort word.
 OnecatStatus hier_ar_launch(OnecatComm comm, const HierTp4State& h, const void* send_buf,
                             void* recv_buf, size_t count, OnecatDtype dtype,
-                            OnecatStream stream) {
+                            OnecatStream stream, const void* addend) {
   const int cls = (dtype == ONECAT_DTYPE_FP32) ? 1 : 0;
   HierTp4Args a = h.args[comm->rank][cls];
   a.in = send_buf;
   a.out = recv_buf;
   a.count = static_cast<int32_t>(count);
+  a.add = addend;
   const int nunits = static_cast<int>((count + 2u) / 3u);
   const int npairs = ((nunits + 31) / 32 + 1) / 2;
   const int blocks = (npairs * 32 + kHierThreads - 1) / kHierThreads;
-  const int fmt = (dtype == ONECAT_DTYPE_FP32) ? kFmtF32 : (h.exact ? kFmtH16Exact : kFmtH16);
+  const int fmt32 = !h.f32pack.pack ? kFmtF32 : (addend ? kFmtF32PackAdd : kFmtF32Pack);
+  const int fmt = (dtype == ONECAT_DTYPE_FP32) ? fmt32 : (h.exact ? kFmtH16Exact : kFmtH16);
   const HierKernel k = hier_pick(fmt);
   k<<<blocks, kHierThreads, 0, detail::unwrap_stream(stream)>>>(a);
   ONECAT_CUDA_CHECK(cudaGetLastError());
@@ -731,11 +796,10 @@ OnecatStatus hier_ar_aborted() {
   return ONECAT_ERR_ABORTED;
 }
 
-}  // namespace
-
-OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
-                                 void* recv_buf, size_t count,
-                                 OnecatDtype dtype, OnecatStream stream) {
+// The all-reduce; `addend` != nullptr (FP32 on the packed wire only) = FP16 values the
+// kernel adds to send_buf first.
+OnecatStatus hier_ar_run(OnecatComm comm, const void* send_buf, void* recv_buf, size_t count,
+                         OnecatDtype dtype, OnecatStream stream, const void* addend) {
   if (!comm || !comm->p2p_group) return ONECAT_ERR_UNSUPPORTED;
   P2PGroup& g = *comm->p2p_group;
   const HierTp4State& h = g.hier;
@@ -752,30 +816,60 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
   if (*reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) return hier_ar_aborted();
   detail::ScopedDevice sd(comm->device_id);
   ONECAT_CUDA_CHECK(sd.err);
-  if (single) return hier_ar_launch(comm, h, send_buf, recv_buf, count, dtype, stream);
+  if (single) return hier_ar_launch(comm, h, send_buf, recv_buf, count, dtype, stream, addend);
   // Multi-row: consecutive in-cap sub-ranges, back to back on the same stream.
   // From here on only OK or an error is returned (never UNSUPPORTED).
   const size_t total = count * esz;
   size_t chunk = 0;
-  const int32_t n = hier_chunk_plan(total, kHierMaxBytes, kHierArMultiRowMaxBytes,
-                                    kHierArMultiRowMaxChunks, &chunk);
+  const int32_t n = hier_ar_plan(total, dtype == ONECAT_DTYPE_FP32 && h.f32pack.pack, &chunk);
   const auto* in = static_cast<const uint8_t*>(send_buf);
   auto* out = static_cast<uint8_t*>(recv_buf);
+  const auto* add = static_cast<const uint8_t*>(addend);
   for (int32_t i = 0; i < n; ++i) {
     const size_t off = static_cast<size_t>(i) * chunk;
     const size_t len = hier_chunk_len(total, chunk, n, i);
     if (i > 0 && *reinterpret_cast<volatile const uint32_t*>(h.abort_host) != 0u) {
       return hier_ar_aborted();
     }
-    const OnecatStatus st = hier_ar_launch(comm, h, in + off, out + off, len / esz, dtype, stream);
+    const OnecatStatus st = hier_ar_launch(comm, h, in + off, out + off, len / esz, dtype, stream,
+                                           add ? add + off / 2 : nullptr);
     if (st != ONECAT_OK) return st == ONECAT_ERR_UNSUPPORTED ? ONECAT_ERR_INTERNAL : st;
   }
   return ONECAT_OK;
 }
 
-void preload_comm_hier_module() {
+}  // namespace
+
+OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
+                                 void* recv_buf, size_t count,
+                                 OnecatDtype dtype, OnecatStream stream) {
+  return hier_ar_run(comm, send_buf, recv_buf, count, dtype, stream, nullptr);
+}
+
+long long hier_tp4_block0_calls(OnecatComm comm, int cls) {
+  if (!comm || !comm->p2p_group || cls < 0 || cls >= kHierClasses) return -1;
+  const HierTp4State& h = comm->p2p_group->hier;
+  if (h.mode == HierTp4Mode::OFF) return -1;
+  detail::ScopedDevice sd(comm->device_id);
+  uint32_t v = 0;
+  if (sd.err != cudaSuccess ||
+      cudaMemcpy(&v, h.args[comm->rank][cls].ctr, sizeof(v), cudaMemcpyDeviceToHost) !=
+          cudaSuccess) {
+    (void)cudaGetLastError();
+    return -1;
+  }
+  return v;
+}
+
+int hier_tp4_f32pack_state(OnecatComm comm) {
+  if (!comm || !comm->p2p_group || comm->p2p_group->hier.mode == HierTp4Mode::OFF) return 0;
+  const HierF32PackSwitch& s = comm->p2p_group->hier.f32pack;
+  return (s.pack ? 1 : 0) | (s.add ? 2 : 0);
+}
+
+void preload_comm_hier_module(bool f32pack) {
   cudaFuncAttributes attr{};
-  for (int fmt = 0; fmt < 3; ++fmt) {
+  for (int fmt = 0; fmt < (f32pack ? kHierFmts : kHierPlainFmts); ++fmt) {
     (void)cudaFuncGetAttributes(&attr, hier_pick(fmt));
   }
 }
@@ -804,4 +898,24 @@ extern "C" OnecatStatus onecat_comm_hier_status(OnecatComm comm, int32_t* out_mo
   *out_position = h.pos[comm->rank];
   *out_aborted = *reinterpret_cast<volatile const uint32_t*>(h.abort_host);
   return ONECAT_OK;
+}
+
+extern "C" OnecatStatus onecat_comm_hier_all_reduce_add_fp32(
+    OnecatComm comm, const float* send_fp32, const void* add_fp16, float* recv_fp32, size_t count,
+    OnecatStream stream) {
+  using namespace onecat::comm;
+  if (!comm || !send_fp32 || !add_fp16 || !recv_fp32) {
+    onecat::detail::set_last_error("onecat_comm_hier_all_reduce_add_fp32: null argument");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (comm->backend != CommBackend::LOCAL_P2P || !comm->p2p_group ||
+      !comm->p2p_group->hier.f32pack.add) {
+    return ONECAT_ERR_UNSUPPORTED;
+  }
+  // The kernels write recv while later launches still read the addend.
+  if (count == 0 || count > kHierArMultiRowMaxBytes / sizeof(float)) return ONECAT_ERR_UNSUPPORTED;
+  const auto a = reinterpret_cast<uintptr_t>(add_fp16);
+  const auto r = reinterpret_cast<uintptr_t>(recv_fp32);
+  if ((a & 1u) != 0u || (a < r + count * 4u && r < a + count * 2u)) return ONECAT_ERR_UNSUPPORTED;
+  return hier_ar_run(comm, send_fp32, recv_fp32, count, ONECAT_DTYPE_FP32, stream, add_fp16);
 }

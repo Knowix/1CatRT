@@ -38,6 +38,29 @@ __global__ __launch_bounds__(256, 4) void v41_rope_init_cache_kernel(
   row[32 + i] = s;
 }
 
+// One 256-byte row per token: 16 threads, one 16-byte load each.
+__global__ __launch_bounds__(32, 8) void rope_gather_rows_fp32_kernel(
+    const float* __restrict__ cos_sin_cache,
+    const int32_t* __restrict__ positions, float* __restrict__ out_rows,
+    int32_t num_tokens, int32_t max_position) {
+  const int32_t tok = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  if (tok >= num_tokens || tid >= 16) {
+    return;
+  }
+  int32_t p = __ldg(positions + tok);
+  if (p < 0) {
+    p = 0;
+  } else if (p >= max_position) {
+    p = max_position - 1;
+  }
+  const uint4* src = reinterpret_cast<const uint4*>(
+      cos_sin_cache + static_cast<int64_t>(p) * 64);
+  uint4* dst =
+      reinterpret_cast<uint4*>(out_rows + static_cast<int64_t>(tok) * 64);
+  dst[tid] = __ldg(src + tid);
+}
+
 __global__ __launch_bounds__(128, 4) void v41_apply_rope_tail64_fp16_kernel(
     __half* __restrict__ x_inout, const float* __restrict__ cos_sin_cache,
     const int32_t* __restrict__ positions, int32_t num_tokens,
@@ -970,6 +993,33 @@ OnecatStatus onecat_rope_init_cache(float* cos_sin_cache_fp32,
       cos_sin_cache_fp32, max_position, freqs);
   return onecat::detail::check_cuda(cudaGetLastError(),
                                     "onecat_rope_init_cache");
+}
+
+OnecatStatus onecat_rope_gather_rows_fp32(const float* cos_sin_cache,
+                                          const int32_t* positions,
+                                          float* out_rows, int32_t num_tokens,
+                                          int32_t max_position,
+                                          OnecatStream stream) {
+  if (num_tokens <= 0) {
+    return ONECAT_OK;
+  }
+  if (!cos_sin_cache || !positions || !out_rows || max_position <= 0 ||
+      ((reinterpret_cast<uintptr_t>(cos_sin_cache) |
+        reinterpret_cast<uintptr_t>(out_rows)) & 15u) != 0u) {
+    onecat::detail::set_last_error("onecat_rope_gather_rows_fp32: invalid args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_rope_gather_rows_fp32");
+  }
+  rope_gather_rows_fp32_kernel<<<static_cast<unsigned int>(num_tokens), 32, 0,
+                                 onecat::detail::unwrap_stream(stream)>>>(
+      cos_sin_cache, positions, out_rows, num_tokens, max_position);
+  return onecat::detail::check_cuda(cudaGetLastError(),
+                                    "onecat_rope_gather_rows_fp32");
 }
 
 OnecatStatus onecat_rope_apply_tail64_fp16(const OnecatRopeTailDesc* desc,

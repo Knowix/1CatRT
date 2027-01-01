@@ -34,6 +34,7 @@ use crate::blocks::{GdnSlotMapper, NgramLookupDrafter, SpecRoundHelpers};
 use crate::{ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::DeepseekV41Rank;
+use super::prompt_lookup::{HostRounds, host_drafts, without_drafter};
 use super::spec_graph::{ENV_SPEC_GRAPHS, SpecGraphState, parse_spec_graphs};
 use super::spec_lookup::LookupConfig;
 use super::spec_multi::{SpecMulti, multi_set_without_spec, spec_multi_for};
@@ -62,6 +63,8 @@ pub enum SpecMode {
     Off,
     Ngram,
     Dspark,
+    /// No drafter: verify rounds of the scheduler's own drafts (`ONECAT_PROMPT_LOOKUP`, prompt_lookup.rs).
+    Host,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +74,8 @@ pub struct SpecConfig {
     pub k: usize,
     pub log_every: u64,
     pub lookup: Option<LookupConfig>,
+    /// Most drafts of a `ONECAT_PROMPT_LOOKUP` round (prompt_lookup.rs); `None` = off.
+    pub host_k: Option<usize>,
 }
 
 impl SpecConfig {
@@ -95,9 +100,10 @@ impl SpecConfig {
             k: 0,
             log_every: 0,
             lookup: None,
+            host_k: None,
         };
         let mode = match get(ENV_SPEC).as_deref().map(str::trim) {
-            None | Some("" | "off" | "0") => return Ok(off),
+            None | Some("" | "off" | "0") => return without_drafter(&get, DEFAULT_LOG_EVERY, off),
             Some("ngram") => SpecMode::Ngram,
             Some("dspark") => SpecMode::Dspark,
             Some(v) => bail!("{ENV_SPEC}={v}: expected off, ngram or dspark"),
@@ -120,6 +126,7 @@ impl SpecConfig {
             mode,
             k: lookup.map_or(k, |l| l.width),
             log_every: num(ENV_SPEC_LOG, DEFAULT_LOG_EVERY)?,
+            host_k: host_drafts(&get, mode, lookup.is_some())?,
             lookup,
         })
     }
@@ -442,6 +449,7 @@ pub struct Dsv41Spec {
     pub multi: SpecMulti,
     /// Verify rows per sequence of the last graph round when it cut 2+ chats (taken by its sync).
     pub(super) cut_w1: Option<usize>,
+    pub host: Option<HostRounds>, // ONECAT_PROMPT_LOOKUP (prompt_lookup.rs); `None` = off
 }
 
 impl Dsv41Spec {
@@ -491,15 +499,16 @@ impl Dsv41Spec {
                     "{ENV_SPEC}=dspark: max_batch {max_batch} > {DSPARK_MAX_DRAFT_BATCH} draft rows"
                 );
             }
-            SpecMode::Ngram => {}
+            SpecMode::Ngram | SpecMode::Host => {}
         }
         ensure!(
             single_stage,
             "{ENV_SPEC}: single-node only (one pipeline stage); PP4 has pp_worker/dspark"
         );
+        let dspark = cfg.mode == SpecMode::Dspark;
         let graphs_on = parse_spec_graphs(get(ENV_SPEC_GRAPHS).as_deref())?;
         ensure!(
-            !cudagraph || (graphs_on && cfg.mode == SpecMode::Dspark),
+            !cudagraph || (graphs_on && dspark) || cfg.mode == SpecMode::Host,
             "{ENV_SPEC}: the verify step runs eagerly; start with --no-cudagraph (GRAPHS=0), \
              or use dspark with {ENV_SPEC_GRAPHS}=1"
         );
@@ -509,13 +518,13 @@ impl Dsv41Spec {
         if let Some(l) = &cfg.lookup {
             l.check(max_batch, graphs_on && cudagraph, rank)?;
         }
-        let graphs = (graphs_on && cudagraph).then(SpecGraphState::default);
+        let graphs = (graphs_on && cudagraph && dspark).then(SpecGraphState::default);
         let phases = PhaseTimer::parse(get(ENV_SPEC_PHASES).as_deref())?;
         let engram_prefetch = parse_engram_prefetch(get(ENV_SPEC_ENGRAM_PREFETCH).as_deref())?;
         let mut window = SpecWindow::build(&get, &cfg, graphs.is_some(), rank)?;
         let multi = spec_multi_for(&cfg, solo, &window.cfg, graphs.is_some(), max_batch, &get)?;
         window.multi = multi.writers;
-        let slots = SpecSlots::new(max_batch, cfg.k, num_prefix_slots);
+        let slots = SpecSlots::new(max_batch, cfg.widest(), num_prefix_slots);
         let ngram = NgramLookupDrafter::new(cfg.k, max_batch, max_batch + 2);
         if rank == 0 {
             info!(
@@ -535,6 +544,7 @@ impl Dsv41Spec {
             );
         }
         Ok(Some(Self {
+            host: HostRounds::new(&cfg, max_batch, cudagraph),
             cfg,
             max_batch,
             slots,

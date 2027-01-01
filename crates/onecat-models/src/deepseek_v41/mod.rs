@@ -57,6 +57,7 @@ mod moe_exl3;
 mod nodcp;
 mod pd_kv;
 mod pp_io;
+mod prompt_lookup;
 pub mod prompt_skip;
 mod rope_host;
 mod route_log;

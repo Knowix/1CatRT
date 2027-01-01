@@ -496,6 +496,7 @@ impl ContinuousScheduler {
             last_token_at: Some(now),
             kv_len: prompt_len,
             mtp_ready: false,
+            lookup: None,
             generated_tokens: Vec::new(),
             all_tokens,
             penalty_counts,

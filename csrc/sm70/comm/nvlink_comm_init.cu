@@ -1390,7 +1390,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         onecat::comm::preload_comm_prefill_bulk_module();
       }
       if (group->hier.mode != onecat::comm::HierTp4Mode::OFF) {
-        onecat::comm::preload_comm_hier_module();
+        onecat::comm::preload_comm_hier_module(group->hier.f32pack.pack);
       }
       (void)cudaGetLastError();
     }

@@ -25,6 +25,7 @@ fn round(b: usize, k: usize) -> MtpRoundInput {
         mtp_seq_slots: (0..b as i32).collect(),
         materialize_logits: false,
         rope_pos_deltas: Vec::new(),
+        host_drafts: Vec::new(),
     }
 }
 
@@ -238,6 +239,7 @@ fn build_checks_drafter_and_graphs() {
             k: 3,
             log_every: 0,
             lookup: None,
+            host_k: None,
         };
         SpecWindow::build(env(pairs), &spec, graphs, 1).map(|s| s.cfg)
     };

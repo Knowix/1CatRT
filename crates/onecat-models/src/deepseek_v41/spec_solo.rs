@@ -59,7 +59,9 @@ pub fn spec_solo_for(cfg: &SpecConfig, v: Option<&str>) -> Result<Option<SoloMod
     let mode = parse_spec_solo(v)?;
     match (mode, cfg.mode) {
         (None, _) | (Some(_), SpecMode::Dspark) => Ok(mode),
-        (Some(_), SpecMode::Off) => bail!("{ENV_SPEC_SOLO} needs ONECAT_DSV41_SPEC=dspark"),
+        (Some(_), SpecMode::Off | SpecMode::Host) => {
+            bail!("{ENV_SPEC_SOLO} needs ONECAT_DSV41_SPEC=dspark")
+        }
         (Some(_), SpecMode::Ngram) => {
             bail!("{ENV_SPEC_SOLO} works with the DSpark drafter only (ONECAT_DSV41_SPEC=dspark)")
         }
@@ -93,7 +95,7 @@ pub fn step_commits_ctx_multi(
 /// `long_graph.rs`: drafting keeps the long decode graphs off, unless solo drafting is on (no round above the
 /// verify-graph length, so every long step is a plain one).
 pub fn drafting_blocks_long_graphs(spec: SpecMode, solo: Option<SoloMode>) -> bool {
-    spec != SpecMode::Off && solo.is_none()
+    !matches!(spec, SpecMode::Off | SpecMode::Host) && solo.is_none()
 }
 
 /// Whether the decode graph of `bucket` captures and commits drafter context: not for 2+ rows under `lean`.
@@ -234,6 +236,7 @@ mod tests {
         assert!(!drafting_blocks_long_graphs(SpecMode::Dspark, l));
         assert!(!drafting_blocks_long_graphs(SpecMode::Dspark, r));
         assert!(!drafting_blocks_long_graphs(SpecMode::Off, None));
+        assert!(!drafting_blocks_long_graphs(SpecMode::Host, None));
     }
 
     #[test]
