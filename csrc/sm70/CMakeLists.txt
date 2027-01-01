@@ -132,6 +132,7 @@ endfunction()
 
 onecat_add_test_if_exists(test_abi_layout "tests/test_abi_layout")
 onecat_add_test_if_exists(test_runtime_comm "tests/test_runtime_comm")
+onecat_add_test_if_exists(test_host_reduce "tests/test_host_reduce")
 onecat_add_test_if_exists(test_gemm_moe_norm "tests/test_gemm_moe_norm")
 onecat_add_test_if_exists(test_attn_ssm_spec "tests/test_attn_ssm_spec")
 onecat_add_test_if_exists(test_qwen4_v41_inkling "tests/test_qwen4_v41_inkling")

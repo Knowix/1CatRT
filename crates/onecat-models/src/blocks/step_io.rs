@@ -45,6 +45,20 @@ pub struct StepStagingConfig {
     pub has_mrope_positions: bool,
 }
 
+/// Most row parts a prefill step is cut into when AllReduces overlap with compute.
+pub const MAX_ROW_PARTS: usize = 4;
+
+/// Device-side metadata of the token rows an attention call works on.
+#[derive(Clone, Copy)]
+pub struct StepRows {
+    pub positions: DevicePtr,
+    pub slot_mapping: DevicePtr,
+    /// `[num_seqs]` KV lengths after these rows.
+    pub seq_lens: DevicePtr,
+    /// `[num_seqs + 1]` query offsets, counted from the first of these rows.
+    pub query_start_loc: DevicePtr,
+}
+
 /// Consolidated fixed-address step-metadata device buffers + A/B double-buffered pinned host ring.
 pub struct StepDeviceStaging {
     pub max_step_tokens: usize,
@@ -57,6 +71,8 @@ pub struct StepDeviceStaging {
     pub d_block_table: DeviceBuffer,
     pub d_seq_lens: DeviceBuffer,
     pub d_query_start_loc: DeviceBuffer,
+    /// `[MAX_ROW_PARTS, 3]` INT32: two query offsets and a KV length per row part of a prefill step.
+    pub d_part_meta: DeviceBuffer,
     pub d_state_slots: DeviceBuffer,
     pub d_token_to_seq: DeviceBuffer,
     /// Optional 3D M-RoPE position buffer `[max_step_tokens, 3]` INT32 for multimodal models.
@@ -102,6 +118,16 @@ pub struct StepDeviceStaging {
 }
 
 impl StepDeviceStaging {
+    /// The rows of the whole step.
+    pub fn all_rows(&self) -> StepRows {
+        StepRows {
+            positions: DevicePtr::from_buf(&self.d_positions),
+            slot_mapping: DevicePtr::from_buf(&self.d_slot_mapping),
+            seq_lens: DevicePtr::from_buf(&self.d_seq_lens),
+            query_start_loc: DevicePtr::from_buf(&self.d_query_start_loc),
+        }
+    }
+
     pub fn alloc(sess: &Session, cfg: &StepStagingConfig, stream: OnecatStream) -> Result<Self> {
         let (max_step_tokens, max_batch) = (cfg.max_step_tokens.max(1), cfg.max_batch.max(1));
         let (max_pad_tokens, max_bt) = (
@@ -141,6 +167,7 @@ impl StepDeviceStaging {
             d_block_table,
             d_seq_lens: sess.alloc_zeroed(max_batch * 4, stream)?,
             d_query_start_loc: sess.alloc_zeroed((max_batch + 1) * 4, stream)?,
+            d_part_meta: sess.alloc_zeroed(MAX_ROW_PARTS * 12, stream)?,
             d_state_slots: opt(cfg.has_state_slots, max_batch * 4)?,
             d_token_to_seq: opt(cfg.has_token_to_seq, max_step_tokens * 4)?,
             d_mrope_positions: Some(sess.alloc_zeroed(3 * max_step_tokens * 4, stream)?),

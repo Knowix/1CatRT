@@ -186,7 +186,6 @@ pub fn all_reduce_add_rms_norm_dense(
         };
         if num_tokens >= 128
             && (tp_size == 2 || tp_size == 4)
-            && (num_tokens as usize).is_multiple_of(tp_size)
             && ops_comm::prefill_push_rs_rms_norm_ag_fp16(comm_ref, &comm_desc, stream).is_ok()
         {
             return Ok(());

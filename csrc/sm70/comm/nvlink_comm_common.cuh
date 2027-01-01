@@ -4,6 +4,7 @@
 #pragma once
 
 #include "comm/comm_internal.hpp"
+#include "comm/host_reduce.hpp"
 
 #include <cuda_fp16.h>
 
@@ -126,6 +127,9 @@ struct P2PGroup {
 
   bool has_device_comm() const noexcept { return all_p2p || host_mapped; }
 
+  // Set when prefill AllReduce goes through the CPU (host_mapped groups only).
+  std::unique_ptr<HostReduce> host_reduce;
+
   // Per-rank on-device NVLink P2P buffers & synchronization flags.
   void* stage_in[2][kMaxP2PRanks] = {};
   void* stage_out[2][kMaxP2PRanks] = {};
@@ -187,6 +191,7 @@ struct P2PGroup {
   PairMailbox mailboxes[kMaxP2PRanks][kMaxP2PRanks];
 
   ~P2PGroup() {
+    host_reduce.reset();
     auto free_shared = [&](void* p) {
       if (!p) return;
       if (host_mapped) {
@@ -874,6 +879,10 @@ OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
     const P2PDevTable* tbl, __half* hidden_inout, __half* residual_inout,
     const __half* norm_weight, float eps, bool gemma_style, int32_t hidden_size,
     int self);
+
+// Decides at group creation whether prefill AllReduce goes through the CPU.
+void select_host_reduce(P2PGroup& g, OnecatComm const* comms,
+                        const OnecatSession* sessions);
 
 // Eagerly force-load each split P2P comm CUDA module on the current device
 // during group init so CUDA_MODULE_LOADING=LAZY never invokes cuModuleLoadData

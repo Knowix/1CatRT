@@ -93,6 +93,15 @@ onecat serve \
   --port 18000
 ```
 
+### 无 P2P 的 PCIe V100（`--tp 2` / `--tp 4`）
+
+GPU 之间没有 NVLink / P2P（或设置了 `ONECAT_DISABLE_NVLINK=1`）时，prefill 的 AllReduce 经主机内存完成。启动时引擎会对两条路径各测一次 512×4096 FP16 AllReduce，并选用更快的一条，结果打印在启动日志的 `[1cat-comm] Prefill AllReduce ...` 一行：
+
+- **CPU 求和**：每张卡只上传、下载各一次完整张量，由 CPU 线程（AVX2 + F16C）求和；Llama/Qwen 稠密模型还会把单请求中 ≥512 token 的 prefill 按行分成 2–4 份（每份不少于约 256 行），让一份计算、其余传输。结果与 GPU 核逐位一致。
+- **GPU 核**：原有的 reduce-scatter + all-gather。
+
+`ONECAT_HOST_REDUCE=0` 强制使用 GPU 核，`ONECAT_HOST_REDUCE=1` 强制使用 CPU 求和；默认（不设置）自动选择。NVLink 机器不受影响。
+
 ### 5. 离线打包与缓存管理
 
 ```bash

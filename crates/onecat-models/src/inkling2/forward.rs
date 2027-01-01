@@ -343,6 +343,7 @@ impl Inkling2Rank {
             cos_sin_cache: &self.cos_sin_cache,
             step_io: &self.step_io,
             kv_arena: &self.kv_arena,
+            rows: None,
         };
         let gqa_dims = DenseGqaDims {
             rank: self.rank,

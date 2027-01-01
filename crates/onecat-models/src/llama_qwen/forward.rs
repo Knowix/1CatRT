@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Generic Llama / Qwen / Mistral dense GQA forward & N-gram speculative verify.
 
+mod row_parts;
+
 use anyhow::{Result, bail};
 use onecat_ops::norm_hc as ops_norm;
 use onecat_ops::tensor as ops_tensor;
@@ -62,6 +64,7 @@ impl LlamaQwenRank {
             max_q_len,
             max_kv_len,
             max_blocks_per_seq,
+            0,
             None,
             stream,
         )?;
@@ -69,6 +72,7 @@ impl LlamaQwenRank {
     }
 
     /// Runs the dense backbone, returning `Ok(false)` when cooperatively aborted via `cancel`.
+    /// The caller reads no row of `d_hidden` before `read_from`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward_backbone_tokens_cancelable(
         &mut self,
@@ -79,6 +83,7 @@ impl LlamaQwenRank {
         max_q_len: i32,
         max_kv_len: i32,
         max_blocks_per_seq: i32,
+        read_from: i32,
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<bool> {
@@ -137,6 +142,7 @@ impl LlamaQwenRank {
             cos_sin_cache: &self.cos_sin_cache,
             step_io: &self.step_io,
             kv_arena: &self.kv_arena,
+            rows: None,
         };
         let gqa_dims = DenseGqaDims {
             rank: self.rank,
@@ -167,6 +173,21 @@ impl LlamaQwenRank {
             stream,
         )?;
         let softmax_scale = 1.0f32 / (self.head_dim as f32).sqrt();
+        if let Some(completed) = self.try_forward_layers_in_parts(
+            sess,
+            comm,
+            &gqa_bufs,
+            gqa_dims,
+            num_seqs,
+            num_tokens,
+            max_kv_len,
+            max_blocks_per_seq,
+            read_from,
+            &mut pacer,
+            stream,
+        )? {
+            return Ok(completed && !pacer.check_before_head(num_layers));
+        }
         for i in 0..num_layers {
             if pacer.before_layer(i)? {
                 return Ok(false);
@@ -277,6 +298,7 @@ impl LlamaQwenRank {
         if num_seqs == 0 || num_tokens == 0 {
             return Ok(ForwardOutcome::Completed(self.lm_head.logits_ptr()));
         }
+        let first_logit_row = logit_token_indices.and_then(|rows| rows.iter().min().copied());
         if !self.forward_backbone_tokens_cancelable(
             sess,
             comm,
@@ -285,6 +307,7 @@ impl LlamaQwenRank {
             max_q_len,
             max_kv_len,
             max_blocks_per_seq,
+            first_logit_row.unwrap_or(0),
             cancel,
             stream,
         )? {
