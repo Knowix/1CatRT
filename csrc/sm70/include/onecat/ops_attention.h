@@ -386,6 +386,15 @@ OnecatStatus onecat_rope_init_cache(float* cos_sin_cache_fp32,
                                     int32_t max_position, bool compressed,
                                     OnecatStream stream);
 
+// Copies the RoPE rows of one step out of a [max_position, 64] FP32 table (VRAM
+// or host-mapped): out_rows[t] = cos_sin_cache[clamp(positions[t], 0, max - 1)],
+// bit for bit, with the position clamp of the kernels that read the table.
+OnecatStatus onecat_rope_gather_rows_fp32(const float* cos_sin_cache,
+                                          const int32_t* positions,
+                                          float* out_rows, int32_t num_tokens,
+                                          int32_t max_position,
+                                          OnecatStream stream);
+
 typedef struct OnecatRopeTailDesc {
   void* x_inout;
   const float* cos_sin_cache;

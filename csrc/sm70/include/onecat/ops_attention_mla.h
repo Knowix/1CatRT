@@ -30,6 +30,7 @@ typedef struct OnecatMlaRingPrepDesc {
   int32_t max_position;
   float norm_eps;
   int32_t direct_ring_write;       // 1: write win_ring directly (max_q_len <= 16); 0: defer to commit
+  int32_t rope_row_per_token;      // 0: RoPE row = clamp(positions[t]); 1: cos_sin_cache is [num_tokens, 64], row t
 } OnecatMlaRingPrepDesc;
 
 OnecatStatus onecat_attn_mla_ring_prep_fp16(const OnecatMlaRingPrepDesc* desc,

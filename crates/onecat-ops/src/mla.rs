@@ -42,6 +42,29 @@ pub fn rope_init_cache(
     Ok(())
 }
 
+/// Copies the RoPE rows of `positions[0..num_tokens]` (clamped to the table) into `out_rows`, bit for bit.
+#[inline]
+pub fn rope_gather_rows_fp32(
+    cos_sin_cache: DevicePtr,
+    positions: DevicePtr,
+    out_rows: DeviceMutPtr,
+    num_tokens: i32,
+    max_position: i32,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_rope_gather_rows_fp32(
+            cos_sin_cache.as_typed_ptr::<f32>(),
+            positions.as_typed_ptr::<i32>(),
+            out_rows.as_typed_mut_ptr::<f32>(),
+            num_tokens,
+            max_position,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
 #[inline]
 pub fn rope_apply_tail64_fp16(desc: &OnecatRopeTailDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_rope_apply_tail64_fp16(desc, stream) })?;
