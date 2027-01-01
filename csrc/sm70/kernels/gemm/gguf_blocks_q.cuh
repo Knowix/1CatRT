@@ -38,8 +38,29 @@ static __device__ __forceinline__ void unpack_k4_scale_min(
   }
 }
 
+// Q3_K scale `is` (0..15) from `w` = block bytes 94..109; the packed scales start at byte 96.
+static __device__ __forceinline__ int q3_scale_of(const WeightWords& w, int is) {
+  const uint32_t lo4 = __funnelshift_r(w[0], w[1], 16), hi4 = __funnelshift_r(w[1], w[2], 16);
+  const int byte = 8 * (is & 3);
+  const uint32_t lo = ((is & 4) ? hi4 : lo4) >> (byte + ((is & 8) >> 1));
+  const uint32_t hi = __funnelshift_r(w[2], w[3], 16) >> (byte + 2 * (is >> 2));
+  return static_cast<int>((lo & 15u) | ((hi & 3u) << 4)) - 32;
+}
+
+// Q4_K / Q5_K header in one load: `dm` scales and the 6-bit scale and min of group `j`.
+static __device__ __forceinline__ float2 load_k4_header(const uint8_t* b, int j,
+                                                        int& sc, int& mn) {
+  const uint4 h = load_u128_b16(b);
+  const int sh = 8 * (j & 3);
+  const uint32_t s = h.y >> sh, m = h.z >> sh, lo = h.w >> sh;
+  sc = static_cast<int>((j < 4) ? (s & 63u) : ((lo & 15u) | ((s >> 2) & 48u)));
+  mn = static_cast<int>((j < 4) ? (m & 63u) : (((lo >> 4) & 15u) | ((m >> 2) & 48u)));
+  return __half22float2(reinterpret_cast<const half2&>(h.x));
+}
+
+// `x` is global or shared; the compiler infers which (global reads stay ld.global.nc).
 static __device__ __forceinline__ int load_q8_word(const BlockQ8_1* x, int i) {
-  return __ldg(reinterpret_cast<const int*>(x->qs) + i);
+  return reinterpret_cast<const int*>(x->qs)[i];
 }
 
 // ============================================================================
@@ -64,11 +85,12 @@ struct GgufFormat<ONECAT_GGML_Q4_0> {
       float& acc3) {
     const uint8_t* b = row + static_cast<size_t>(group) * kBlockBytes;
     const float d = __half2float(load_half_b2(b));
+    const WeightWords w = load_words<16>(b + 2);
     int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const uint32_t q = load_u32_b2(b + 2 + 4 * i);
+      const uint32_t q = w[i];
       const int v0 = static_cast<int>(q & 0x0F0F0F0Fu);
       const int v1 = static_cast<int>((q >> 4) & 0x0F0F0F0Fu);
       s0 = __dp4a(v0, load_q8_word(x0, i), s0);
@@ -93,23 +115,23 @@ struct GgufFormat<ONECAT_GGML_Q4_0> {
       }
     }
 
-    const float2 ds0 = __half22float2(__ldg(&x0->ds));
+    const float2 ds0 = __half22float2(x0->ds);
     acc0 += d * (static_cast<float>(s0) * ds0.x - 8.0f * ds0.y);
     if constexpr (kMaxM >= 2) {
       if (x1 != nullptr) {
-        const float2 ds1 = __half22float2(__ldg(&x1->ds));
+        const float2 ds1 = __half22float2(x1->ds);
         acc1 += d * (static_cast<float>(s1) * ds1.x - 8.0f * ds1.y);
       }
     }
     if constexpr (kMaxM >= 3) {
       if (x2 != nullptr) {
-        const float2 ds2 = __half22float2(__ldg(&x2->ds));
+        const float2 ds2 = __half22float2(x2->ds);
         acc2 += d * (static_cast<float>(s2) * ds2.x - 8.0f * ds2.y);
       }
     }
     if constexpr (kMaxM >= 4) {
       if (x3 != nullptr) {
-        const float2 ds3 = __half22float2(__ldg(&x3->ds));
+        const float2 ds3 = __half22float2(x3->ds);
         acc3 += d * (static_cast<float>(s3) * ds3.x - 8.0f * ds3.y);
       }
     }
@@ -146,11 +168,12 @@ struct GgufFormat<ONECAT_GGML_Q8_0> {
       float& acc3) {
     const uint8_t* b = row + static_cast<size_t>(group) * kBlockBytes;
     const float d = __half2float(load_half_b2(b));
+    const WeightWords w = load_words<32>(b + 2);
     int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const int v = static_cast<int>(load_u32_b2(b + 2 + 4 * i));
+      const int v = static_cast<int>(w[i]);
       s0 = __dp4a(v, load_q8_word(x0, i), s0);
       if constexpr (kMaxM >= 2) {
         if (x1 != nullptr) s1 = __dp4a(v, load_q8_word(x1, i), s1);
@@ -163,20 +186,20 @@ struct GgufFormat<ONECAT_GGML_Q8_0> {
       }
     }
 
-    acc0 += d * __low2float(__ldg(&x0->ds)) * static_cast<float>(s0);
+    acc0 += d * __low2float(x0->ds) * static_cast<float>(s0);
     if constexpr (kMaxM >= 2) {
       if (x1 != nullptr) {
-        acc1 += d * __low2float(__ldg(&x1->ds)) * static_cast<float>(s1);
+        acc1 += d * __low2float(x1->ds) * static_cast<float>(s1);
       }
     }
     if constexpr (kMaxM >= 3) {
       if (x2 != nullptr) {
-        acc2 += d * __low2float(__ldg(&x2->ds)) * static_cast<float>(s2);
+        acc2 += d * __low2float(x2->ds) * static_cast<float>(s2);
       }
     }
     if constexpr (kMaxM >= 4) {
       if (x3 != nullptr) {
-        acc3 += d * __low2float(__ldg(&x3->ds)) * static_cast<float>(s3);
+        acc3 += d * __low2float(x3->ds) * static_cast<float>(s3);
       }
     }
   }
@@ -300,13 +323,13 @@ struct GgufFormat<ONECAT_GGML_Q2_K> {
     sd0 += d0_0 * sc1;
     sm0 += m0_0 * mn1;
     const float2 dmf = __half22float2(load_half2_b4(b + 80));
-    acc0 += __low2float(__ldg(&x0->ds)) *
+    acc0 += __low2float(x0->ds) *
             (dmf.x * static_cast<float>(sd0) - dmf.y * static_cast<float>(sm0));
     if constexpr (kMaxM >= 2) {
       if (x1 != nullptr) {
         sd1 += d0_1 * sc1;
         sm1 += m0_1 * mn1;
-        acc1 += __low2float(__ldg(&x1->ds)) *
+        acc1 += __low2float(x1->ds) *
                 (dmf.x * static_cast<float>(sd1) -
                  dmf.y * static_cast<float>(sm1));
       }
@@ -315,7 +338,7 @@ struct GgufFormat<ONECAT_GGML_Q2_K> {
       if (x2 != nullptr) {
         sd2 += d0_2 * sc1;
         sm2 += m0_2 * mn1;
-        acc2 += __low2float(__ldg(&x2->ds)) *
+        acc2 += __low2float(x2->ds) *
                 (dmf.x * static_cast<float>(sd2) -
                  dmf.y * static_cast<float>(sm2));
       }
@@ -324,7 +347,7 @@ struct GgufFormat<ONECAT_GGML_Q2_K> {
       if (x3 != nullptr) {
         sd3 += d0_3 * sc1;
         sm3 += m0_3 * mn1;
-        acc3 += __low2float(__ldg(&x3->ds)) *
+        acc3 += __low2float(x3->ds) *
                 (dmf.x * static_cast<float>(sd3) -
                  dmf.y * static_cast<float>(sm3));
       }
@@ -381,16 +404,16 @@ struct GgufFormat<ONECAT_GGML_Q3_K> {
       float& acc3) {
     const uint8_t* b = row + static_cast<size_t>(group >> 3) * kBlockBytes;
     const int sub = group & 7;
-    const uint8_t* q_ptr = b + 32 + 32 * (sub >> 2);
+    const WeightWords w = load_words<32>(b + 32 + 32 * (sub >> 2));
+    const WeightWords hw = load_words<32>(b), tail = load_words<16>(b + 94);
     const int shift = 2 * (sub & 3);
-    const int sc0 = unpack_q3_scale(b + 96, 2 * sub + 0);
-    const int sc1 = unpack_q3_scale(b + 96, 2 * sub + 1);
+    const int sc0 = q3_scale_of(tail, 2 * sub), sc1 = q3_scale_of(tail, 2 * sub + 1);
 
     int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const uint32_t vl = (load_u32_b2(q_ptr + 4 * i) >> shift) & 0x03030303u;
-      const uint32_t hm = ((~load_u32_b2(b + 4 * i)) >> sub) & 0x01010101u;
+      const uint32_t vl = (w[i] >> shift) & 0x03030303u;
+      const uint32_t hm = (~hw[i] >> sub) & 0x01010101u;
       const int vi = static_cast<int>(__vsubss4(vl, hm << 2));
       d0 = __dp4a(vi, load_q8_word(x0, i), d0);
       if constexpr (kMaxM >= 2) {
@@ -415,8 +438,8 @@ struct GgufFormat<ONECAT_GGML_Q3_K> {
 
 #pragma unroll
     for (int i = 4; i < 8; ++i) {
-      const uint32_t vl = (load_u32_b2(q_ptr + 4 * i) >> shift) & 0x03030303u;
-      const uint32_t hm = ((~load_u32_b2(b + 4 * i)) >> sub) & 0x01010101u;
+      const uint32_t vl = (w[i] >> shift) & 0x03030303u;
+      const uint32_t hm = (~hw[i] >> sub) & 0x01010101u;
       const int vi = static_cast<int>(__vsubss4(vl, hm << 2));
       d0 = __dp4a(vi, load_q8_word(x0, i), d0);
       if constexpr (kMaxM >= 2) {
@@ -431,22 +454,22 @@ struct GgufFormat<ONECAT_GGML_Q3_K> {
     }
 
     const float d = __half2float(load_half_b2(b + 108));
-    acc0 += d * __low2float(__ldg(&x0->ds)) * static_cast<float>(tot0 + d0 * sc1);
+    acc0 += d * __low2float(x0->ds) * static_cast<float>(tot0 + d0 * sc1);
     if constexpr (kMaxM >= 2) {
       if (x1 != nullptr) {
-        acc1 += d * __low2float(__ldg(&x1->ds)) *
+        acc1 += d * __low2float(x1->ds) *
                 static_cast<float>(tot1 + d1 * sc1);
       }
     }
     if constexpr (kMaxM >= 3) {
       if (x2 != nullptr) {
-        acc2 += d * __low2float(__ldg(&x2->ds)) *
+        acc2 += d * __low2float(x2->ds) *
                 static_cast<float>(tot2 + d2 * sc1);
       }
     }
     if constexpr (kMaxM >= 4) {
       if (x3 != nullptr) {
-        acc3 += d * __low2float(__ldg(&x3->ds)) *
+        acc3 += d * __low2float(x3->ds) *
                 static_cast<float>(tot3 + d3 * sc1);
       }
     }
@@ -497,15 +520,15 @@ struct GgufFormat<ONECAT_GGML_Q4_K> {
     const uint8_t* b = row + static_cast<size_t>(group >> 3) * kBlockBytes;
     const int sub = group & 7;
     const uint8_t* q_ptr = b + 16 + 32 * (sub >> 1);
+    const WeightWords w = {load_u128_b16(q_ptr), load_u128_b16(q_ptr + 16)};
     const int shift = 4 * (sub & 1);
     int sc = 0, mn = 0;
-    unpack_k4_scale_min(sub, b + 4, sc, mn);
+    const float2 dmf = load_k4_header(b, sub, sc, mn);
 
     int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const int vi =
-          static_cast<int>((load_u32_b4(q_ptr + 4 * i) >> shift) & 0x0F0F0F0Fu);
+      const int vi = static_cast<int>((w[i] >> shift) & 0x0F0F0F0Fu);
       s0 = __dp4a(vi, load_q8_word(x0, i), s0);
       if constexpr (kMaxM >= 2) {
         if (x1 != nullptr) s1 = __dp4a(vi, load_q8_word(x1, i), s1);
@@ -518,26 +541,25 @@ struct GgufFormat<ONECAT_GGML_Q4_K> {
       }
     }
 
-    const float2 dmf = __half22float2(load_half2_b4(b));
     const float fsc = dmf.x * static_cast<float>(sc);
     const float fmn = dmf.y * static_cast<float>(mn);
-    const float2 ds0 = __half22float2(__ldg(&x0->ds));
+    const float2 ds0 = __half22float2(x0->ds);
     acc0 += fsc * ds0.x * static_cast<float>(s0) - fmn * ds0.y;
     if constexpr (kMaxM >= 2) {
       if (x1 != nullptr) {
-        const float2 ds1 = __half22float2(__ldg(&x1->ds));
+        const float2 ds1 = __half22float2(x1->ds);
         acc1 += fsc * ds1.x * static_cast<float>(s1) - fmn * ds1.y;
       }
     }
     if constexpr (kMaxM >= 3) {
       if (x2 != nullptr) {
-        const float2 ds2 = __half22float2(__ldg(&x2->ds));
+        const float2 ds2 = __half22float2(x2->ds);
         acc2 += fsc * ds2.x * static_cast<float>(s2) - fmn * ds2.y;
       }
     }
     if constexpr (kMaxM >= 4) {
       if (x3 != nullptr) {
-        const float2 ds3 = __half22float2(__ldg(&x3->ds));
+        const float2 ds3 = __half22float2(x3->ds);
         acc3 += fsc * ds3.x * static_cast<float>(s3) - fmn * ds3.y;
       }
     }
@@ -587,18 +609,18 @@ struct GgufFormat<ONECAT_GGML_Q5_K> {
       float& acc3) {
     const uint8_t* b = row + static_cast<size_t>(group >> 3) * kBlockBytes;
     const int sub = group & 7;
-    const uint8_t* qh_ptr = b + 16;
     const uint8_t* qs_ptr = b + 48 + 32 * (sub >> 1);
+    const WeightWords w = {load_u128_b16(qs_ptr), load_u128_b16(qs_ptr + 16)};
+    const WeightWords hw = {load_u128_b16(b + 16), load_u128_b16(b + 32)};
     const int shift = 4 * (sub & 1);
     int sc = 0, mn = 0;
-    unpack_k4_scale_min(sub, b + 4, sc, mn);
+    const float2 dmf = load_k4_header(b, sub, sc, mn);
 
     int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const uint32_t vl = (load_u32_b4(qs_ptr + 4 * i) >> shift) & 0x0F0F0F0Fu;
-      const uint32_t vh = ((load_u32_b4(qh_ptr + 4 * i) >> sub) & 0x01010101u)
-                          << 4;
+      const uint32_t vl = (w[i] >> shift) & 0x0F0F0F0Fu;
+      const uint32_t vh = ((hw[i] >> sub) & 0x01010101u) << 4;
       const int vi = static_cast<int>(vl | vh);
       s0 = __dp4a(vi, load_q8_word(x0, i), s0);
       if constexpr (kMaxM >= 2) {
@@ -612,26 +634,25 @@ struct GgufFormat<ONECAT_GGML_Q5_K> {
       }
     }
 
-    const float2 dmf = __half22float2(load_half2_b4(b));
     const float fsc = dmf.x * static_cast<float>(sc);
     const float fmn = dmf.y * static_cast<float>(mn);
-    const float2 ds0 = __half22float2(__ldg(&x0->ds));
+    const float2 ds0 = __half22float2(x0->ds);
     acc0 += fsc * ds0.x * static_cast<float>(s0) - fmn * ds0.y;
     if constexpr (kMaxM >= 2) {
       if (x1 != nullptr) {
-        const float2 ds1 = __half22float2(__ldg(&x1->ds));
+        const float2 ds1 = __half22float2(x1->ds);
         acc1 += fsc * ds1.x * static_cast<float>(s1) - fmn * ds1.y;
       }
     }
     if constexpr (kMaxM >= 3) {
       if (x2 != nullptr) {
-        const float2 ds2 = __half22float2(__ldg(&x2->ds));
+        const float2 ds2 = __half22float2(x2->ds);
         acc2 += fsc * ds2.x * static_cast<float>(s2) - fmn * ds2.y;
       }
     }
     if constexpr (kMaxM >= 4) {
       if (x3 != nullptr) {
-        const float2 ds3 = __half22float2(__ldg(&x3->ds));
+        const float2 ds3 = __half22float2(x3->ds);
         acc3 += fsc * ds3.x * static_cast<float>(s3) - fmn * ds3.y;
       }
     }
@@ -686,22 +707,18 @@ struct GgufFormat<ONECAT_GGML_Q6_K> {
     const int sub = group & 7;
     const int ip = sub >> 2;
     const int qtr = sub & 3;
-    const uint8_t* ql_ptr = b + 64 * ip + 32 * (qtr & 1);
+    const WeightWords w = load_words<32>(b + 64 * ip + 32 * (qtr & 1));
     const int ql_shift = 4 * (qtr >> 1);
-    const uint8_t* qh_ptr = b + 128 + 32 * ip;
+    const WeightWords hw = load_words<32>(b + 128 + 32 * ip);
     const int qh_shift = 2 * qtr;
-    const int sc0 =
-        static_cast<int>(static_cast<int8_t>(__ldg(b + 192 + 2 * sub + 0)));
-    const int sc1 =
-        static_cast<int>(static_cast<int8_t>(__ldg(b + 192 + 2 * sub + 1)));
+    const uint32_t sc = load_u16_b2(b + 192 + 2 * sub);
+    const int sc0 = static_cast<int8_t>(sc), sc1 = static_cast<int8_t>(sc >> 8);
 
     int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const uint32_t vl =
-          (load_u32_b2(ql_ptr + 4 * i) >> ql_shift) & 0x0F0F0F0Fu;
-      const uint32_t vh =
-          ((load_u32_b2(qh_ptr + 4 * i) >> qh_shift) & 0x03030303u) << 4;
+      const uint32_t vl = (w[i] >> ql_shift) & 0x0F0F0F0Fu;
+      const uint32_t vh = ((hw[i] >> qh_shift) & 0x03030303u) << 4;
       const int vi = static_cast<int>(__vsubss4(vl | vh, 0x20202020u));
       d0 = __dp4a(vi, load_q8_word(x0, i), d0);
       if constexpr (kMaxM >= 2) {
@@ -726,10 +743,8 @@ struct GgufFormat<ONECAT_GGML_Q6_K> {
 
 #pragma unroll
     for (int i = 4; i < 8; ++i) {
-      const uint32_t vl =
-          (load_u32_b2(ql_ptr + 4 * i) >> ql_shift) & 0x0F0F0F0Fu;
-      const uint32_t vh =
-          ((load_u32_b2(qh_ptr + 4 * i) >> qh_shift) & 0x03030303u) << 4;
+      const uint32_t vl = (w[i] >> ql_shift) & 0x0F0F0F0Fu;
+      const uint32_t vh = ((hw[i] >> qh_shift) & 0x03030303u) << 4;
       const int vi = static_cast<int>(__vsubss4(vl | vh, 0x20202020u));
       d0 = __dp4a(vi, load_q8_word(x0, i), d0);
       if constexpr (kMaxM >= 2) {
@@ -744,22 +759,22 @@ struct GgufFormat<ONECAT_GGML_Q6_K> {
     }
 
     const float d = __half2float(load_half_b2(b + 208));
-    acc0 += d * __low2float(__ldg(&x0->ds)) * static_cast<float>(tot0 + d0 * sc1);
+    acc0 += d * __low2float(x0->ds) * static_cast<float>(tot0 + d0 * sc1);
     if constexpr (kMaxM >= 2) {
       if (x1 != nullptr) {
-        acc1 += d * __low2float(__ldg(&x1->ds)) *
+        acc1 += d * __low2float(x1->ds) *
                 static_cast<float>(tot1 + d1 * sc1);
       }
     }
     if constexpr (kMaxM >= 3) {
       if (x2 != nullptr) {
-        acc2 += d * __low2float(__ldg(&x2->ds)) *
+        acc2 += d * __low2float(x2->ds) *
                 static_cast<float>(tot2 + d2 * sc1);
       }
     }
     if constexpr (kMaxM >= 4) {
       if (x3 != nullptr) {
-        acc3 += d * __low2float(__ldg(&x3->ds)) *
+        acc3 += d * __low2float(x3->ds) *
                 static_cast<float>(tot3 + d3 * sc1);
       }
     }

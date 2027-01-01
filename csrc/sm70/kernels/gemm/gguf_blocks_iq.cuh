@@ -60,20 +60,20 @@ static __device__ __forceinline__ void accumulate_scaled_multi(
     const BlockQ8_1* __restrict__ x0, const BlockQ8_1* __restrict__ x1,
     const BlockQ8_1* __restrict__ x2, const BlockQ8_1* __restrict__ x3,
     float& acc0, float& acc1, float& acc2, float& acc3) {
-  acc0 += d_scale * __low2float(__ldg(&x0->ds)) * static_cast<float>(tot0);
+  acc0 += d_scale * __low2float(x0->ds) * static_cast<float>(tot0);
   if constexpr (kMaxM >= 2) {
     if (x1 != nullptr) {
-      acc1 += d_scale * __low2float(__ldg(&x1->ds)) * static_cast<float>(tot1);
+      acc1 += d_scale * __low2float(x1->ds) * static_cast<float>(tot1);
     }
   }
   if constexpr (kMaxM >= 3) {
     if (x2 != nullptr) {
-      acc2 += d_scale * __low2float(__ldg(&x2->ds)) * static_cast<float>(tot2);
+      acc2 += d_scale * __low2float(x2->ds) * static_cast<float>(tot2);
     }
   }
   if constexpr (kMaxM >= 4) {
     if (x3 != nullptr) {
-      acc3 += d_scale * __low2float(__ldg(&x3->ds)) * static_cast<float>(tot3);
+      acc3 += d_scale * __low2float(x3->ds) * static_cast<float>(tot3);
     }
   }
 }
@@ -336,10 +336,11 @@ struct GgufFormat<ONECAT_GGML_IQ4_NL> {
       const uint32_t* __restrict__, float& acc0, float& acc1, float& acc2,
       float& acc3) {
     const uint8_t* b = row + static_cast<size_t>(group) * kBlockBytes;
+    const WeightWords w = load_words<16>(b + 2);
     int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const int2 v = iq4nl_lookup_8(load_u32_b2(b + 2 + 4 * i));
+      const int2 v = iq4nl_lookup_8(w[i]);
       s0 = __dp4a(v.x, load_q8_word(x0, i), s0);
       s0 = __dp4a(v.y, load_q8_word(x0, i + 4), s0);
       if constexpr (kMaxM >= 2) {

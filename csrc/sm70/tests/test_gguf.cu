@@ -1344,6 +1344,79 @@ bool test_all15_k_offset(OnecatSession sess, OnecatStream stream) {
   return g_failures == 0;
 }
 
+// M > 1 tiles stage activations in shared memory in slices of K. Checks every row against its own
+// M=1 call for a K that needs two slices, an N with spare warps, tiles of 2, 3 and 4 tokens, and a
+// short last tile (M=7).
+bool test_all15_staged_tiles(OnecatSession sess, OnecatStream stream) {
+  std::printf("\n=== Test 2c: onecat_gemm_gguf staged tiles vs M=1 (All 15 Formats) ===\n");
+  constexpr int N = 12, K = 4864, M = 7;
+  std::mt19937 rng(20270101u);
+  std::uniform_real_distribution<float> x_dist(-0.5f, 0.5f);
+  std::vector<half> h_x(static_cast<size_t>(M) * K);
+  for (auto& x : h_x) x = __float2half_rn(x_dist(rng));
+  half *d_x = nullptr, *d_out = nullptr;
+  void *d_w = nullptr, *d_ws = nullptr;
+  const size_t ws_bytes = 1024ull * 1024ull;
+  CHECK_CUDA(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
+  CHECK_CUDA(cudaMalloc(&d_out, static_cast<size_t>(M + 1) * N * sizeof(half)));
+  CHECK_CUDA(cudaMalloc(&d_w, static_cast<size_t>(N) * K * 2));
+  CHECK_CUDA(cudaMalloc(&d_ws, ws_bytes));
+  CHECK_CUDA(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
+  for (const auto& spec : kAll15Formats) {
+    std::vector<uint8_t> h_w;
+    fill_random_ggml_tensor(spec.type, N, K, rng, h_w);
+    CHECK_CUDA(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+    for (const bool fuse : {false, true}) {
+      const int n_out = fuse ? N / 2 : N;
+      auto run = [&](int row0, int m, std::vector<half>& h_out) {
+        CHECK_CUDA(cudaMemset(d_out, 0x5A, static_cast<size_t>(M + 1) * N * sizeof(half)));
+        CHECK_CUDA(cudaDeviceSynchronize());  // memset and copies do not order with `stream`.
+        OnecatGemmGgufDesc desc{};
+        desc.input = d_x + static_cast<size_t>(row0) * K;
+        desc.weight = d_w;
+        desc.output = d_out;
+        desc.workspace = d_ws;
+        desc.workspace_bytes = ws_bytes;
+        desc.m = m;
+        desc.n = N;
+        desc.k = K;
+        desc.ggml_type = spec.type;
+        desc.fuse_silu_mul = fuse;
+        CHECK_OK(onecat_gemm_gguf(sess, &desc, stream));
+        CHECK_OK(onecat_stream_sync(stream));
+        h_out.resize(static_cast<size_t>(m) * n_out + 1);
+        CHECK_CUDA(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(half),
+                              cudaMemcpyDeviceToHost));
+        uint16_t guard = 0;
+        std::memcpy(&guard, &h_out.back(), 2);
+        CHECK_COND(guard == 0x5A5A, "write past the output");
+        return true;
+      };
+      std::vector<half> tiled, one[M];
+      for (int m = 0; m < M; ++m) {
+        if (!run(m, 1, one[m])) return false;
+      }
+      for (const int batch : {2, 3, M}) {
+        if (!run(0, batch, tiled)) return false;
+        double err = 0.0, ref = 0.0;
+        for (int i = 0; i < batch * n_out; ++i) {
+          const double a = __half2float(one[i / n_out][i % n_out]), b = __half2float(tiled[i]);
+          err += (a - b) * (a - b);
+          ref += a * a;
+        }
+        const double rel = std::sqrt(err / std::max(ref, 1e-30));
+        std::printf("  %-8s M=%d silu=%d rel L2 = %.2e\n", spec.name, batch, fuse, rel);
+        CHECK_COND(rel < 2e-3, "staged tile differs from M=1");
+      }
+    }
+  }
+  CHECK_CUDA(cudaFree(d_ws));
+  CHECK_CUDA(cudaFree(d_w));
+  CHECK_CUDA(cudaFree(d_out));
+  CHECK_CUDA(cudaFree(d_x));
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1358,6 +1431,7 @@ int main() {
   ok = test_all15_dequant(stream) && ok;
   ok = test_all15_gemm(sess, stream) && ok;
   ok = test_all15_k_offset(sess, stream) && ok;
+  ok = test_all15_staged_tiles(sess, stream) && ok;
   ok = test_all15_splitk_m1(sess, stream) && ok;
   ok = test_moe_mixed_quant(sess, stream) && ok;
   ok = bench_v100_hbm_bandwidth(sess, stream) && ok;
