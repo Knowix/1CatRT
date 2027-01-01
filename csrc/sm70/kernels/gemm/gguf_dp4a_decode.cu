@@ -8,6 +8,8 @@
 // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero getenv().
 // Zero local/stack memory spill (lmem == 0B), regs <= 128 on all kernels.
 
+#include <type_traits>
+
 #include "../common/sm70_common.cuh"
 #include "gguf_blocks_iq.cuh"
 #include "gguf_blocks_q.cuh"
@@ -28,6 +30,7 @@ using onecat::sm70::gguf::expand_parity_sign8;
 using onecat::sm70::gguf::ggml_row_bytes;
 using onecat::sm70::gguf::ggml_type_block_elems;
 using onecat::sm70::gguf::ggml_type_supported;
+using onecat::sm70::gguf::ggml_weight_aligned;
 using onecat::sm70::gguf::iq1s_grid_gpu;
 using onecat::sm70::gguf::iq2s_grid;
 using onecat::sm70::gguf::iq2xs_grid;
@@ -37,11 +40,14 @@ using onecat::sm70::gguf::iq3xxs_grid;
 using onecat::sm70::gguf::iq4nl_lookup_8;
 using onecat::sm70::gguf::load_half2_b4;
 using onecat::sm70::gguf::load_half_b2;
+using onecat::sm70::gguf::load_k4_header;
+using onecat::sm70::gguf::load_u128_b16;
 using onecat::sm70::gguf::load_u16_b2;
 using onecat::sm70::gguf::load_u32_b2;
 using onecat::sm70::gguf::load_u32_b4;
-using onecat::sm70::gguf::unpack_k4_scale_min;
-using onecat::sm70::gguf::unpack_q3_scale;
+using onecat::sm70::gguf::load_words;
+using onecat::sm70::gguf::q3_scale_of;
+using onecat::sm70::gguf::WeightWords;
 
 // Elements in the whole blocks that cover [k_offset, k_offset + k).
 inline int padded_k(OnecatGgmlType type, int k_offset, int k) {
@@ -133,11 +139,10 @@ static __device__ __forceinline__ void copy_u64_book_split(
   }
 }
 
-template <int kWords>
-static __device__ __forceinline__ void copy_u32_book_vec4(
-    const uint32_t* src, uint32_t* s_book) {
+static __device__ __forceinline__ void copy_words_to_smem(
+    const uint32_t* src, uint32_t* s_book, int kWords) {
   if (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(s_book)) &
-       15u) == 0u) {
+       15u) == 0u && (kWords & 3) == 0) {
     const auto* src4 = reinterpret_cast<const uint4*>(src);
     auto* dst4 = reinterpret_cast<uint4*>(s_book);
     for (int i = threadIdx.x; i < (kWords >> 2); i += blockDim.x) {
@@ -159,11 +164,11 @@ static __device__ __forceinline__ void load_smem_book_nosync(uint32_t* s_book) {
   } else if constexpr (Type == ONECAT_GGML_IQ2_S) {
     copy_u64_book_split<1024>(iq2s_grid, s_book);
   } else if constexpr (Type == ONECAT_GGML_IQ3_XXS) {
-    copy_u32_book_vec4<256>(iq3xxs_grid, s_book);
+    copy_words_to_smem(iq3xxs_grid, s_book, 256);
   } else if constexpr (Type == ONECAT_GGML_IQ3_S) {
-    copy_u32_book_vec4<512>(iq3s_grid, s_book);
+    copy_words_to_smem(iq3s_grid, s_book, 512);
   } else if constexpr (Type == ONECAT_GGML_IQ1_M) {
-    copy_u32_book_vec4<2048>(iq1s_grid_gpu, s_book);
+    copy_words_to_smem(iq1s_grid_gpu, s_book, 2048);
   } else {
     (void)s_book;
   }
@@ -451,10 +456,11 @@ static __device__ __forceinline__ float dot_group_m1_smem_direct(
     const uint8_t* __restrict__ row, int group, const BlockQ8_1* x) {
   if constexpr (Type == ONECAT_GGML_Q4_0) {
     const uint8_t* b = row + static_cast<size_t>(group) * 18u;
+    const WeightWords w = load_words<16>(b + 2);
     int s = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const uint32_t q = load_u32_fast_b2(b + 2 + 4 * i);
+      const uint32_t q = w[i];
       s = __dp4a(static_cast<int>(q & 0x0F0F0F0Fu), smem_q8_word(x, i), s);
       s = __dp4a(static_cast<int>((q >> 4) & 0x0F0F0F0Fu),
                  smem_q8_word(x, i + 4), s);
@@ -464,11 +470,11 @@ static __device__ __forceinline__ float dot_group_m1_smem_direct(
            (static_cast<float>(s) * ds.x - 8.0f * ds.y);
   } else if constexpr (Type == ONECAT_GGML_Q8_0) {
     const uint8_t* b = row + static_cast<size_t>(group) * 34u;
+    const WeightWords w = load_words<32>(b + 2);
     int s = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      s = __dp4a(static_cast<int>(load_u32_fast_b2(b + 2 + 4 * i)),
-                 smem_q8_word(x, i), s);
+      s = __dp4a(static_cast<int>(w[i]), smem_q8_word(x, i), s);
     }
     return __half2float(load_half_b2(b)) * __low2float(x->ds) *
            static_cast<float>(s);
@@ -499,7 +505,8 @@ static __device__ __forceinline__ float dot_group_m1_smem_direct(
   } else if constexpr (Type == ONECAT_GGML_Q3_K) {
     const uint8_t* b = row + static_cast<size_t>(group >> 3) * 110u;
     const int sub = group & 7;
-    const uint8_t* q_ptr = b + 32 + 32 * (sub >> 2);
+    const WeightWords w = load_words<32>(b + 32 + 32 * (sub >> 2));
+    const WeightWords hw = load_words<32>(b), tail = load_words<16>(b + 94);
     const int shift = 2 * (sub & 3);
     int tot = 0;
 #pragma unroll
@@ -508,14 +515,12 @@ static __device__ __forceinline__ float dot_group_m1_smem_direct(
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int idx = 4 * h + i;
-        const uint32_t vl =
-            (load_u32_fast_b2(q_ptr + 4 * idx) >> shift) & 0x03030303u;
-        const uint32_t hm =
-            ((~load_u32_fast_b2(b + 4 * idx)) >> sub) & 0x01010101u;
+        const uint32_t vl = (w[idx] >> shift) & 0x03030303u;
+        const uint32_t hm = (~hw[idx] >> sub) & 0x01010101u;
         d0 = __dp4a(static_cast<int>(__vsubss4(vl, hm << 2)),
                     smem_q8_word(x, idx), d0);
       }
-      tot += d0 * unpack_q3_scale(b + 96, 2 * sub + h);
+      tot += d0 * q3_scale_of(tail, 2 * sub + h);
     }
     return __half2float(load_half_b2(b + 108)) * __low2float(x->ds) *
            static_cast<float>(tot);
@@ -525,19 +530,20 @@ static __device__ __forceinline__ float dot_group_m1_smem_direct(
     const int sub = group & 7;
     const uint8_t* qs_ptr =
         b + ((Type == ONECAT_GGML_Q4_K) ? 16 : 48) + 32 * (sub >> 1);
+    const WeightWords w = {load_u128_b16(qs_ptr), load_u128_b16(qs_ptr + 16)};
+    const WeightWords hw = {load_u128_b16(b + 16), load_u128_b16(b + 32)};  // Q5_K only
     const int shift = 4 * (sub & 1);
     int sc = 0, mn = 0;
-    unpack_k4_scale_min(sub, b + 4, sc, mn);
+    const float2 dmf = load_k4_header(b, sub, sc, mn);
     int s = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      uint32_t vi = (load_u32_b4(qs_ptr + 4 * i) >> shift) & 0x0F0F0F0Fu;
+      uint32_t vi = (w[i] >> shift) & 0x0F0F0F0Fu;
       if constexpr (Type == ONECAT_GGML_Q5_K) {
-        vi |= ((load_u32_b4(b + 16 + 4 * i) >> sub) & 0x01010101u) << 4;
+        vi |= ((hw[i] >> sub) & 0x01010101u) << 4;
       }
       s = __dp4a(static_cast<int>(vi), smem_q8_word(x, i), s);
     }
-    const float2 dmf = __half22float2(load_half2_b4(b));
     const float2 ds = __half22float2(x->ds);
     return (dmf.x * static_cast<float>(sc)) * ds.x * static_cast<float>(s) -
            (dmf.y * static_cast<float>(mn)) * ds.y;
@@ -546,8 +552,9 @@ static __device__ __forceinline__ float dot_group_m1_smem_direct(
     const int sub = group & 7;
     const int ip = sub >> 2;
     const int qtr = sub & 3;
-    const uint8_t* ql_ptr = b + 64 * ip + 32 * (qtr & 1);
-    const uint8_t* qh_ptr = b + 128 + 32 * ip;
+    const WeightWords w = load_words<32>(b + 64 * ip + 32 * (qtr & 1));
+    const WeightWords hw = load_words<32>(b + 128 + 32 * ip);
+    const uint32_t sc = load_u16_b2(b + 192 + 2 * sub);
     const int ql_shift = 4 * (qtr >> 1);
     const int qh_shift = 2 * qtr;
     int tot = 0;
@@ -557,25 +564,22 @@ static __device__ __forceinline__ float dot_group_m1_smem_direct(
 #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int idx = 4 * h + i;
-        const uint32_t vl =
-            (load_u32_fast_b2(ql_ptr + 4 * idx) >> ql_shift) & 0x0F0F0F0Fu;
-        const uint32_t vh =
-            ((load_u32_fast_b2(qh_ptr + 4 * idx) >> qh_shift) & 0x03030303u)
-            << 4;
+        const uint32_t vl = (w[idx] >> ql_shift) & 0x0F0F0F0Fu;
+        const uint32_t vh = ((hw[idx] >> qh_shift) & 0x03030303u) << 4;
         d0 = __dp4a(static_cast<int>(__vsubss4(vl | vh, 0x20202020u)),
                     smem_q8_word(x, idx), d0);
       }
-      tot += d0 * static_cast<int>(
-                      static_cast<int8_t>(__ldg(b + 192 + 2 * sub + h)));
+      tot += d0 * static_cast<int>(static_cast<int8_t>(sc >> (8 * h)));
     }
     return __half2float(load_half_b2(b + 208)) * __low2float(x->ds) *
            static_cast<float>(tot);
   } else if constexpr (Type == ONECAT_GGML_IQ4_NL) {
     const uint8_t* b = row + static_cast<size_t>(group) * 18u;
+    const WeightWords w = load_words<16>(b + 2);
     int s = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      const int2 v = iq4nl_lookup_8(load_u32_fast_b2(b + 2 + 4 * i));
+      const int2 v = iq4nl_lookup_8(w[i]);
       s = __dp4a(v.x, smem_q8_word(x, i), s);
       s = __dp4a(v.y, smem_q8_word(x, i + 4), s);
     }
@@ -782,8 +786,14 @@ __global__ __launch_bounds__(256, 4) void gguf_splitk_reduce_m1_kernel(
 // 6. General Multi-M (2 <= M <= 16 & Huge-K Fallback) Warp __dp4a GEMM Kernel
 // ============================================================================
 
-template <OnecatGgmlType Type, int kTileM, bool FuseSilu>
-__global__ __launch_bounds__(128, 4) void gguf_dp4a_gemv_kernel(
+// Tiles of 2-4 tokens stage Q8_1 activations in shared memory, kTileGroups of K at a time, so any
+// K fits. kTileGroups is a multiple of 32: each lane adds the same groups in the same order.
+constexpr int kTileThreads = 256;
+constexpr int kTileGroups = 128;  // At most 4 tokens * 128 * 36 B = 18 KiB per CTA.
+
+template <OnecatGgmlType Type, int kTileM, bool FuseSilu,
+          int kThreads = (kTileM > 1) ? kTileThreads : 128>
+__global__ __launch_bounds__(kThreads, 512 / kThreads) void gguf_dp4a_gemv_kernel(
     const BlockQ8_1* __restrict__ x_q8, const uint8_t* __restrict__ weight,
     const half* __restrict__ bias, half* __restrict__ output, int m, int n_out,
     int num_groups, size_t row_bytes, int w_g0) {
@@ -795,8 +805,11 @@ __global__ __launch_bounds__(128, 4) void gguf_dp4a_gemv_kernel(
 
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
-  const int col = blockIdx.x * 4 + warp;
-  if (col >= n_out) return;
+  constexpr bool kStaged = kTileM > 1;
+  __shared__ __align__(16) BlockQ8_1 s_x[kStaged ? kTileM * kTileGroups : 1];
+  int col = blockIdx.x * (kThreads >> 5) + warp;
+  if (!kStaged && col >= n_out) return;
+  col = min(col, n_out - 1);  // Spare warps must stage activations; they repeat the last column.
 
   const uint8_t* w_row0 = weight + static_cast<size_t>(col) * row_bytes;
   const uint8_t* w_row1 =
@@ -809,32 +822,43 @@ __global__ __launch_bounds__(128, 4) void gguf_dp4a_gemv_kernel(
 
   for (int m_base = blockIdx.y * kTileM; m_base < m;
        m_base += gridDim.y * kTileM) {
-    const BlockQ8_1* x0 = x_q8 + static_cast<size_t>(m_base) * num_groups;
-    const BlockQ8_1* x1 =
-        (kTileM >= 2 && (m_base + 1) < m) ? (x0 + num_groups) : nullptr;
-    const BlockQ8_1* x2 =
-        (kTileM >= 3 && (m_base + 2) < m) ? (x0 + 2 * num_groups) : nullptr;
-    const BlockQ8_1* x3 =
-        (kTileM >= 4 && (m_base + 3) < m) ? (x0 + 3 * num_groups) : nullptr;
-
+    const BlockQ8_1* x_rows = x_q8 + static_cast<size_t>(m_base) * num_groups;
+    const int last = min(kTileM, m - m_base) - 1;
+    const int chunk = kStaged ? kTileGroups : num_groups;
     float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-    for (int g = lane; g < num_groups; g += 32) {
-      Fmt::template dot_group_multi<kTileM>(
-          w_row0, w_g0 + g, x0 + g, x1 ? (x1 + g) : nullptr, x2 ? (x2 + g) : nullptr,
-          x3 ? (x3 + g) : nullptr, s_book, g0, g1, g2, g3);
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    for (int c0 = 0; c0 < num_groups; c0 += chunk) {
+      const int groups = min(chunk, num_groups - c0);
+      const BlockQ8_1* x0 = x_rows;
+      if constexpr (kStaged) {
+        __syncthreads();
+        for (int r = 0; r <= last; ++r) {
+          copy_words_to_smem(
+              reinterpret_cast<const uint32_t*>(x_rows + static_cast<size_t>(r) * num_groups + c0),
+              reinterpret_cast<uint32_t*>(s_x + r * kTileGroups), groups * 9);
+        }
+        __syncthreads();
+        x0 = s_x;
+      }
+      // A short tile points its missing rows at the last one; they are never stored.
+      const BlockQ8_1* x1 = x0 + min(1, last) * kTileGroups;
+      const BlockQ8_1* x2 = x0 + min(2, last) * kTileGroups;
+      const BlockQ8_1* x3 = x0 + last * kTileGroups;
+      __builtin_assume(x1 != nullptr && x2 != nullptr && x3 != nullptr);
+      for (int g = lane; g < groups; g += 32) {
+        Fmt::template dot_group_multi<kTileM>(w_row0, w_g0 + c0 + g, x0 + g, x1 + g, x2 + g,
+                                              x3 + g, s_book, g0, g1, g2, g3);
+      }
+      for (int g = lane; FuseSilu && g < groups; g += 32) {
+        Fmt::template dot_group_multi<kTileM>(w_row1, w_g0 + c0 + g, x0 + g, x1 + g, x2 + g,
+                                              x3 + g, s_book, u0, u1, u2, u3);
+      }
     }
     g0 = warp_reduce_sum(g0);
     if constexpr (kTileM >= 2) g1 = warp_reduce_sum(g1);
     if constexpr (kTileM >= 3) g2 = warp_reduce_sum(g2);
     if constexpr (kTileM >= 4) g3 = warp_reduce_sum(g3);
-
-    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
     if constexpr (FuseSilu) {
-      for (int g = lane; g < num_groups; g += 32) {
-        Fmt::template dot_group_multi<kTileM>(
-            w_row1, w_g0 + g, x0 + g, x1 ? (x1 + g) : nullptr, x2 ? (x2 + g) : nullptr,
-            x3 ? (x3 + g) : nullptr, s_book, u0, u1, u2, u3);
-      }
       u0 = warp_reduce_sum(u0);
       if constexpr (kTileM >= 2) u1 = warp_reduce_sum(u1);
       if constexpr (kTileM >= 3) u2 = warp_reduce_sum(u2);
@@ -848,13 +872,13 @@ __global__ __launch_bounds__(128, 4) void gguf_dp4a_gemv_kernel(
       };
       output[static_cast<size_t>(m_base) * n_out + col] = fin(g0, u0);
       if constexpr (kTileM >= 2) {
-        if (x1) output[static_cast<size_t>(m_base + 1) * n_out + col] = fin(g1, u1);
+        if (last >= 1) output[static_cast<size_t>(m_base + 1) * n_out + col] = fin(g1, u1);
       }
       if constexpr (kTileM >= 3) {
-        if (x2) output[static_cast<size_t>(m_base + 2) * n_out + col] = fin(g2, u2);
+        if (last >= 2) output[static_cast<size_t>(m_base + 2) * n_out + col] = fin(g2, u2);
       }
       if constexpr (kTileM >= 4) {
-        if (x3) output[static_cast<size_t>(m_base + 3) * n_out + col] = fin(g3, u3);
+        if (last >= 3) output[static_cast<size_t>(m_base + 3) * n_out + col] = fin(g3, u3);
       }
     }
   }
@@ -1001,16 +1025,24 @@ OnecatStatus launch_dp4a_gemv_typed(const BlockQ8_1* x_q8, const void* weight,
       gguf_dp4a_gemv_kernel<Type, 1, true><<<dim3(grid_x, 1, 1), 128, 0, cu_stream>>>(
           x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes, w_g0);
     }
-  } else {
-    const dim3 grid(grid_x, std::min<int>(ceil_div(m, 4), 65535), 1);
+    return check_kernel_launch("gguf_dp4a_gemv_kernel");
+  }
+  const auto launch_tiles = [&](auto tile) {
+    constexpr int kTileM = decltype(tile)::value;
+    const dim3 grid(ceil_div(n_out, kTileThreads >> 5),
+                    std::min<int>(ceil_div(m, kTileM), 65535), 1);
     if (!fuse_silu_mul) {
-      gguf_dp4a_gemv_kernel<Type, 4, false><<<grid, 128, 0, cu_stream>>>(
+      gguf_dp4a_gemv_kernel<Type, kTileM, false><<<grid, kTileThreads, 0, cu_stream>>>(
           x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes, w_g0);
     } else {
-      gguf_dp4a_gemv_kernel<Type, 4, true><<<grid, 128, 0, cu_stream>>>(
+      gguf_dp4a_gemv_kernel<Type, kTileM, true><<<grid, kTileThreads, 0, cu_stream>>>(
           x_q8, w_u8, b_h, out_h, m, n_out, num_groups, row_bytes, w_g0);
     }
-  }
+  };
+  // A 4-token tile would also decode the rows that a batch of 2 or 3 does not have.
+  if (m == 2) launch_tiles(std::integral_constant<int, 2>{});
+  else if (m == 3) launch_tiles(std::integral_constant<int, 3>{});
+  else launch_tiles(std::integral_constant<int, 4>{});
   return check_kernel_launch("gguf_dp4a_gemv_kernel");
 }
 
@@ -1266,6 +1298,10 @@ extern "C" OnecatStatus onecat_gemm_gguf(OnecatSession sess,
     onecat::detail::set_last_error("onecat_gemm_gguf: unsupported ggml_type=%d",
                                    static_cast<int>(desc->ggml_type));
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (!ggml_weight_aligned(desc->ggml_type, desc->weight)) {
+    onecat::detail::set_last_error("onecat_gemm_gguf: Q4_K/Q5_K weight must be 16-byte aligned");
+    return ONECAT_ERR_INVALID_ARG;
   }
   const int qk = ggml_type_block_elems(desc->ggml_type);
   const bool k_sliced = desc->k_offset != 0 || (desc->k % qk) != 0;

@@ -229,6 +229,12 @@ __host__ __device__ __forceinline__ constexpr bool ggml_type_supported(
   return ggml_type_block_elems(t) != 0;
 }
 
+// Q4_K and Q5_K blocks are multiples of 16 B and are read with aligned 16-byte loads.
+inline bool ggml_weight_aligned(OnecatGgmlType t, const void* weight) {
+  return (t != ONECAT_GGML_Q4_K && t != ONECAT_GGML_Q5_K) ||
+         (reinterpret_cast<uintptr_t>(weight) & 15u) == 0u;
+}
+
 __host__ __device__ __forceinline__ size_t ggml_row_bytes(OnecatGgmlType t,
                                                           int32_t k) {
   const int qk = ggml_type_block_elems(t);
@@ -263,6 +269,51 @@ static __device__ __forceinline__ half load_half_b2(const uint8_t* p) {
 
 static __device__ __forceinline__ half2 load_half2_b4(const uint8_t* p) {
   return __ldg(reinterpret_cast<const half2*>(p));
+}
+
+// 16 or 32 weight bytes held in registers; `w[i]` is the i-th 32-bit word (constant `i`).
+struct WeightWords {
+  uint4 lo, hi;
+  __device__ __forceinline__ uint32_t operator[](int i) const {
+    const uint4& q = (i < 4) ? lo : hi;
+    return (i & 2) ? ((i & 1) ? q.w : q.z) : ((i & 1) ? q.y : q.x);
+  }
+};
+
+static __device__ __forceinline__ uint4 load_u128_b16(const uint8_t* p) {
+  return __ldg(reinterpret_cast<const uint4*>(p));
+}
+
+// The 16 bytes that start `off & 15` bytes into the 32-byte pair a:b.
+static __device__ __forceinline__ uint4 funnel_u128(uint4 a, uint4 b, uint32_t off) {
+  if (off & 8u) {
+    a = make_uint4(a.z, a.w, b.x, b.y);
+    b = make_uint4(b.z, b.w, 0u, 0u);
+  }
+  if (off & 4u) {
+    a = make_uint4(a.y, a.z, a.w, b.x);
+    b.x = b.y;
+  }
+  const uint32_t sh = (off & 3u) * 8u;
+  return make_uint4(__funnelshift_r(a.x, a.y, sh), __funnelshift_r(a.y, a.z, sh),
+                    __funnelshift_r(a.z, a.w, sh), __funnelshift_r(a.w, b.x, sh));
+}
+
+// Loads kBytes (16 or 32) from any address with aligned 16-byte loads. The last load is the
+// line of the last byte, so nothing outside the lines the bytes live in is ever touched.
+template <int kBytes>
+static __device__ __forceinline__ WeightWords load_words(const uint8_t* p) {
+  const auto u = reinterpret_cast<uintptr_t>(p);
+  const auto* q = reinterpret_cast<const uint4*>(u & ~uintptr_t{15});
+  const uint4 last = __ldg(reinterpret_cast<const uint4*>((u + kBytes - 1) & ~uintptr_t{15}));
+  const uint4 first = __ldg(q);
+  const uint32_t off = static_cast<uint32_t>(u);
+  if constexpr (kBytes == 16) {
+    return {funnel_u128(first, last, off), last};
+  } else {
+    const uint4 mid = __ldg(q + 1);
+    return {funnel_u128(first, mid, off), funnel_u128(mid, last, off)};
+  }
 }
 
 // Converts 4 sign bits in `nib[3:0]` into 4 byte masks (0x00 or 0xFF) in 2

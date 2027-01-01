@@ -26,6 +26,7 @@ using onecat::sm70::gguf::GgufFormat;
 using onecat::sm70::gguf::ggml_row_bytes;
 using onecat::sm70::gguf::ggml_type_block_elems;
 using onecat::sm70::gguf::ggml_type_supported;
+using onecat::sm70::gguf::ggml_weight_aligned;
 
 // ============================================================================
 // Stage 1: Fused W13 (__dp4a) + SwiGLU (+ Clamp) + Direct Q8_1 Quantization
@@ -321,6 +322,11 @@ extern "C" OnecatStatus onecat_moe_gguf_forward(OnecatSession sess,
         "onecat_moe_gguf_forward: unsupported w13_type=%d or w2_type=%d",
         static_cast<int>(desc->w13_type), static_cast<int>(desc->w2_type));
     return ONECAT_ERR_UNSUPPORTED;
+  }
+  if (!ggml_weight_aligned(desc->w13_type, desc->w13_weight) ||
+      !ggml_weight_aligned(desc->w2_type, desc->w2_weight)) {
+    onecat::detail::set_last_error("onecat_moe_gguf_forward: Q4_K/Q5_K weight must be 16-byte aligned");
+    return ONECAT_ERR_INVALID_ARG;
   }
   const int w13_qk = ggml_type_block_elems(desc->w13_type);
   const int w2_qk = ggml_type_block_elems(desc->w2_type);
