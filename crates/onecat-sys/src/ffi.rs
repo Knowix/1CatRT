@@ -5345,6 +5345,7 @@ pub struct OnecatMlaRingPrepDesc {
     pub max_position: i32,
     pub norm_eps: f32,
     pub direct_ring_write: i32,
+    pub rope_row_per_token: i32,
 }
 
 impl Default for OnecatMlaRingPrepDesc {
@@ -5366,6 +5367,7 @@ impl Default for OnecatMlaRingPrepDesc {
             max_position: 0,
             norm_eps: 1e-20,
             direct_ring_write: 1,
+            rope_row_per_token: 0,
         }
     }
 }
@@ -7513,6 +7515,14 @@ unsafe extern "C" {
         cos_sin_cache_fp32: *mut f32,
         max_position: i32,
         compressed: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_rope_gather_rows_fp32(
+        cos_sin_cache: *const f32,
+        positions: *const i32,
+        out_rows: *mut f32,
+        num_tokens: i32,
+        max_position: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_rope_apply_tail64_fp16(

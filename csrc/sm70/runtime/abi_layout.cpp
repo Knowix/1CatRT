@@ -1127,6 +1127,7 @@ constexpr OnecatAbiLayoutEntry kAbiLayoutTable[] = {
     ONECAT_ABI_FIELD(OnecatMlaRingPrepDesc, num_q_heads), ONECAT_ABI_FIELD(OnecatMlaRingPrepDesc, head_dim),
     ONECAT_ABI_FIELD(OnecatMlaRingPrepDesc, win_ring_len), ONECAT_ABI_FIELD(OnecatMlaRingPrepDesc, max_position),
     ONECAT_ABI_FIELD(OnecatMlaRingPrepDesc, norm_eps), ONECAT_ABI_FIELD(OnecatMlaRingPrepDesc, direct_ring_write),
+    ONECAT_ABI_FIELD(OnecatMlaRingPrepDesc, rope_row_per_token),
     ONECAT_ABI_SIZE(OnecatMlaRingCommitDesc),
     ONECAT_ABI_FIELD(OnecatMlaRingCommitDesc, kv_normed_fp16), ONECAT_ABI_FIELD(OnecatMlaRingCommitDesc, win_ring_fp16),
     ONECAT_ABI_FIELD(OnecatMlaRingCommitDesc, query_start_loc), ONECAT_ABI_FIELD(OnecatMlaRingCommitDesc, state_slots),

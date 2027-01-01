@@ -184,6 +184,7 @@ onecat_add_test_if_exists(test_exl3_moe "tests/test_exl3_moe")
 onecat_add_test_if_exists(test_exl3_decode2 "tests/test_exl3_decode2")
 onecat_add_test_if_exists(test_prefill_comm_plan "tests/test_prefill_comm_plan")
 onecat_add_test_if_exists(test_exl3_layout "tests/test_exl3_layout")
+onecat_add_test_if_exists(test_rope_rows "tests/test_rope_rows")
 onecat_add_test_if_exists(test_row_owned_plan "tests/test_row_owned_plan")
 
 # Manual 4-GPU prefill bulk comm harness (not a CTest: needs four PCIe-switch V100s,
