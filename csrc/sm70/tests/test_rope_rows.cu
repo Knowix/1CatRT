@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -76,7 +77,7 @@ struct Out {
 struct Rig {
   OnecatSession sess{};
   OnecatStream stream{};
-  cudaStream_t cs{};
+  OnecatGraphCache graphs{};
   float* host = nullptr;  // host-mapped table, CPU address
   float* table = nullptr;  // the same table, GPU address
   Buf<uint16_t> q{size_t(kMaxRows) * kHeads * kD}, kv{size_t(kMaxRows) * kD}, kv_out{size_t(kMaxRows) * kD}, norm{kD};
@@ -151,7 +152,7 @@ struct Rig {
     combine(n, staged, kShards, comb4.p);
   }
   Out read(int n) {
-    CK(cudaStreamSynchronize(cs));
+    OK(onecat_stream_sync(stream));
     const size_t o = size_t(n) * kHeads * kD;
     return {q.get(o), kv_out.get(size_t(n) * kD), ring.get(ring.n), tail.get(size_t(n) * kHeads * 128), comb1.get(o), comb4.get(o)};
   }
@@ -179,23 +180,15 @@ void report(bool ok, const char* what, int n, int kind) {
 double step_us(Rig& r, int n, bool staged) {
   std::vector<double> t;
   for (int i = 0; i < 60; ++i) {
-    CK(cudaStreamSynchronize(r.cs));
-    cudaEvent_t a, b;
-    CK(cudaEventCreate(&a));
-    CK(cudaEventCreate(&b));
-    CK(cudaEventRecord(a, r.cs));
+    OK(onecat_stream_sync(r.stream));
+    const auto a = std::chrono::steady_clock::now();
     for (int k = 0; k < 2 && staged; ++k) r.gather(n);  // two tables
     for (int l = 0; l < kLayers; ++l) {
       r.ring_prep(n, staged, true);
       r.combine(n, staged, 1, r.comb1.p);
     }
-    CK(cudaEventRecord(b, r.cs));
-    CK(cudaEventSynchronize(b));
-    float ms = 0;
-    CK(cudaEventElapsedTime(&ms, a, b));
-    CK(cudaEventDestroy(a));
-    CK(cudaEventDestroy(b));
-    if (i >= 10) t.push_back(ms * 1e3);
+    OK(onecat_stream_sync(r.stream));
+    if (i >= 10) t.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count());
   }
   std::nth_element(t.begin(), t.begin() + t.size() / 2, t.end());
   return t[t.size() / 2];
@@ -204,12 +197,13 @@ double step_us(Rig& r, int n, bool staged) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);  // keep the lines of a run that crashes
   const int device = argc > 1 ? std::atoi(argv[1]) : 0;
   CK(cudaSetDevice(device));
   Rig r;
   OK(onecat_session_create(device, &r.sess));
   r.stream = onecat_session_compute_stream(r.sess);
-  r.cs = reinterpret_cast<cudaStream_t>(r.stream);
+  OK(onecat_graph_cache_create(r.sess, &r.graphs));
   CK(cudaHostAlloc(reinterpret_cast<void**>(&r.host), size_t(kMaxPos) * 256, cudaHostAllocMapped));
   CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&r.table), r.host, 0));
 
@@ -226,7 +220,7 @@ int main(int argc, char** argv) {
 
   for (const bool compressed : {false, true}) {
     OK(onecat_rope_init_cache(r.table, kMaxPos, compressed, r.stream));
-    CK(cudaStreamSynchronize(r.cs));
+    OK(onecat_stream_sync(r.stream));
     for (const int n : {1, 2, 3, 4, 5, 6, 10, 15, 16, 17, 64}) {
       // Partials of four shards: [n, heads, 512] FP16, then [n, heads] FP32 log-sum-exp.
       std::vector<uint16_t> part;
@@ -242,14 +236,12 @@ int main(int argc, char** argv) {
       }
       r.part.put(part);
 
-      cudaGraph_t graph;
-      cudaGraphExec_t exec;
+      const uint64_t key = (compressed ? 1000u : 0u) + static_cast<uint64_t>(n);
       r.pos.put(positions(n, 1));
       CK(cudaDeviceSynchronize());
-      CK(cudaStreamBeginCapture(r.cs, cudaStreamCaptureModeThreadLocal));
+      OK(onecat_graph_begin_capture(r.graphs, r.stream));
       r.step(n, true);
-      CK(cudaStreamEndCapture(r.cs, &graph));
-      CK(cudaGraphInstantiate(&exec, graph, 0));
+      OK(onecat_graph_end_capture(r.graphs, key, r.stream));
 
       for (const int kind : {0, 1, 2}) {
         const auto p = positions(n, kind);
@@ -270,7 +262,7 @@ int main(int argc, char** argv) {
         report(eager == want, "staged kernels", n, kind);
         CK(cudaMemset(r.rows.p, 0xFF, r.rows.n * 4));  // NaN rows: the replay must copy its own
         r.reset();
-        CK(cudaGraphLaunch(exec, r.cs));
+        OK(onecat_graph_launch(r.graphs, key, r.stream));
         report(r.read(n) == want, "graph replay", n, kind);
       }
       // Control: rows of other positions must change the outputs.
@@ -283,8 +275,6 @@ int main(int argc, char** argv) {
       r.step(n, false);
       const Out b = r.read(n);
       report(!(a.q == b.q) && !(a.comb1 == b.comb1), "control (other positions differ)", n, 0);
-      CK(cudaGraphExecDestroy(exec));
-      CK(cudaGraphDestroy(graph));
     }
   }
   for (const int n : {1, 2, 3, 5}) {
@@ -292,6 +282,7 @@ int main(int argc, char** argv) {
     const double host = step_us(r, n, false), card = step_us(r, n, true);
     std::printf("time: %d rows, %d layers of ring prep + combine: host table %.0f us, staged rows %.0f us\n", n, kLayers, host, card);
   }
+  onecat_graph_cache_destroy(r.graphs);
   CK(cudaFreeHost(r.host));
   std::printf("%s\n", g_fail ? "FAILED" : "ALL PASS");
   return g_fail ? 1 : 0;
