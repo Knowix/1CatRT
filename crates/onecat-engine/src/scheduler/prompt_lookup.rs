@@ -4,9 +4,10 @@
 // When the end of a chat's text already stood earlier in the same chat, the tokens that followed there are a free draft.
 // The verify step checks them like any drafter's: the engine draws the target's own token at every row and keeps drafts
 // while they are equal, so the output distribution is the target's at any temperature (engine/sampler/spec.rs).
-//   own rounds   every writing chat goes into one verify round (chats without a repeat carry fillers), or none does:
-//                the gate (lookup_gate.rs) runs it only when it should yield more tokens per second than the step the
-//                engine would run otherwise, and only while no chat falls behind plain decoding for the others' sake.
+//   own rounds   a round replaces the usual step for every writing chat, so it runs only when each of them has a repeat;
+//                one chat without a repeat keeps the usual step (a loaded drafter's round, or a plain step) for all.
+//                The gate (lookup_gate.rs) also wants more tokens per second than that step should yield, and no chat
+//                may fall behind it for the others' sake (a short repeat that often misleads).
 //   overrides    a model whose rounds are fused with its device drafter keeps those rounds; a long repeat replaces that
 //                chat's drafts.
 // A chat whose lookups keep missing pauses (lookup_index.rs). Off (`None`): nothing here changes a decision.
@@ -55,7 +56,7 @@ pub struct LookupCounters {
     pub accepted: u64,
     /// Pauses of a chat after misses.
     pub cooldowns: u64,
-    /// Steps where a repeat was found but the usual step was expected to be faster.
+    /// Steps where a repeat was found but the usual step ran: another writing chat had none, or it should be faster.
     pub declined: u64,
 }
 
@@ -277,7 +278,7 @@ impl ContinuousScheduler {
     }
 
     /// Own rounds: one verify round for all writing chats (`draft` can use the loaded drafter, `ordinary` cannot),
-    /// when copied drafts should beat the usual step.
+    /// when each of them has a repeat and the copied drafts should beat the usual step.
     pub(super) fn next_lookup(
         &mut self,
         draft: &[usize],
@@ -312,11 +313,17 @@ impl ContinuousScheduler {
             pl.cfg.min_match
         };
         let mut budget = INDEX_BUDGET;
-        let repeats: Vec<Option<Repeat>> = rows
+        // Every chat is asked, also after one without a repeat: the index and the scores must keep up.
+        let repeats: Vec<Repeat> = rows
             .iter()
-            .map(|&i| pl.repeat(&mut self.running[i], min, &mut budget))
+            .filter_map(|&i| pl.repeat(&mut self.running[i], min, &mut budget))
             .collect();
-        if repeats.iter().all(Option::is_none) || !rows.iter().all(|&i| self.can_verify(i)) {
+        if repeats.is_empty() || !rows.iter().all(|&i| self.can_verify(i)) {
+            return None;
+        }
+        // A chat without a repeat would get one token from a round that costs it a whole usual step.
+        if repeats.len() < chats {
+            pl.counters.declined += 1;
             return None;
         }
         let mut widths: Vec<usize> = pl.caps.tiers.iter().map(|t| t.1).collect();
@@ -331,11 +338,11 @@ impl ContinuousScheduler {
             let price = pl.gate.price(chats, drafter, bucket * (k + 1))?;
             let (mut tokens, mut fair) = (0.0, true);
             for (&i, r) in rows.iter().zip(&repeats) {
-                let (seq, r) = (&self.running[i], r.as_ref());
+                let seq = &self.running[i];
                 let done = seq.generated_tokens.len();
                 let left = seq.req.sampling.max_tokens.saturating_sub(done).max(1);
                 let chat = seq.lookup.as_deref();
-                let e = r.zip(chat).map_or(1.0, |(r, c)| c.expected(*r, k));
+                let e = chat.map_or(1.0, |c| c.expected(*r, k));
                 let e = e.min(left as f64);
                 tokens += e;
                 // Nobody pays for the others' copies: see `ChatLookup::lead`.
@@ -360,18 +367,9 @@ impl ContinuousScheduler {
         let mut round = self.build_mtp_round(&rows, k)?;
         for (&i, r) in rows.iter().zip(&repeats) {
             let seq = &mut self.running[i];
-            match (r, seq.lookup.as_mut()) {
-                (Some(r), Some(c)) => {
-                    c.draft(&seq.all_tokens, *r, k, &mut round.round.host_drafts);
-                    round.lookup_lens.push(k as u8);
-                }
-                _ => {
-                    // Fillers: any token is a safe draft; the last one is always a valid id.
-                    let last = seq.all_tokens.last().map_or(0, |&t| t.max(0));
-                    round.round.host_drafts.extend(std::iter::repeat_n(last, k));
-                    round.lookup_lens.push(0);
-                }
-            }
+            let chat = seq.lookup.as_mut()?;
+            chat.draft(&seq.all_tokens, *r, k, &mut round.round.host_drafts);
+            round.lookup_lens.push(k as u8);
         }
         pl.gate.ran();
         pl.counters.rounds += 1;

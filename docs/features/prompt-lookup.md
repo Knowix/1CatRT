@@ -19,7 +19,7 @@ Answers often repeat text that is already in the chat: a file with a few edits, 
 | `over` | 2..32 | 12 | The same when a drafter (MTP, DSpark, DFlash2) is loaded: shorter repeats leave the round to it |
 | `misses` | 1..16 | 2 | Lookups in a row without an accepted token after which a chat pauses |
 | `pause` | 1..256 | 4 | Steps of that pause. It doubles while the chat keeps missing, up to 16 times this value |
-| `lag` | 0..1 | 0.01 | How far a chat may fall behind plain decoding so that others can copy, as a share of its own steps (plus one step). `1` = down to half speed |
+| `lag` | 0..1 | 0.01 | How far a chat whose own repeats often mislead may fall behind the usual steps in shared rounds, as a share of its own steps (plus one step). `1` = down to half speed |
 | `row_cost` | 0..1 | measured | Fixes the time of one more verify row, as a share of a one-row step. The clock is then not used, so runs are repeatable |
 
 Anything else stops the start with a message. Example: `ONECAT_PROMPT_LOOKUP=match=8,misses=1`.
@@ -27,9 +27,9 @@ Anything else stops the start with a message. Example: `ONECAT_PROMPT_LOOKUP=mat
 ## What it does
 
 - **One chat's text only.** The index covers the chat's own prompt and answer. A prefix-cache hit brings back the chat's own prompt tokens and never another request's text. The index is dropped with the chat.
-- **Whole batch or not at all.** If a round should yield more tokens per second than the usual step, all writing chats share one verify round. Chats without a repeat carry one real token and fillers. Up to 8 writing chats; with more, decoding is as without the switch.
+- **Every writing chat needs a repeat.** A lookup round replaces the usual step for all writing chats, so it runs only when each of them has a repeat and the round should yield more tokens per second. If one chat has none, all of them get the usual step: the loaded drafter's round, or a plain step. Up to 8 writing chats; with more, decoding is as without the switch.
 - **The price is measured.** The engine times its own steps: plain steps, the loaded drafter's rounds, and each lookup shape. A shape that has not run yet is priced from one neutral start value. No model name, GPU count, clock speed or power limit is built in.
-- **Nobody pays for the others.** A round is not run when a chat without a repeat would fall behind plain decoding by more than `lag` allows. So a chat that writes new text next to a copying one keeps its speed, and the copying one gains little until it writes alone. Raise `lag` if total throughput matters more than each chat's speed.
+- **Nobody pays for the others.** A chat that writes new text next to a copying one keeps its speed, and the copying one gains nothing until it writes alone or beside other copying chats. A chat whose own repeats often mislead may fall behind by no more than `lag` allows.
 - **It learns per chat.** Every repeat is scored, also when another step ran instead. Chats whose repeats mislead stop drafting.
 
 ### With a loaded drafter

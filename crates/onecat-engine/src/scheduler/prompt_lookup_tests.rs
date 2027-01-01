@@ -153,20 +153,65 @@ fn new_text_costs_nothing() {
 fn mixed_chats_do_not_hold_each_other_up() {
     let chats = [copying(1), writing(2), copying(3), writing(4)];
     let (off, with) = both(&chats, 0, own(4, false), 0.0);
-    // One round is allowed at the start, then about one more step per hundred.
-    assert!(
-        with.lookup.rounds < 8 && with.lookup.declined > 100,
-        "{:?}",
-        with.lookup
-    );
-    assert!(with.us < 1.02 * off.us, "{} vs {}", with.us, off.us);
-    // `lag=1`: the copying chats go first.
+    assert!(with.lookup.declined > 100, "{:?}", with.lookup);
+    assert_eq!((with.lookup.rounds, with.us), (0, off.us));
+    // `lag` does not open the gate for a chat without a repeat.
     let (cfg, caps) = on(own(4, false)).unwrap();
     let mut s = scheduler(4, 0, Some((PromptLookupConfig { lag: 1.0, ..cfg }, caps)));
     let with = run(&mut s, 1, &chats, 0.0, &Prices::linear(0.08));
-    assert!(with.lookup.rounds > 30, "{:?}", with.lookup);
-    // Only the copying chats are ever counted as drafting.
-    assert!(with.copied.iter().all(|c| c.seq % 2 == 1));
+    assert_eq!((with.lookup.rounds, with.us), (0, off.us));
+}
+
+/// A loaded drafter's round or a lookup for all: the four loads the gate has to tell apart. All chats write 300 tokens,
+/// so none is ever alone.
+#[test]
+fn a_round_needs_a_repeat_in_every_writing_chat() {
+    let caps = || LookupCaps {
+        tiers: lookup_tiers(4, 7, 8),
+        ..own(4, true)
+    };
+    let go = |chats: &[Chat]| {
+        let chats: Vec<Chat> = chats.iter().cloned().map(|c| with_drafter(c, 1)).collect();
+        let (off, with) = both(&chats, 4, caps(), 0.0);
+        assert_eq!(off.lookup.rounds, 0);
+        (off, with)
+    };
+    // Every chat has a repeat: lookups run, and every chat of a round drafts.
+    for chats in [vec![copying(1)], vec![copying(1), copying(2)]] {
+        let (off, with) = go(&chats);
+        assert!(with.lookup.rounds > 10, "{:?}", with.lookup);
+        assert_eq!(with.lookup.drafts, with.lookup.rounds * chats.len() as u64);
+        assert!(with.rate() > off.rate(), "{} chats", chats.len());
+    }
+    // One chat has none: the drafter keeps every round, as if lookup were off.
+    for chats in [
+        vec![copying(1), writing(2)],
+        vec![writing(1), copying(2)],
+        vec![copying(1), copying(2), writing(3)],
+    ] {
+        let (off, with) = go(&chats);
+        assert!(with.lookup.declined > 0, "{:?}", with.lookup);
+        assert_eq!((with.lookup.rounds, with.lookup.drafts), (0, 0));
+        assert_eq!(with.drafter_rounds, off.drafter_rounds);
+        assert_eq!((with.us, with.steps), (off.us, off.steps));
+    }
+    // New text only: nothing to decline either.
+    for chats in [vec![writing(1)], vec![writing(1), writing(2), writing(3)]] {
+        let (off, with) = go(&chats);
+        assert_eq!((with.lookup.rounds, with.lookup.declined), (0, 0));
+        assert_eq!((with.us, with.drafter_rounds), (off.us, off.drafter_rounds));
+    }
+}
+
+#[test]
+fn a_copying_chat_starts_when_the_other_one_is_done() {
+    let mut short = with_drafter(writing(2), 1);
+    short.answer.truncate(60);
+    let chats = [with_drafter(copying(1), 1), short];
+    let (off, with) = both(&chats, 4, own(4, true), 0.0);
+    assert!(with.lookup.rounds > 10, "{:?}", with.lookup);
+    assert!(with.copied.iter().all(|c| c.seq == 1));
+    assert!(with.rate() > 1.2 * off.rate());
 }
 
 #[test]

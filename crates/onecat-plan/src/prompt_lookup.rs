@@ -9,8 +9,8 @@
 //     over=2..32      shortest repeated tail that replaces a loaded drafter's own draft (default 12)
 //     misses=1..16    lookups in a row with no accepted token that pause a chat (default 2)
 //     pause=1..256    steps the chat then waits; doubles while it keeps missing, up to 16 times this (default 4)
-//     lag=0..1        how far a chat may fall behind plain decoding so that others can copy, as a share of its own
-//                     steps (default 0.01; on top of one step to start with). 0 = never, 1 = down to half speed
+//     lag=0..1        how far a chat whose own repeats often mislead may fall behind the usual steps in shared rounds,
+//                     as a share of its own steps (default 0.01; on top of one step). 1 = down to half speed
 //     row_cost=0..1   fixes the time of one more verify row, as a share of a one-row step. Unset: the engine
 //                     starts from 0.12 and measures its own steps, so nothing is tuned to one machine
 // Anything else stops the start. Guide: docs/features/prompt-lookup.md.
