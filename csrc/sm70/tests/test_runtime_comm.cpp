@@ -1139,7 +1139,11 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
   // Test 7d: 1-hop NVLink P2P Pair Exchange (`r <-> r ^ 1`, single + multi-chunk,
   // with and without fused `self_dst` copy).
   if ((W & 1) == 0) {
-    const size_t pair_sizes[] = {64u, 16384u, 270336u, 3u * 1024u * 1024u + 16u};
+    // 8-mod-16 sizes and both sides of the LL (239,616 B) and host-mapped grid
+    // (128 B / 4 KiB) cutoffs: every byte is checked.
+    const size_t pair_sizes[] = {8u,      16u,     24u,     64u,     136u,    2112u,
+                                 4096u,   4104u,   16384u,  131080u, 239616u, 239624u,
+                                 270336u, 3u * 1024u * 1024u + 16u};
     for (size_t nbytes : pair_sizes) {
       for (bool with_self : {false, true}) {
         const size_t n_u32 = nbytes / sizeof(uint32_t);
@@ -1190,7 +1194,7 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
           }
           CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
           const int32_t peer = r ^ 1;
-          for (size_t i = 0; i < n_u32; i += (n_u32 > 1024 ? 1021 : 1)) {
+          for (size_t i = 0; i < n_u32; ++i) {
             const uint32_t exp_p =
                 static_cast<uint32_t>(peer * 0x1000000u + (i & 0xFFFFFu));
             CHECK_TRUE(h_recv[i] == exp_p, "pair_exchange recv mismatch");
@@ -1211,14 +1215,15 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
         }
       }
     }
-    std::printf("  [PASS] NVLink P2P PairExchange (64B..3MiB, self_dst=0/1)\n");
+    std::printf("  [PASS] NVLink P2P PairExchange (8B..3MiB, self_dst=0/1)\n");
   }
 
   // Test 7e: NVLink P2P All-to-All (1-RTT LL 64B..256KiB + chunked push-write
   // 512KiB..6MiB + interleaved AllGather LL/chunked sharing LL ring!).
   {
-    const size_t a2a_slices[] = {64u, 98304u, 262144u, 524288u,
-                                 5u * 1024u * 1024u};
+    const size_t a2a_slices[] = {8u,      16u,     24u,     64u,     136u,
+                                 4096u,   4104u,   98304u,  262136u, 262144u,
+                                 262152u, 524288u, 5u * 1024u * 1024u};
     for (size_t slice_bytes : a2a_slices) {
       const size_t n_u32_slice = slice_bytes / sizeof(uint32_t);
       const size_t total_bytes = slice_bytes * static_cast<size_t>(W);
@@ -1261,9 +1266,8 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
                                          total_bytes,
                                          streams[static_cast<size_t>(r)]));
         CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
-        const size_t step = (n_u32_slice > 1024) ? 997 : 1;
         for (int32_t src = 0; src < W; ++src) {
-          for (size_t i = 0; i < n_u32_slice; i += step) {
+          for (size_t i = 0; i < n_u32_slice; ++i) {
             const uint32_t got =
                 h_out[static_cast<size_t>(src) * n_u32_slice + i];
             const uint32_t exp =
@@ -1296,9 +1300,8 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
                                          total_bytes,
                                          streams[static_cast<size_t>(r)]));
         CHECK_OK(onecat_stream_sync(streams[static_cast<size_t>(r)]));
-        const size_t step = (n_u32_slice > 1024) ? 997 : 1;
         for (int32_t src = 0; src < W; ++src) {
-          for (size_t i = 0; i < n_u32_slice; i += step) {
+          for (size_t i = 0; i < n_u32_slice; ++i) {
             const uint32_t got =
                 h_out[static_cast<size_t>(src) * n_u32_slice + i];
             const uint32_t exp =
@@ -1312,7 +1315,7 @@ bool test_nvlink_p2p_collectives(int32_t dev_count) {
                          d_recv[static_cast<size_t>(r)]);
       }
     }
-    std::printf("  [PASS] NVLink P2P AllToAll + Interleaved AllGather (64B..5MiB)\n");
+    std::printf("  [PASS] NVLink P2P AllToAll + Interleaved AllGather (8B..5MiB)\n");
   }
 
   for (int32_t r = 0; r < W; ++r) {
