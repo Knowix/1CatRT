@@ -169,6 +169,54 @@ bool compare(Group& g, OnecatDtype dtype, size_t count, bool in_place, int round
   return true;
 }
 
+// Two halves of a chunk in turn, always one sum beside the other half's next one (begin / finish), against plain calls on
+// each half. Prints the time per pair of sums.
+bool compare_open(Group& g, OnecatDtype dtype, const size_t (&rows)[2], int rounds) {
+  const size_t elem = dtype == ONECAT_DTYPE_FP16 ? 2 : 4, h = 5120u, total = rows[0] + rows[1];
+  std::vector<Bytes> out[2] = {std::vector<Bytes>(g.w), std::vector<Bytes>(g.w)};
+  double ms = 0;
+  for (int path = 0; path < 2; ++path) {
+    for (int r = 0; r < g.w; ++r) {
+      const Bytes in = random_values(dtype, total * h, 500u + r, 20u);
+      OnecatStream s = onecat_session_compute_stream(g.sess[r]);
+      CHECK_OK(onecat_memcpy_h2d_async(g.buf[r], in.data(), in.size(), s));
+      CHECK_OK(onecat_stream_sync(s));
+    }
+    int32_t slot[4][2] = {};
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 2 * rounds + 2; ++i) {
+      const int k = i & 1;
+      for (int r = 0; r < g.w; ++r) {
+        uint8_t* p = static_cast<uint8_t*>(g.buf[r]) + (k == 0 ? 0 : rows[0] * h * elem);
+        OnecatStream s = onecat_session_compute_stream(g.sess[r]);
+        if (path == 1 && i >= 2) CHECK_OK(onecat_comm_host_reduce_finish(g.host[r], slot[r][k], s));
+        if (i >= 2 * rounds) continue;
+        if (path == 1) {
+          CHECK_OK(onecat_comm_host_reduce_begin(g.host[r], p, p, rows[k] * h, dtype, s, &slot[r][k]));
+        } else {
+          CHECK_OK(onecat_comm_all_reduce(g.flat[r], p, p, rows[k] * h, dtype, s));
+        }
+      }
+    }
+    for (int r = 0; r < g.w; ++r) CHECK_OK(onecat_stream_sync(onecat_session_compute_stream(g.sess[r])));
+    ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / rounds;
+    for (int r = 0; r < g.w; ++r) {
+      out[path][r].resize(total * h * elem);
+      OnecatStream s = onecat_session_compute_stream(g.sess[r]);
+      CHECK_OK(onecat_memcpy_d2h_async(out[path][r].data(), g.buf[r], out[path][r].size(), s));
+      CHECK_OK(onecat_stream_sync(s));
+    }
+  }
+  size_t bad = 0;
+  for (int r = 0; r < g.w; ++r) {
+    for (size_t i = 0; i < out[0][r].size(); ++i) bad += out[0][r][i] != out[1][r][i];
+  }
+  std::printf("[gpu] two open sums of %zu + %zu rows %s: %zu bytes differ, %.3f ms per pair\n", rows[0], rows[1],
+              elem == 2 ? "FP16" : "FP32", bad, ms);
+  CHECK_TRUE(bad == 0, "overlapping sums differ from plain calls");
+  return true;
+}
+
 // Gathers of `slice` bytes, each with `between` all-reduces on the compute stream before its result is read, against
 // the flat AllGather of the same input. Buffer: send | recv | recv flat | reduce.
 bool compare_gather(Group& g, size_t slice, int between, int rounds) {
@@ -236,7 +284,7 @@ bool test_gpus(int w) {
   size_t max_slice = 0;
   CHECK_OK(onecat_comm_host_gather_max_bytes(g.flat[0], &max_slice));
   CHECK_TRUE(max_slice == 0, "the gather is on without the switch");
-  const size_t max_count = 4096u * 5120u;  // FP16: three passes through the 16 MiB arenas
+  const size_t max_count = 4096u * 5120u;  // FP16: five passes through the 8 MiB slots
   for (int r = 0; r < w; ++r) CHECK_OK(onecat_vram_alloc(g.sess[r], 2 * max_count * 2, &g.buf[r]));
   for (const bool in_place : {true, false}) {
     for (const size_t rows : {26u, 64u, 512u, 1000u, 2048u, 4096u}) {
@@ -246,6 +294,11 @@ bool test_gpus(int w) {
       if (!compare(g, ONECAT_DTYPE_FP32, rows * 5120u, in_place, 20)) return false;
     }
     if (!compare(g, ONECAT_DTYPE_FP16, 131080u, in_place, 200)) return false;
+  }
+  const size_t halves[4][2] = {{240u, 272u}, {240u, 268u}, {272u, 240u}, {1000u, 1000u}};
+  for (const auto& rows : halves) {
+    if (!compare_open(g, ONECAT_DTYPE_FP16, rows, 20)) return false;
+    if (!compare_open(g, ONECAT_DTYPE_FP32, rows, 20)) return false;
   }
   for (const int between : {0, 4}) {
     for (const size_t rows : {64u, 508u, 512u}) {

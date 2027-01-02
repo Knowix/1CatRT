@@ -406,6 +406,42 @@ pub fn all_to_all(
     Ok(())
 }
 
+/// A sum [`host_reduce_begin`] started and nobody waits for yet.
+#[derive(Debug)]
+#[must_use = "the stream must wait for the sum (host_reduce_finish)"]
+pub struct OpenReduce(i32);
+
+/// Starts the all-reduce of `count` values (a multiple of 8) on the copy engines, after the work already on `stream`. At
+/// most two may be open. The caller touches neither buffer before [`host_reduce_finish`] (see `onecat/comm.h`).
+pub fn host_reduce_begin(
+    comm: &Comm,
+    send: DevicePtr,
+    recv: DeviceMutPtr,
+    count: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<OpenReduce> {
+    let mut slot = 0i32;
+    check(unsafe {
+        ffi::onecat_comm_host_reduce_begin(
+            comm.raw(),
+            send.as_ptr(),
+            recv.as_mut_ptr(),
+            count,
+            dtype,
+            stream,
+            &mut slot,
+        )
+    })?;
+    Ok(OpenReduce(slot))
+}
+
+/// Makes `stream` wait for the sum [`host_reduce_begin`] started.
+pub fn host_reduce_finish(comm: &Comm, open: OpenReduce, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_host_reduce_finish(comm.raw(), open.0, stream) })?;
+    Ok(())
+}
+
 /// Largest slice [`host_gather_begin`] takes on this communicator; 0 = the path is off (`ONECAT_HOST_REDUCE`).
 pub fn host_gather_max_bytes(comm: &Comm) -> Result<usize> {
     let mut bytes = 0usize;

@@ -6621,6 +6621,20 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_host_reduce_begin(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        count: usize,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+        out_slot: *mut i32,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_host_reduce_finish(
+        comm: OnecatComm,
+        slot: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_host_gather_max_bytes(
         comm: OnecatComm,
         out_bytes: *mut usize,
@@ -6782,6 +6796,7 @@ unsafe extern "C" {
         desc: *const OnecatDequantNvfp4Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_select_rows(rows: i32, previous: *mut i32) -> OnecatStatus;
     pub fn onecat_gemm_fp8(
         sess: OnecatSession,
         desc: *const OnecatGemmFp8Desc,

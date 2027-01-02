@@ -48,6 +48,7 @@ mod localkv;
 mod localkv_plan;
 mod localkv_rows;
 mod long_graph;
+mod microbatch;
 mod mla;
 mod mla_dcp;
 mod mla_proj;
@@ -296,6 +297,7 @@ pub struct DeepseekV41Rank {
     moe_ar16: moe_ar16::MoeAr16, // ONECAT_DSV41_MOE_AR16=1 (W17, prefill MoE sum on the FP16 wire)
     hostgap: bool, // ONECAT_DSV41_HOSTGAP=1: Engram fetch hidden behind GPU work (same rows, same stream order)
     prompt_skip: prompt_skip::PromptSkip, // ONECAT_DSV41_PROMPT_SKIP=1: W16 long-prompt skip (off by default)
+    microbatch: Option<microbatch::MicroBatch>, // ONECAT_PREFILL_MICROBATCH=1: prompt steps in two halves (off by default)
     row_owned: row_owned::RowOwned, // ONECAT_DSV41_ROW_OWNED=1: residual update split by rows (off by default)
     d_idx_pairs_local: DeviceBuffer, // [idx_score_chunk_rows, 2048] UINT64
     d_idx_pairs_ag: DeviceBuffer,   // [dcp_size, idx_score_chunk_rows, 2048] UINT64

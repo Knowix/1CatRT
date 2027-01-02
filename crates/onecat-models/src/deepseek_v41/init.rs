@@ -1031,6 +1031,7 @@ impl DeepseekV41Rank {
             engram_late: EngramLateRank::init(sess, rank, tp_size, hostgap, &engram_channels)?,
             engram_ahead: super::engram_ahead::EngramAhead::init(rank, tp_size)?,
             moe_ar16: super::moe_ar16::MoeAr16::init(sess, rank, tp_size)?,
+            microbatch: None,
             engram_channels,
             window_rope_cache,
             compressed_rope_cache,
@@ -1120,6 +1121,7 @@ impl DeepseekV41Rank {
             lend,
         };
         rank_state.spec_load_drafter_reserved(sess, drafter_reserve)?;
+        rank_state.microbatch_init(sess)?;
         Ok(rank_state)
     }
 }

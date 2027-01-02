@@ -57,6 +57,25 @@ OnecatStatus host_reduce_all_reduce(P2PGroup& g, int32_t rank, const void* send,
 
 extern "C" {
 
+OnecatStatus onecat_comm_host_reduce_begin(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                           size_t count, OnecatDtype dtype, OnecatStream stream,
+                                           int32_t* out_slot) {
+  if (!comm || !send_buf || !recv_buf || !out_slot || !comm->p2p_group || !comm->p2p_group->host_reduce) {
+    onecat::detail::set_last_error("onecat_comm_host_reduce_begin: null argument or ONECAT_HOST_REDUCE off");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return comm->p2p_group->host_reduce->begin(comm->rank, send_buf, recv_buf, count, dtype,
+                                             onecat::detail::unwrap_stream(stream), out_slot);
+}
+
+OnecatStatus onecat_comm_host_reduce_finish(OnecatComm comm, int32_t slot, OnecatStream stream) {
+  if (!comm || !comm->p2p_group || !comm->p2p_group->host_reduce) {
+    onecat::detail::set_last_error("onecat_comm_host_reduce_finish: null argument or ONECAT_HOST_REDUCE off");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  return comm->p2p_group->host_reduce->finish(comm->rank, slot, onecat::detail::unwrap_stream(stream));
+}
+
 OnecatStatus onecat_comm_host_gather_max_bytes(OnecatComm comm, size_t* out_bytes) {
   if (!comm || !out_bytes) {
     onecat::detail::set_last_error("onecat_comm_host_gather_max_bytes: invalid args");

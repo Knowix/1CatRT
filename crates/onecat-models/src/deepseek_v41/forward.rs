@@ -144,15 +144,20 @@ impl DeepseekV41Rank {
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
         let slice_end = end_li.min(num_layers);
-        let slice_start = start_li.min(slice_end);
+        let mut slice_start = start_li.min(slice_end);
+        if split.is_none() && self.microbatch_step(&dims, full_range) {
+            let scale = softmax_scale;
+            if self.run_layers_in_halves(sess, comm, dims, scale, &mut pacer, stream)? {
+                self.drop_engram_tickets();
+                self.localkv.finish(false);
+                return Ok(ForwardOutcome::Aborted);
+            }
+            slice_start = slice_end; // every layer is done
+        }
         for li in slice_start..slice_end {
             let layer = &self.layers[li];
             if pacer.before_layer(li)? {
-                for ch in &self.engram_channels {
-                    if let Ok(mut guard) = ch.pending.lock() {
-                        let _ = guard.take();
-                    }
-                }
+                self.drop_engram_tickets();
                 self.localkv.finish(false);
                 return Ok(ForwardOutcome::Aborted);
             }
@@ -311,11 +316,7 @@ impl DeepseekV41Rank {
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
         if pacer.check_before_head(num_layers) {
-            for ch in &self.engram_channels {
-                if let Ok(mut guard) = ch.pending.lock() {
-                    let _ = guard.take();
-                }
-            }
+            self.drop_engram_tickets();
             self.localkv.finish(false);
             return Ok(ForwardOutcome::Aborted);
         }
@@ -341,6 +342,15 @@ impl DeepseekV41Rank {
 }
 
 impl DeepseekV41Rank {
+    /// A cancelled step does not read the Engram rows it ordered.
+    fn drop_engram_tickets(&self) {
+        for ch in &self.engram_channels {
+            if let Ok(mut guard) = ch.pending.lock() {
+                let _ = guard.take();
+            }
+        }
+    }
+
     /// `prepare_step` on physical state slots (spec mode maps the scheduler's slots first).
     pub(super) fn prepare_step_phys(
         &mut self,

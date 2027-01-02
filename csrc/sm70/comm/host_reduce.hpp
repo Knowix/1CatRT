@@ -34,13 +34,25 @@ class HostReduce {
                                             size_t chunk_bytes);
   virtual ~HostReduce() = default;
 
-  // recv = sum of `send` over the ranks; `send` may equal `recv`. count: a multiple of 8. Starts after
-  // the work already on `stream`, and `stream` waits for the result. Like every collective: each rank's
-  // own thread makes the same calls in the same order.
-  virtual OnecatStatus all_reduce(int32_t rank, const void* send, void* recv, size_t count,
-                                  OnecatDtype dtype, cudaStream_t stream) = 0;
+  // Starts recv = sum of `send` over the ranks; `send` may equal `recv`. count: a multiple of 8. Starts
+  // after the work already on `stream`. Neither buffer may be touched before finish(*slot). Two sums may be
+  // open at once: the upload of the second runs beside the download of the first. Like every collective: each
+  // rank's own thread makes the same calls in the same order.
+  virtual OnecatStatus begin(int32_t rank, const void* send, void* recv, size_t count, OnecatDtype dtype,
+                             cudaStream_t stream, int32_t* slot) = 0;
 
-  // all_reduce calls of `rank` so far.
+  // Makes `stream` wait for the sum that begin() put into `slot`.
+  virtual OnecatStatus finish(int32_t rank, int32_t slot, cudaStream_t stream) = 0;
+
+  // begin and finish in one call.
+  OnecatStatus all_reduce(int32_t rank, const void* send, void* recv, size_t count, OnecatDtype dtype,
+                          cudaStream_t stream) {
+    int32_t slot = 0;
+    const OnecatStatus st = begin(rank, send, recv, count, dtype, stream, &slot);
+    return st == ONECAT_OK ? finish(rank, slot, stream) : st;
+  }
+
+  // Sums `rank` started so far.
   virtual uint64_t calls(int32_t rank) const noexcept = 0;
 };
 

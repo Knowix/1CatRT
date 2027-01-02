@@ -6,9 +6,10 @@
 //   CPU  :  wait for every up_flag >= s -> add -> write down_flag[s % ring]
 //   GPU r:  wait for down_flag[s % ring] >= s -> copy the sum down
 // The GPU side uses stream memory operations, so no kernel spins on an SM.
-// A rank uploads into its arena only after it downloaded everything of the call before, and the CPU writes
-// a chunk of the shared result only after every rank uploaded the new values of that chunk. So both arenas
-// can be used again by every call.
+// Every rank has kSlots upload slots and the group kSlots result slots; passes take them in turn. A rank
+// uploads into a slot only after it downloaded everything of the pass that had the slot before, and the CPU
+// writes a chunk of a result slot only after every rank uploaded the new values of that chunk. So a slot can
+// be used again by every kSlots-th pass, and a pass uploads while the one before it still downloads.
 #include "comm/host_reduce.hpp"
 
 #include <sched.h>
@@ -30,8 +31,10 @@ namespace onecat::comm {
 
 namespace {
 
-// One pass holds 1,638 rows of 5,120 FP16 values; longer calls take several passes.
-constexpr size_t kArenaBytes = 16u * 1024u * 1024u;
+// One pass holds 819 rows of 5,120 FP16 values; longer calls take several passes.
+constexpr size_t kSlotBytes = 8u * 1024u * 1024u;
+constexpr int32_t kSlots = 2;
+constexpr size_t kArenaBytes = kSlotBytes * kSlots;
 constexpr uint32_t kRing = 4096u;    // power of two, more chunks than can be open at once
 constexpr unsigned kMaxWorkers = 4u;
 constexpr int kSpinsBeforeYield = 4096;
@@ -78,7 +81,7 @@ __attribute__((target("avx2,f16c"))) void sum_fp32_avx2(const void* const* in, v
 #endif
 
 struct Chunk {
-  size_t offset = 0;
+  size_t offset = 0;  // in the arenas
   size_t count = 0;
   size_t elem_bytes = 0;
   HostSumFn sum = nullptr;
@@ -89,7 +92,8 @@ struct RankState {
   cudaStream_t up = nullptr;
   cudaStream_t down = nullptr;
   cudaEvent_t ready = nullptr;
-  cudaEvent_t landed = nullptr;
+  cudaEvent_t landed[kSlots] = {};
+  int32_t next_slot = 0;
   uint32_t next_seq = 1;
   uint64_t calls = 0;
   uint8_t* upload = nullptr;
@@ -119,7 +123,9 @@ class HostReduceImpl final : public HostReduce {
         (void)cudaStreamDestroy(q);
       }
       if (s.ready) (void)cudaEventDestroy(s.ready);
-      if (s.landed) (void)cudaEventDestroy(s.landed);
+      for (cudaEvent_t e : s.landed) {
+        if (e) (void)cudaEventDestroy(e);
+      }
       if (s.upload) (void)cudaFreeHost(s.upload);
     }
     if (result_) (void)cudaFreeHost(result_);
@@ -155,7 +161,7 @@ class HostReduceImpl final : public HostReduce {
       ONECAT_CUDA_CHECK(cudaStreamCreateWithFlags(&s.up, cudaStreamNonBlocking));
       ONECAT_CUDA_CHECK(cudaStreamCreateWithFlags(&s.down, cudaStreamNonBlocking));
       ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming));
-      ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&s.landed, cudaEventDisableTiming));
+      for (cudaEvent_t& e : s.landed) ONECAT_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
       void* p = nullptr;
       ONECAT_CUDA_CHECK(cudaHostGetDevicePointer(&p, up_flags_ + static_cast<size_t>(r) * kHostFlagStride, 0));
       s.up_flag_dev = reinterpret_cast<CUdeviceptr>(p);
@@ -172,8 +178,8 @@ class HostReduceImpl final : public HostReduce {
     return ONECAT_OK;
   }
 
-  OnecatStatus all_reduce(int32_t rank, const void* send, void* recv, size_t count, OnecatDtype dtype,
-                          cudaStream_t stream) override {
+  OnecatStatus begin(int32_t rank, const void* send, void* recv, size_t count, OnecatDtype dtype,
+                     cudaStream_t stream, int32_t* slot) override {
     const HostSumFn sum = host_sum(world_size_, dtype);
     if (sum == nullptr || count == 0 || (count & 7u) != 0) {
       detail::set_last_error("host reduce: unsupported call (count %zu, dtype %d)", count,
@@ -184,17 +190,31 @@ class HostReduceImpl final : public HostReduce {
     detail::ScopedDevice sd(s.device);
     ONECAT_CUDA_CHECK(sd.err);
     const size_t elem = dtype_element_bytes(dtype);
-    const size_t pass = kArenaBytes / elem;
+    const size_t pass = kSlotBytes / elem;
     ONECAT_CUDA_CHECK(cudaEventRecord(s.ready, stream));
     ONECAT_CUDA_CHECK(cudaStreamWaitEvent(s.up, s.ready, 0));
     for (size_t done = 0; done < count; done += pass) {
+      *slot = s.next_slot;
       const OnecatStatus st = one_pass(s, rank, static_cast<const uint8_t*>(send) + done * elem,
                                        static_cast<uint8_t*>(recv) + done * elem,
                                        std::min(pass, count - done), elem, sum);
       if (st != ONECAT_OK) return st;
     }
-    ONECAT_CUDA_CHECK(cudaStreamWaitEvent(stream, s.landed, 0));
     ++s.calls;
+    return ONECAT_OK;
+  }
+
+  // A slot that a later pass took again is waited for with that pass: later than needed, never too early,
+  // because the download stream runs in order.
+  OnecatStatus finish(int32_t rank, int32_t slot, cudaStream_t stream) override {
+    if (slot < 0 || slot >= kSlots) {
+      detail::set_last_error("host reduce: no slot %d", slot);
+      return ONECAT_ERR_INVALID_ARG;
+    }
+    RankState& s = ranks_[rank];
+    detail::ScopedDevice sd(s.device);
+    ONECAT_CUDA_CHECK(sd.err);
+    ONECAT_CUDA_CHECK(cudaStreamWaitEvent(stream, s.landed[slot], 0));
     return ONECAT_OK;
   }
 
@@ -206,17 +226,19 @@ class HostReduceImpl final : public HostReduce {
     const size_t per_chunk = chunk_bytes_ / elem;
     const uint32_t seq0 = s.next_seq;
     const uint32_t chunks = static_cast<uint32_t>((count + per_chunk - 1) / per_chunk);
+    const cudaEvent_t landed = s.landed[s.next_slot];
+    const size_t base = static_cast<size_t>(s.next_slot) * kSlotBytes;
     auto chunk = [&](uint32_t k) {
       const size_t first = static_cast<size_t>(k) * per_chunk;
-      return Chunk{first * elem, std::min(per_chunk, count - first), elem, sum};
+      return Chunk{base + first * elem, std::min(per_chunk, count - first), elem, sum};
     };
     if (rank == 0) post(seq0, chunks, chunk);
 
     const StreamMemOps& ops = StreamMemOps::get();
-    ONECAT_CUDA_CHECK(cudaStreamWaitEvent(s.up, s.landed, 0));  // the arena is free again
+    ONECAT_CUDA_CHECK(cudaStreamWaitEvent(s.up, landed, 0));  // the slot is free again
     for (uint32_t k = 0; k < chunks; ++k) {
       const Chunk c = chunk(k);
-      ONECAT_CUDA_CHECK(cudaMemcpyAsync(s.upload + c.offset, src + c.offset, c.count * elem,
+      ONECAT_CUDA_CHECK(cudaMemcpyAsync(s.upload + c.offset, src + (c.offset - base), c.count * elem,
                                         cudaMemcpyDeviceToHost, s.up));
       if (const OnecatStatus st = ops.write(s.up, s.up_flag_dev, seq0 + k); st != ONECAT_OK) return st;
     }
@@ -226,10 +248,12 @@ class HostReduceImpl final : public HostReduce {
       const OnecatStatus st = ops.wait(s.down, s.down_flags_dev + (seq % kRing) * sizeof(uint32_t), seq);
       if (st != ONECAT_OK) return st;
       ONECAT_CUDA_CHECK(
-          cudaMemcpyAsync(dst + c.offset, result_ + c.offset, c.count * elem, cudaMemcpyHostToDevice, s.down));
+          cudaMemcpyAsync(dst + (c.offset - base), result_ + c.offset, c.count * elem, cudaMemcpyHostToDevice,
+                          s.down));
     }
-    ONECAT_CUDA_CHECK(cudaEventRecord(s.landed, s.down));
+    ONECAT_CUDA_CHECK(cudaEventRecord(landed, s.down));
     s.next_seq = seq0 + chunks;
+    s.next_slot = (s.next_slot + 1) % kSlots;
     return ONECAT_OK;
   }
 

@@ -1331,6 +1331,9 @@ __global__ __launch_bounds__((BM / 16) * 64,
 //   M <= 64             -> BM = 64 (gy=1, 0% pad at C=8 DFlash2-7 M=64!)
 //   65..80 or 129..160  -> BM = 80 (gy=1/2, 0% pad at C=16/32 MTP-4 M=80,160!)
 //   81..128 or >= 161   -> BM = 64 (gy=2/3/4, 0% pad at M=128,192,256,512!)
+// Rows the kernel choice counts for a call of `m` rows (onecat_gemm_select_rows; dense_linear_unified.cu).
+int32_t select_rows(int32_t m) noexcept;
+
 inline int select_tiled_bm(int32_t m) {
   if ((m > 64 && m <= 80) || (m > 128 && m <= 160)) return 80;
   return 64;
@@ -1394,14 +1397,15 @@ OnecatStatus launch_dense_tiled_hmma_typed(
     half* out_k16, void* workspace, size_t workspace_bytes,
     DirectPushMailbox mb, int32_t push_world, bool fuse_silu_mul, int32_t m,
     int32_t n_out, int32_t k, cudaStream_t cu_stream) {
+  const int32_t sel_m = select_rows(m);
   const int bm =
-      TiledBm80Support<QuantTag>::value ? select_tiled_bm(m) : 64;
+      TiledBm80Support<QuantTag>::value ? select_tiled_bm(sel_m) : 64;
   const int gx = fuse_silu_mul ? ceil_div(n_out, 64) : ceil_div(n_out, 128);
   const int gy = ceil_div(m, bm);
   const int32_t n_part = fuse_silu_mul ? (n_out * 2) : n_out;
   const bool is_dp = (!fuse_silu_mul && (push_world == 2 || push_world == 4));
-  const int sk = select_tiled_splitk(gx, gy, m, n_part, k, is_dp, workspace,
-                                     workspace_bytes);
+  const int sk = select_tiled_splitk(gx, ceil_div(sel_m, bm), sel_m, n_part, k,
+                                     is_dp, workspace, workspace_bytes);
   const dim3 grid(static_cast<unsigned>(gx), static_cast<unsigned>(gy),
                   static_cast<unsigned>(sk));
   const unsigned threads = (bm == 80) ? 320u : 256u;

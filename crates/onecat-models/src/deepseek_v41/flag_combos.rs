@@ -7,7 +7,7 @@
 use anyhow::{Result, bail};
 
 /// `(switch A, switch B, reason)`.
-const REFUSED: [(&str, &str, &str); 12] = [
+const REFUSED: [(&str, &str, &str); 21] = [
     (
         "ONECAT_DSV41_ENGRAM_AHEAD",
         "ONECAT_DSV41_ENGRAM_FULL",
@@ -60,7 +60,20 @@ const REFUSED: [(&str, &str, &str); 12] = [
         "ONECAT_PREFILL_COMM",
         "the pair prefill path (on hold) was never run with the FP16 MoE sum of this port",
     ),
+    (MICROBATCH, "ONECAT_DSV41_ROW_OWNED", HALVES_SPLIT),
+    (MICROBATCH, "ONECAT_DSV41_ROW_TAIL", HALVES_SPLIT),
+    (MICROBATCH, "ONECAT_DSV41_ENGRAM_FULL", HALVES_SPLIT),
+    (MICROBATCH, "ONECAT_DSV41_PROBE_DIR", HALVES_DUMP),
+    (MICROBATCH, "ONECAT_DSV41_MOE_DUMP_DIR", HALVES_DUMP),
+    (MICROBATCH, "ONECAT_DSV41_ENGRAM_DUMP_DIR", HALVES_DUMP),
+    (MICROBATCH, "ONECAT_DSV41_TOPK_DUMP_DIR", HALVES_DUMP),
+    (MICROBATCH, "ONECAT_DSV41_ROUTE_LOG_DIR", HALVES_DUMP),
+    (MICROBATCH, "ONECAT_DSV41_MOE_AR16_SATLOG", HALVES_DUMP),
 ];
+const MICROBATCH: &str = super::microbatch::ENV_MICROBATCH;
+const HALVES_SPLIT: &str =
+    "both change which rows a launch or an all-reduce of a prompt step takes; never built together";
+const HALVES_DUMP: &str = "the diagnostic reads whole prompt steps; with halves it would miss them";
 const AR16_ROWS: &str = "the row-owned residual replaces the MoE all-reduce by an FP32 reduce-scatter of rows, so the FP16 \
      MoE sum would silently not run; the two were never built or measured together";
 const ROW_OWNED_DUMP: &str = "the dump reads residual rows that this rank no longer computes";

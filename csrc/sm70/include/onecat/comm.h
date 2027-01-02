@@ -106,6 +106,15 @@ OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t send_count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// AllReduce that runs beside compute (ONECAT_HOST_REDUCE on, host-mapped TP2 / TP4), same bits as
+// onecat_comm_all_reduce. begin starts it after the work already on `stream`; finish makes `stream` wait for the sum in
+// `slot`. count: a multiple of 8. Between the two calls neither buffer may be touched. At most two sums are open at once
+// per rank. Same calls in the same order on every rank. Not for streams that capture a graph.
+OnecatStatus onecat_comm_host_reduce_begin(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                           size_t count, OnecatDtype dtype, OnecatStream stream,
+                                           int32_t* out_slot);
+OnecatStatus onecat_comm_host_reduce_finish(OnecatComm comm, int32_t slot, OnecatStream stream);
+
 // AllGather that runs beside compute (ONECAT_HOST_REDUCE on, host-mapped TP2 / TP4): the copy engines move the
 // slices through pinned host memory on streams of their own. begin starts it after the work already on `stream`;
 // finish makes `stream` wait for it. recv_buf gets `slice_bytes` of every rank in rank order. Between the two calls

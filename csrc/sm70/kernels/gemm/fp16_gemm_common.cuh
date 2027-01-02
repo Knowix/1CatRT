@@ -7,6 +7,11 @@
 
 #include "../common/sm70_common.cuh"
 
+namespace onecat::sm70::dense_detail {
+// Rows the kernel choice counts for a call of `m` rows (onecat_gemm_select_rows; dense_linear_unified.cu).
+int32_t select_rows(int32_t m) noexcept;
+}  // namespace onecat::sm70::dense_detail
+
 namespace onecat::sm70::fp16_detail {
 
 template <typename KernelFn>
@@ -114,6 +119,10 @@ static __device__ __forceinline__ void hmma_k16_smem_step(
   hmma_k8_smem_step(smem_u4, sb_cur, sa_cur, rd_b0 ^ 1, rd_a0 ^ 1, c0, c1, c2,
                     c3, c4, c5, c6, c7);
 }
+
+// FP32-output GEMM of desc->m rows with the algorithm cublasGemmEx picks for `rows` rows (fp16_select_rows.cu).
+OnecatStatus launch_fp32_out_as_rows(OnecatSession sess, const OnecatGemmFp16Desc* desc, int32_t rows, int dev,
+                                     cudaStream_t cu_stream);
 
 // Internal cross-TU host launcher for skinny/tiny-N FP16 decode paths.
 // Sets *handled = true if a decode kernel was launched.
