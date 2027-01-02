@@ -377,7 +377,7 @@ pub(super) fn apply_wake_reports(
         (a.spec.policy == SpecAccelPolicy::NgramLookup && a.spec.active)
             || spec_lookup_requested(sched_cfg.model_family)
     });
-    *scheduler = sched_cfg
+    let built = sched_cfg
         .build(
             kv_blocks,
             gdn_slots,
@@ -394,6 +394,7 @@ pub(super) fn apply_wake_reports(
         .with_drafter_loan(super::drafter_loan::agree_from_reports(
             reports, kv_blocks, false,
         )?)?;
+    *scheduler = super::prompt_lookup::attach(built, reports)?;
     Ok(())
 }
 

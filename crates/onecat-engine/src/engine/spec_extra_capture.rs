@@ -112,7 +112,7 @@ pub(super) fn capture_extra_verify_widths(
 
 /// One verify graph of width `w` under `key`, captured at `capture_kv` (`None` = the runner's own length).
 #[allow(clippy::too_many_arguments)]
-fn capture_verify(
+pub(super) fn capture_verify(
     ctx: &RankCtx,
     runner: &mut dyn ModelRunner,
     graph_cache: &GraphCache,

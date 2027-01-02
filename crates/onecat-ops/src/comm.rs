@@ -319,6 +319,35 @@ pub fn all_reduce(
     Ok(())
 }
 
+/// `recv` = sum over the ranks of (`send_fp32` + `add_fp16`) in one call (see
+/// `onecat_comm_hier_all_reduce_add_fp32`). `Ok(false)` = not taken (`ONECAT_HIER_TP4_F32PACK`
+/// off or call not eligible, nothing launched): the caller keeps the add and [`all_reduce`].
+#[inline]
+pub fn hier_all_reduce_add_fp32(
+    comm: &Comm,
+    send_fp32: DevicePtr,
+    add_fp16: DevicePtr,
+    recv_fp32: DeviceMutPtr,
+    count: usize,
+    stream: OnecatStream,
+) -> Result<bool> {
+    let st = unsafe {
+        ffi::onecat_comm_hier_all_reduce_add_fp32(
+            comm.raw(),
+            send_fp32.as_typed_ptr::<f32>(),
+            add_fp16.as_ptr(),
+            recv_fp32.as_typed_mut_ptr::<f32>(),
+            count,
+            stream,
+        )
+    };
+    if st == ffi::OnecatStatus::ONECAT_ERR_UNSUPPORTED {
+        return Ok(false);
+    }
+    check(st)?;
+    Ok(true)
+}
+
 #[inline]
 pub fn broadcast(
     comm: &Comm,
@@ -374,6 +403,40 @@ pub fn all_to_all(
             stream,
         )
     })?;
+    Ok(())
+}
+
+/// Largest slice [`host_gather_begin`] takes on this communicator; 0 = the path is off (`ONECAT_HOST_REDUCE`).
+pub fn host_gather_max_bytes(comm: &Comm) -> Result<usize> {
+    let mut bytes = 0usize;
+    check(unsafe { ffi::onecat_comm_host_gather_max_bytes(comm.raw(), &mut bytes) })?;
+    Ok(bytes)
+}
+
+/// Starts an all-gather of `slice_bytes` per rank on the copy engines, after the work already on `stream`. The caller
+/// touches neither buffer before [`host_gather_finish`] (see `onecat/comm.h`).
+pub fn host_gather_begin(
+    comm: &Comm,
+    send: DevicePtr,
+    recv: DeviceMutPtr,
+    slice_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_host_gather_begin(
+            comm.raw(),
+            send.as_ptr(),
+            recv.as_mut_ptr(),
+            slice_bytes,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Makes `stream` wait for the gather [`host_gather_begin`] started.
+pub fn host_gather_finish(comm: &Comm, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_host_gather_finish(comm.raw(), stream) })?;
     Ok(())
 }
 

@@ -11,6 +11,7 @@ mod lora;
 mod park_host;
 mod pd_api;
 mod pp_loop;
+mod prompt_lookup;
 mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
@@ -116,6 +117,7 @@ impl OnecatEngine {
     ) -> Result<Self> {
         let t_total = Instant::now();
         let t_boot = Instant::now();
+        prompt_lookup::check_start(config.pp_size)?;
 
         let abi = verify_abi_version()?;
         if config.pp_size <= 1 {
@@ -387,6 +389,7 @@ impl OnecatEngine {
                 usable_kv_blocks,
                 lane_pool.is_some(),
             )?)?;
+        let scheduler = prompt_lookup::attach(scheduler, &reports)?;
 
         let coord_shared = Arc::clone(&shared);
         let coord_tok = Arc::clone(&tokenizer);

@@ -85,6 +85,17 @@ OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// recv = sum over the ranks of (send_fp32 + add_fp16), in one call: the kernels of the
+// packed FP32 wire (ONECAT_HIER_TP4_F32PACK=1) and of the tag-free wire
+// (ONECAT_HIER_TP4_BARE=1) add the FP16 values while they load their input. Same bits as
+// onecat_tensor_add_fp32_fp16 followed by onecat_comm_all_reduce.
+// `add_fp16` must not overlap `recv_fp32`. Returns ONECAT_ERR_UNSUPPORTED (no error text,
+// nothing launched) when both are off or the call does not fit the hierarchical path;
+// the caller then keeps the two separate calls.
+OnecatStatus onecat_comm_hier_all_reduce_add_fp32(OnecatComm comm, const float* send_fp32,
+                                                  const void* add_fp16, float* recv_fp32,
+                                                  size_t count, OnecatStream stream);
+
 // Broadcast raw bytes from `root_rank` across peers (used by .1cw weight loader
 // for 100+ GB/s NVLink shared-weight replication).
 OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,
@@ -94,6 +105,16 @@ OnecatStatus onecat_comm_broadcast(OnecatComm comm, void* buf, size_t nbytes,
 OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t send_count,
                                     OnecatDtype dtype, OnecatStream stream);
+
+// AllGather that runs beside compute (ONECAT_HOST_REDUCE on, host-mapped TP2 / TP4): the copy engines move the
+// slices through pinned host memory on streams of their own. begin starts it after the work already on `stream`;
+// finish makes `stream` wait for it. recv_buf gets `slice_bytes` of every rank in rank order. Between the two calls
+// neither buffer may be touched and no other gather may begin on this rank. Same calls in the same order on every rank.
+// `max_bytes` = largest slice, 0 when the path is off.
+OnecatStatus onecat_comm_host_gather_max_bytes(OnecatComm comm, size_t* out_bytes);
+OnecatStatus onecat_comm_host_gather_begin(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                           size_t slice_bytes, OnecatStream stream);
+OnecatStatus onecat_comm_host_gather_finish(OnecatComm comm, OnecatStream stream);
 
 // All-to-All personalized exchange: rank `r` sends slice `p` (`slice_count`
 // elements of `dtype`) from `send_buf` to rank `p` and receives rank `p`'s

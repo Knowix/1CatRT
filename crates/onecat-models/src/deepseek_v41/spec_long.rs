@@ -63,6 +63,10 @@ pub fn attach(
     rank: usize,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
+    let mut spec = spec;
+    if let Some(h) = spec.as_mut().and_then(|s| s.host.as_mut()) {
+        h.set_long_lens(long_lens)?; // #87 prompt lookup
+    }
     if !parse_spec_long(get(ENV_SPEC_LONG).as_deref())? {
         return Ok(());
     }
@@ -133,6 +137,7 @@ impl DeepseekV41Rank {
 
     /// `ModelRunner::set_spec_verify_capture_kv`.
     pub(super) fn spec_long_set_capture_kv(&mut self, kv: Option<i32>) {
+        self.host_set_capture_kv(kv);
         if let Some(g) = self.spec.as_mut().and_then(|s| s.graphs.as_mut()) {
             g.capture_kv = kv;
         }

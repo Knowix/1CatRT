@@ -25,6 +25,7 @@ mod dspark_load;
 mod dspark_reserve;
 mod embed_vp;
 mod engram;
+mod engram_ahead;
 mod engram_dump;
 mod engram_full;
 mod engram_host;
@@ -57,6 +58,7 @@ mod moe_exl3;
 mod nodcp;
 mod pd_kv;
 mod pp_io;
+mod prompt_lookup;
 pub mod prompt_skip;
 mod rope_host;
 mod route_log;
@@ -290,6 +292,7 @@ pub struct DeepseekV41Rank {
     d_idx_owned_counts: DeviceBuffer, // [max_batch] INT32
     idx_topk_flags: i32, // OnecatMlaTopkLocalDesc::flags (ONECAT_DSV41_DETERMINISTIC_TOPK=1 -> DETERMINISTIC)
     engram_late: Option<engram_late::EngramLateRank>, // ONECAT_DSV41_ENGRAM_LATE=1
+    engram_ahead: engram_ahead::EngramAhead, // ONECAT_DSV41_ENGRAM_AHEAD=1 (off by default)
     moe_ar16: moe_ar16::MoeAr16, // ONECAT_DSV41_MOE_AR16=1 (W17, prefill MoE sum on the FP16 wire)
     hostgap: bool, // ONECAT_DSV41_HOSTGAP=1: Engram fetch hidden behind GPU work (same rows, same stream order)
     prompt_skip: prompt_skip::PromptSkip, // ONECAT_DSV41_PROMPT_SKIP=1: W16 long-prompt skip (off by default)

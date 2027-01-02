@@ -14,6 +14,7 @@ use crate::request::{
 use crate::tokenizer::TokenizerDecode;
 
 use super::detokenizer::{DeferredToken, emit_deferred_token};
+use super::prompt_lookup::credit_row;
 use super::{
     ContinuousScheduler, PenaltyHistoryCsr, ScheduledMtpRound, ScheduledSeqMeta, ScheduledStep,
     StepCommitStats,
@@ -242,7 +243,9 @@ impl ContinuousScheduler {
                 mtp_seq_slots,
                 materialize_logits: !all_pure_greedy,
                 rope_pos_deltas,
+                host_drafts: Vec::new(),
             },
+            lookup_lens: Vec::new(),
             seq_ids,
             old_gdn_slots,
             has_stop_strings,
@@ -905,13 +908,17 @@ impl ContinuousScheduler {
             seq.gdn_slot = chosen_gdn_slot;
 
             let old_kv_len = seq.kv_len;
-            self.adaptive_spec.observe_round(seq.req.id, j, k);
-            if self.spec_solo.is_some_and(|s| s.multi >= 2) {
-                self.multi_gate.observe(seq.req.id, j); // W30 spec_multi.rs
+            let lens = &scheduled.lookup_lens;
+            let credit = credit_row(&mut self.prompt_lookup, seq, lens, i, (j, k));
+            if credit.drafter {
+                self.adaptive_spec.observe_round(seq.req.id, j, k);
+                if self.spec_solo.is_some_and(|s| s.multi >= 2) {
+                    self.multi_gate.observe(seq.req.id, j); // W30 spec_multi.rs
+                }
             }
             stats.mtp_rounds += 1;
-            stats.mtp_draft_proposed += k;
-            stats.mtp_draft_accepted += j;
+            stats.mtp_draft_proposed += credit.proposed;
+            stats.mtp_draft_accepted += credit.accepted;
             stats.mtp_verified_tokens += j + 1;
 
             for t in 0..=j {
@@ -934,7 +941,7 @@ impl ContinuousScheduler {
                 }
             }
             stats.mtp_accepted_tokens += emitted;
-            stats.mtp_draft_delivered += emitted.min(j);
+            stats.mtp_draft_delivered += emitted.min(credit.accepted);
 
             seq.kv_len = old_kv_len + emitted;
             if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
@@ -950,7 +957,7 @@ impl ContinuousScheduler {
                 finished_ids.push(seq.req.id);
                 stats.finished_seqs += 1;
             } else {
-                seq.mtp_ready = true;
+                seq.mtp_ready |= !credit.own_round;
                 mtp_seq_slots[i] = seq.mtp_slot;
                 any_alive = true;
             }
@@ -1094,13 +1101,17 @@ impl ContinuousScheduler {
             seq.gdn_slot = chosen_gdn_slot;
 
             let old_kv_len = seq.kv_len;
-            self.adaptive_spec.observe_round(seq.req.id, j, k);
-            if self.spec_solo.is_some_and(|s| s.multi >= 2) {
-                self.multi_gate.observe(seq.req.id, j); // W30 spec_multi.rs
+            let lens = &scheduled.lookup_lens;
+            let credit = credit_row(&mut self.prompt_lookup, seq, lens, i, (j, k));
+            if credit.drafter {
+                self.adaptive_spec.observe_round(seq.req.id, j, k);
+                if self.spec_solo.is_some_and(|s| s.multi >= 2) {
+                    self.multi_gate.observe(seq.req.id, j); // W30 spec_multi.rs
+                }
             }
             stats.mtp_rounds += 1;
-            stats.mtp_draft_proposed += k;
-            stats.mtp_draft_accepted += j;
+            stats.mtp_draft_proposed += credit.proposed;
+            stats.mtp_draft_accepted += credit.accepted;
             stats.mtp_verified_tokens += j + 1;
 
             for t in 0..=j {
@@ -1124,7 +1135,7 @@ impl ContinuousScheduler {
                 }
             }
             stats.mtp_accepted_tokens += emitted;
-            stats.mtp_draft_delivered += emitted.min(j);
+            stats.mtp_draft_delivered += emitted.min(credit.accepted);
 
             seq.kv_len = old_kv_len + emitted;
             if emitted < k1 && self.kv_pool.rollback_seq_len(seq.req.id, seq.kv_len) > 0 {
@@ -1141,7 +1152,7 @@ impl ContinuousScheduler {
                 finished_ids.push(seq.req.id);
                 stats.finished_seqs += 1;
             } else {
-                seq.mtp_ready = true;
+                seq.mtp_ready |= !credit.own_round;
                 mtp_seq_slots[i] = seq.mtp_slot;
                 any_alive = true;
             }

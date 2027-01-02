@@ -114,8 +114,12 @@ impl Gemma4Rank {
 
         // 2. Size step buffers, speculative drafting (Q-only MTP or N-gram fallback), & dual KV arenas.
         let max_batch = resolve_max_batch(plan);
+        let lookup =
+            onecat_plan::PromptLookupConfig::from_env()?.filter(|_| resolved.mtp.is_none());
         let spec_k = if resolved.mtp.is_some() {
             plan.accel.spec_draft_steps.clamp(1, 5)
+        } else if let Some(l) = lookup {
+            l.draft
         } else if plan.accel.spec.policy == SpecAccelPolicy::NgramLookup && plan.accel.spec.active {
             plan.accel.spec_draft_steps
         } else {
@@ -200,6 +204,7 @@ impl Gemma4Rank {
                 spec_max_batch,
                 max_batch + 2 + max_verify_tokens,
             ))
+            .map(|d| d.with_prompt_lookup(lookup.is_some(), graph_max_kv_len))
         } else {
             None
         };

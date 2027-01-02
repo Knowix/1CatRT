@@ -188,8 +188,20 @@ pub(crate) fn format_spec_detail_line(
 pub(crate) fn format_decode_breakdown_line(spec: &SpecTelemetryStats) -> String {
     let spec_wall_ms = spec.spec_round_wall_us as f64 / 1000.0;
     let reg_wall_ms = spec.regular_decode_wall_us as f64 / 1000.0;
+    // `ONECAT_PROMPT_LOOKUP` (#87): part of the rounds before it, or that it ran none.
+    let lookup = spec.lookup.map_or(String::new(), |l| {
+        format!(
+            " prompt_lookup={{rounds:{},draft_tokens:{},accepted:{},accept_rate:{},cooldowns:{},declined:{}}}",
+            l.rounds,
+            l.proposed,
+            l.accepted,
+            fmt_opt_pct(l.accept_rate()),
+            l.cooldowns,
+            l.declined,
+        )
+    });
     format!(
-        "  -> decode spec_batch_rounds={} spec_delivered={} spec_wall_ms={:.2} reg_steps={} reg_delivered={} reg_wall_ms={:.2} active_batch_hist={{spec:{},reg:{}}}",
+        "  -> decode spec_batch_rounds={} spec_delivered={} spec_wall_ms={:.2} reg_steps={} reg_delivered={} reg_wall_ms={:.2} active_batch_hist={{spec:{},reg:{}}}{lookup}",
         spec.spec_batch_rounds,
         spec.delivered_tokens,
         spec_wall_ms,
