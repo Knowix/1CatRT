@@ -38,6 +38,7 @@ fn selector_is_off_by_default_and_validated_when_on() {
             k: DEFAULT_SPEC_K,
             log_every: DEFAULT_LOG_EVERY,
             lookup: None,
+            host_k: None,
         }
     );
     let on = SpecConfig::parse(env(&[
@@ -123,6 +124,7 @@ fn round_input(state: &[i32], cands: &[i32], k: usize, mtp: &[i32]) -> MtpRoundI
         mtp_seq_slots: mtp.to_vec(),
         materialize_logits: false,
         rope_pos_deltas: Vec::new(),
+        host_drafts: Vec::new(),
     }
 }
 

@@ -137,14 +137,21 @@ pub fn moe_exl3_grouped_workspace_size(desc: &OnecatMoeExl3Desc) -> Result<usize
 }
 
 /// Prefill variant of [`moe_exl3_forward`]: slots grouped per expert, one tile decode for all
-/// of an expert's rows. Syncs `stream` (not graph capturable).
+/// of an expert's rows. Syncs `stream` (not graph capturable). `decode2_groups`: `None` = the first
+/// rows kernel; `Some(g)` = the decode2 rows kernel, one decode per `g` groups of 8 rows (2 or 4,
+/// 0 = the kernel's default). Same bits either way.
 #[inline]
 pub fn moe_exl3_forward_grouped(
     sess: &Session,
     desc: &OnecatMoeExl3Desc,
+    decode2_groups: Option<i32>,
     stream: OnecatStream,
 ) -> Result<()> {
-    check(unsafe { ffi::onecat_moe_exl3_forward_grouped(sess.raw(), desc, stream) })?;
+    let (flags, groups) =
+        decode2_groups.map_or((0, 0), |g| (ffi::ONECAT_MOE_EXL3_GROUPED_DECODE2, g));
+    check(unsafe {
+        ffi::onecat_moe_exl3_forward_grouped2(sess.raw(), desc, flags, groups, stream)
+    })?;
     Ok(())
 }
 

@@ -116,6 +116,10 @@ OnecatStatus launch_ba_tail(OnecatSession sess, const OnecatDenseLinearExDesc* d
 
 namespace onecat::sm70::dense_detail {
 
+static thread_local int32_t t_select_rows = 0;
+
+int32_t select_rows(int32_t m) noexcept { return std::max(m, t_select_rows); }
+
 // Fused L2-Cached SplitK Reduction + Epilogue Kernel (Quant-Agnostic).
 template <int SK, int EpiMode, int PushWorld = 4>
 __global__ __launch_bounds__(256, 4) void dense_splitk_reduce_epilogue_kernel(
@@ -385,6 +389,17 @@ OnecatStatus launch_fp8_qpn8_dense(
 }
 
 }  // namespace onecat::sm70::dense_detail
+
+extern "C" OnecatStatus onecat_gemm_select_rows(int32_t rows, int32_t* previous) {
+  if (rows < 0) {
+    onecat::detail::set_last_error("onecat_gemm_select_rows: %d rows", rows);
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  int32_t& now = onecat::sm70::dense_detail::t_select_rows;
+  if (previous != nullptr) *previous = now;
+  now = rows;
+  return ONECAT_OK;
+}
 
 extern "C" OnecatStatus onecat_dense_linear_ex(
     OnecatSession sess, const OnecatDenseLinearExDesc* desc,

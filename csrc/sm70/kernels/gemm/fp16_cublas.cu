@@ -729,6 +729,13 @@ extern "C" OnecatStatus onecat_gemm_fp16(OnecatSession sess,
     }
   }
 
+  // A slice of a chunk: cublasGemmEx would pick by desc->m and change the sums.
+  const int32_t rows = onecat::sm70::dense_detail::select_rows(desc->m);
+  if (desc->out_fp32 && rows > desc->m) {
+    return onecat::sm70::fp16_detail::launch_fp32_out_as_rows(sess, desc, rows, onecat::sm70::resolve_device(sess, stream),
+                                                              cu_stream);
+  }
+
   // General / Prefill path: cuBLAS TensorCore GEMM.
   // Row-major C[M, N] = alpha * A[M, K] @ B[N, K]^T + beta * C[M, N]
   // <=> Col-major C^T[N, M] = alpha * (B^T[K, N])^T @ A^T[K, M] + beta * C^T[N,

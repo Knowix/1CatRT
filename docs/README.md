@@ -9,6 +9,7 @@
 ### Users & Operators
 - **[README (English)](../README.md)** · **[中文 README](../README.zh-CN.md)** — Quick start, capabilities, verification status matrix, and packaging.
 - **[SM70 (Tesla V100) Deployment Guide](sm70_deployment_guide.md)** — Production serving with `onecat`, Docker, multi-node `PP4×TP4`, Engram/DSpark sidecars, and 1Cat Studio integration.
+- **[Prompt Lookup](features/prompt-lookup.md)** — Drafts copied from the chat's own text (`ONECAT_PROMPT_LOOKUP`, off by default): settings, supported models, counters.
 - **[Release Notes (2.3.0)](../RELEASE.md)** — What's new in 2.3.0, migration from V1 (`v1.6.1`), upgrade, and rollback procedures.
 - **[Security Policy](../SECURITY.md)** — Private vulnerability reporting, V2 threat model, and API/media hardening.
 

@@ -193,6 +193,8 @@ impl Gemma4Rank {
             }
         }
 
+        crate::prompt_lookup::splice_host_rows(round, &mut drafts);
+
         // 3. Target Verify over `[last_accepted, draft_0..draft_{K-1}]` (`actual_b * (K+1)` tokens).
         let use_graph = k == max_k
             && bucket_size.is_some_and(|b| {

@@ -63,6 +63,7 @@ impl DeepseekV41Rank {
         // 1. Stage ingress: Stage 0 embeds into FP32 4-stream mHC + pre=[1,0,0,0];
         //    Stages > 0 unpack upstream PP transfer + ingest mirrored KV/index rows.
         if run_ingress {
+            self.stage_rope_rows(num_tokens, stream)?;
             if self.is_first_stage() {
                 if let Some(vp) = &self.embed_vp {
                     vp.lookup(
@@ -143,17 +144,25 @@ impl DeepseekV41Rank {
         let mut mode_a_compacted = false;
         let num_layers = self.layers.len();
         let slice_end = end_li.min(num_layers);
-        let slice_start = start_li.min(slice_end);
+        let mut slice_start = start_li.min(slice_end);
+        if split.is_none() && self.microbatch_step(&dims, full_range) {
+            let scale = softmax_scale;
+            if self.run_layers_in_halves(sess, comm, dims, scale, &mut pacer, stream)? {
+                self.drop_engram_tickets();
+                self.localkv.finish(false);
+                return Ok(ForwardOutcome::Aborted);
+            }
+            slice_start = slice_end; // every layer is done
+        }
         for li in slice_start..slice_end {
             let layer = &self.layers[li];
             if pacer.before_layer(li)? {
-                for ch in &self.engram_channels {
-                    if let Ok(mut guard) = ch.pending.lock() {
-                        let _ = guard.take();
-                    }
-                }
+                self.drop_engram_tickets();
                 self.localkv.finish(false);
                 return Ok(ForwardOutcome::Aborted);
+            }
+            if full_range {
+                self.engram_ahead_start(sess, comm, li, num_tokens, stream)?;
             }
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
             if let Some(engram) = &layer.engram {
@@ -307,11 +316,7 @@ impl DeepseekV41Rank {
             return Ok(ForwardOutcome::Completed(ptr::null()));
         }
         if pacer.check_before_head(num_layers) {
-            for ch in &self.engram_channels {
-                if let Ok(mut guard) = ch.pending.lock() {
-                    let _ = guard.take();
-                }
-            }
+            self.drop_engram_tickets();
             self.localkv.finish(false);
             return Ok(ForwardOutcome::Aborted);
         }
@@ -337,6 +342,15 @@ impl DeepseekV41Rank {
 }
 
 impl DeepseekV41Rank {
+    /// A cancelled step does not read the Engram rows it ordered.
+    pub(super) fn drop_engram_tickets(&self) {
+        for ch in &self.engram_channels {
+            if let Ok(mut guard) = ch.pending.lock() {
+                let _ = guard.take();
+            }
+        }
+    }
+
     /// `prepare_step` on physical state slots (spec mode maps the scheduler's slots first).
     pub(super) fn prepare_step_phys(
         &mut self,
@@ -395,7 +409,11 @@ impl ModelRunner for DeepseekV41Rank {
     ) -> Result<()> {
         self.park_note_refilled();
         self.spec_phase_no_gap();
-        match self.spec_map_step(input)? {
+        let mapped = self.spec_map_step(input)?;
+        if input.prompt_skip.lead.is_some() {
+            return self.chunk_pair_prepare(mapped.as_ref().unwrap_or(input), stream);
+        }
+        match mapped {
             Some(mapped) => self.spec_prepare_step(&mapped, stream),
             None => self.prepare_step_phys(input, stream),
         }
@@ -507,6 +525,12 @@ impl ModelRunner for DeepseekV41Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
+        if let Some(parts) = self.take_chunk_pair(&dims) {
+            let at = logit_token_indices;
+            let out = self.forward_chunk_pair(sess, comm, parts, at, cancel, stream)?;
+            self.spec_after_forward(sess, comm, &out, stream)?;
+            return Ok(out);
+        }
         let num_layers = self.layers.len();
         let out = self.forward_prepared_layer_range(
             sess,
@@ -611,21 +635,30 @@ impl ModelRunner for DeepseekV41Rank {
         self.localcopy.release(slots);
     }
 
+    fn prompt_pair(&self) -> Option<crate::PromptPairCaps> {
+        self.chunk_pair_caps()
+    }
+
     fn prompt_lookahead(&self, next: &[super::PromptLookahead]) {
         self.engram_read_ahead(next);
     }
 
     fn has_mtp(&self) -> bool {
-        self.spec.is_some()
+        self.own_drafter().is_some()
     }
 
     fn mtp_steps(&self) -> usize {
-        self.spec.as_ref().map_or(0, |s| s.cfg.k)
+        self.own_drafter().map_or(0, |s| s.cfg.k)
     }
 
     fn mtp_max_batch(&self) -> usize {
-        self.spec.as_ref().map_or(0, |s| s.max_batch)
+        self.own_drafter().map_or(0, |s| s.max_batch)
     }
+
+    fn prompt_lookup(&self) -> Option<crate::LookupCaps> {
+        self.host_lookup_caps()
+    }
+
     fn spec_solo(&self) -> Option<crate::SpecSolo> {
         super::spec_solo::runner_spec_solo(self.spec.as_ref(), self.graph_max_kv_len)
     }
@@ -733,11 +766,6 @@ impl ModelRunner for DeepseekV41Rank {
         stream: OnecatStream,
     ) -> Result<(Vec<i32>, Vec<i32>)> {
         self.lend_check_drafter("round")?;
-        // CP-81 F-2: a cut round of 2+ chats that got no sync (all its chats finished) must not leave its row
-        // stride behind for a later eager round.
-        if let Ok(s) = self.spec_mut() {
-            s.cut_w1 = None;
-        }
         match self.spec_graph_round(sess, comm, graph_cache, round, bucket_size, stream)? {
             Some(out) => Ok(out),
             None => self.spec_execute_round(sess, comm, round, stream),

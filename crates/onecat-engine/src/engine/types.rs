@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — Engine telemetry, sleep/wake lifecycle types, worker dispatch & prompt helpers.
+// onecat-loc-exempt: one set of config, command and report types shared by the leader and the rank workers
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -525,6 +526,8 @@ pub(super) struct RankInitReport {
     /// W27 `ModelRunner::spec_solo` of this rank.
     pub(super) spec_solo: Option<onecat_models::SpecSolo>,
     pub(super) drafter_loan: Option<onecat_models::DrafterLoan>,
+    pub(super) prompt_lookup: Option<onecat_models::LookupCaps>,
+    pub(super) prompt_pair: Option<onecat_models::PromptPairCaps>,
     pub(super) usable_kv_blocks: usize,
     pub(super) usable_gdn_slots: usize,
     pub(super) num_gdn_prefix_slots: usize,
@@ -767,7 +770,7 @@ pub(super) fn update_stats(
     } else {
         0.0
     };
-    st.spec = spec.clone();
+    st.spec = spec.with_lookup(scheduler.lookup_counters());
     st.prefix_cache_hit_tokens = scheduler.prefix_cache_hit_tokens();
     st.prefix_cache_total_prompt_tokens = scheduler.prefix_cache_total_prompt_tokens();
     st.prefix_cache_hits = scheduler.prefix_cache_hits();

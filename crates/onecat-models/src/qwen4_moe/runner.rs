@@ -424,6 +424,10 @@ impl ModelRunner for Qwen4MoeRank {
         self.dflash2.is_some() || self.mtp.is_some()
     }
 
+    fn prompt_lookup(&self) -> Option<crate::LookupCaps> {
+        self.has_mtp().then(crate::LookupCaps::overrides)
+    }
+
     fn mtp_steps(&self) -> usize {
         self.max_spec_steps()
     }

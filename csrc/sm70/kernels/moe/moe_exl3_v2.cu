@@ -39,8 +39,11 @@ using onecat::sm70::exl3::Geo;
 using onecat::sm70::exl3::H2U32;
 using onecat::sm70::exl3::kCbMul1;
 using onecat::sm70::exl3::LaneRole2;
+using onecat::sm70::exl3::load_words;
+using onecat::sm70::exl3::load_x;
 using onecat::sm70::exl3::mma884;
 using onecat::sm70::exl3::perm_elem;
+using onecat::sm70::exl3::pin_ptr;
 
 constexpr int kWarps = 4;       // gemv: warps per block, each a k-slice (as moe_exl3.cu)
 constexpr int kMinBlocks = 6;   // gemv: blocks per SM (regs <= 80; no spill)
@@ -121,34 +124,6 @@ __device__ void group_rows(const Gemv2Args& g, int s, int e, int* rows, int* nro
   }
   if (lane >= count && lane < kRows) rows[lane] = -1;
   if (lane == 0) *nrows = count;
-}
-
-// Words of k-tile `ko` (word offset from tile a): word 0 (ring wrap for g = 0
-// lanes) and words 1 .. NW-1, consecutive.
-// Keeps a pointer in registers (stops nvcc re-deriving it from kernel
-// parameters with 64-bit LEA chains at every load).
-template <typename T>
-__device__ __forceinline__ const T* pin_ptr(const T* p) {
-  asm volatile("" : "+l"(p));
-  return p;
-}
-
-template <int NW>
-__device__ __forceinline__ void load_words(uint32_t (&w)[NW], const uint32_t* __restrict__ p0,
-                                           const uint32_t* __restrict__ p1, uint32_t ko) {
-  w[0] = __ldg(p0 + ko);
-  const uint32_t* q = p1 + ko;
-#pragma unroll
-  for (int m = 1; m < NW; ++m) w[m] = __ldg(q + (m - 1));
-}
-
-__device__ __forceinline__ void load_x(uint4& lo, uint4& hi, const half* __restrict__ px,
-                                       uint32_t xo, bool on) {
-  if (on) {
-    const uint4* q = reinterpret_cast<const uint4*>(px + xo);
-    lo = __ldg(q);
-    hi = __ldg(q + 1);
-  }
 }
 
 // One k-tile: decode the lane's column (4 runs) and 4 m8n8k4, in the order

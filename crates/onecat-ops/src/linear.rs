@@ -52,6 +52,32 @@ pub fn gemm_nvfp4(sess: &Session, desc: &OnecatGemmNvfp4Desc, stream: OnecatStre
     Ok(())
 }
 
+/// While it lives, the dense GEMMs of this thread pick their kernel and K split as for a call of `rows` rows, so a slice
+/// of a chunk gets the bits it has in the whole chunk (`onecat_gemm_select_rows`).
+#[must_use]
+pub struct SelectRows {
+    previous: i32,
+    /// The value belongs to the thread that set it.
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+impl SelectRows {
+    pub fn new(rows: i32) -> Result<Self> {
+        let mut previous = 0i32;
+        check(unsafe { ffi::onecat_gemm_select_rows(rows, &mut previous) })?;
+        Ok(Self {
+            previous,
+            _not_send: std::marker::PhantomData,
+        })
+    }
+}
+
+impl Drop for SelectRows {
+    fn drop(&mut self) {
+        let _ = check(unsafe { ffi::onecat_gemm_select_rows(self.previous, std::ptr::null_mut()) });
+    }
+}
+
 #[inline]
 pub fn gemm_fp8(sess: &Session, desc: &OnecatGemmFp8Desc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_gemm_fp8(sess.raw(), desc, stream) })?;

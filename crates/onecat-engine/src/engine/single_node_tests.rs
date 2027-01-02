@@ -58,6 +58,8 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         captured_spec_ks: vec![(1, vec![2]), (2, vec![2]), (4, vec![2]), (8, vec![2])],
         spec_solo: None,
         drafter_loan: None,
+        prompt_lookup: None,
+        prompt_pair: None,
         usable_kv_blocks: 64,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,

@@ -4,7 +4,10 @@
 use anyhow::Result;
 use onecat_ops::{Comm, GraphCache, OnecatStream, Session};
 
-use crate::{MtpRoundInput, MtpSyncInput, StepInput};
+use crate::{
+    LookupCaps, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput, StepInput, lookup_bucket,
+    lookup_graph_key, lookup_tiers,
+};
 
 /// Unified result of one speculative Draft -> Verify round.
 #[derive(Debug, Clone)]
@@ -105,6 +108,10 @@ pub struct NgramLookupDrafter {
     max_ngram: usize,
     max_history_tokens: usize,
     histories: Vec<Vec<i32>>,
+    /// #87 `ONECAT_PROMPT_LOOKUP`: the scheduler drafts (`MtpRoundInput::host_drafts`); this drafter keeps no
+    /// history, never drafts by itself and only holds the verify shapes.
+    lookup: Option<LookupCaps>,
+    capture_k: usize,
 }
 
 impl NgramLookupDrafter {
@@ -119,7 +126,86 @@ impl NgramLookupDrafter {
             max_ngram: 5,
             max_history_tokens: 16_384,
             histories: (0..num_slots).map(|_| Vec::new()).collect(),
+            lookup: None,
+            capture_k: steps,
         }
+    }
+
+    /// Hands the drafting to the scheduler (#87) when `on`; rounds must fit in `max_kv` tokens.
+    pub fn with_prompt_lookup(mut self, on: bool, max_kv: i32) -> Self {
+        self.lookup = on.then(|| LookupCaps {
+            own_rounds: true,
+            drafter: false,
+            tiers: lookup_tiers(self.max_batch, self.steps, usize::MAX),
+            max_kv: max_kv.max(0) as usize,
+            long_kv: Vec::new(),
+        });
+        self
+    }
+
+    pub fn prompt_lookup(&self) -> Option<LookupCaps> {
+        self.lookup.clone()
+    }
+
+    /// Whether the engine should schedule this drafter's own rounds (`ModelRunner::has_mtp`).
+    pub fn drafts_itself(&self) -> bool {
+        self.lookup.is_none()
+    }
+
+    /// `ModelRunner::mtp_steps` / `mtp_max_batch`: 0 when the scheduler drafts.
+    pub fn engine_steps(&self) -> usize {
+        if self.drafts_itself() { self.steps } else { 0 }
+    }
+
+    pub fn engine_max_batch(&self) -> usize {
+        if self.drafts_itself() {
+            self.max_batch
+        } else {
+            0
+        }
+    }
+
+    /// `ModelRunner::set_mtp_capture_width`: drafts of the lookup shape captured next.
+    pub fn set_capture_k(&mut self, k: usize) {
+        self.capture_k = if self.drafts_itself() || k == 0 {
+            self.steps
+        } else {
+            k.min(self.steps)
+        };
+    }
+
+    /// Verify rows per chat of the graph being captured.
+    pub fn capture_k1(&self) -> usize {
+        self.capture_k + 1
+    }
+
+    /// `(rows' bucket, key)` of the captured verify graph for `round`; `None` = run it eagerly.
+    pub fn verify_graph(
+        &self,
+        round: &MtpRoundInput,
+        bucket_size: Option<usize>,
+        graph_max_kv_len: i32,
+        has: impl Fn(u64) -> bool,
+    ) -> Option<(usize, u64)> {
+        let (b, k) = (
+            round.num_seqs.max(0) as usize,
+            round.mtp_steps.max(0) as usize,
+        );
+        let (bucket, key) = match &self.lookup {
+            Some(caps) => {
+                let bucket = lookup_bucket(&caps.tiers, b, k)?;
+                (bucket, lookup_graph_key(bucket, k, 0))
+            }
+            None => {
+                let bucket = bucket_size.filter(|_| k == self.steps)?;
+                (bucket, MTP_VERIFY_GRAPH_BASE + bucket as u64)
+            }
+        };
+        (bucket >= b
+            && bucket <= self.max_batch
+            && round.max_kv_len <= graph_max_kv_len
+            && has(key))
+        .then_some((bucket, key))
     }
 
     #[inline]
@@ -164,6 +250,9 @@ impl NgramLookupDrafter {
 
     /// Records prefill prompt chunks and newly sampled first token for sequences in `input`.
     pub fn observe_prefill(&mut self, input: &StepInput, sampled_tokens: &[i32]) {
+        if !self.drafts_itself() {
+            return;
+        }
         let num_seqs = input.num_seqs.max(0) as usize;
         for s in 0..num_seqs {
             let slot = input.mtp_seq_slots.get(s).copied().unwrap_or(-1);
@@ -194,6 +283,9 @@ impl NgramLookupDrafter {
 
     /// Records accepted tokens after a verify round (and clears finished sequences with slot < 0).
     pub fn observe_sync(&mut self, sync: &MtpSyncInput) {
+        if !self.drafts_itself() {
+            return;
+        }
         let num_seqs = sync.num_seqs.max(0) as usize;
         let k1 = (sync.mtp_steps.max(0) as usize) + 1;
         for s in 0..num_seqs {
@@ -253,6 +345,9 @@ impl NgramLookupDrafter {
     pub fn draft_batch(&self, round: &MtpRoundInput) -> Vec<i32> {
         let actual_b = round.num_seqs.max(0) as usize;
         let k = round.mtp_steps.max(0) as usize;
+        if round.host_drafts.len() == actual_b * k && k > 0 {
+            return round.host_drafts.clone();
+        }
         let mut drafts = vec![0i32; actual_b * k];
         for b in 0..actual_b {
             let slot = round.mtp_seq_slots.get(b).copied().unwrap_or(-1);

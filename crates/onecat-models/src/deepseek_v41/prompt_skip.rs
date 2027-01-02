@@ -196,7 +196,7 @@ pub fn prompt_chunk_skippable(
 }
 
 /// Per-rank switch state: `on` from the env at load (single full-depth stage only), `step` per eager step.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct PromptSkip {
     on: bool,
     /// The noted step's cut layer, 0 = the step runs every layer.
@@ -258,6 +258,16 @@ impl PromptSkip {
         prompt_skip_keep_rows().zip(self.state_gap)
     }
 
+    /// Whether layer `id` is the last one of a skipped chunk.
+    pub(super) fn is_cut(&self, id: usize) -> bool {
+        self.cut == id
+    }
+
+    /// The layer at which this forward stops, `None` = it runs every layer.
+    pub(super) fn cut_of(&self, dims: &GraphCaptureDims) -> Option<usize> {
+        self.active(dims).then_some(self.cut)
+    }
+
     /// Active for this forward (a graph capture has decode/verify dims, so a stale flag never cuts it).
     pub(super) fn active(&self, dims: &GraphCaptureDims) -> bool {
         self.cut != 0 && dims.max_q_len >= PROMPT_SKIP_MIN_Q_LEN
@@ -273,6 +283,7 @@ impl DeepseekV41Rank {
     ) -> Result<()> {
         self.prompt_skip.note_step(input);
         self.moe_ar16.note_step(input); // W17 port: rule (a), moe_ar16.rs
+        self.microbatch_note_step(input);
         self.step_io.upload_step(input, |s| s, stream)
     }
 

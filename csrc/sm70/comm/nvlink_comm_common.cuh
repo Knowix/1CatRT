@@ -4,6 +4,8 @@
 #pragma once
 
 #include "comm/comm_internal.hpp"
+#include "comm/host_gather.hpp"
+#include "comm/host_reduce.hpp"
 #include "comm/nvlink_hier_gather.cuh"
 #include "comm/nvlink_prefill_bulk.cuh"
 #include "comm/nvlink_hier_tp4.cuh"
@@ -130,6 +132,11 @@ struct P2PGroup {
   // ONECAT_FLAT_ONCE=1 at init). Per rank, because a rank's host thread reads its own entry.
   bool flat_once[kMaxP2PRanks] = {};
   uint64_t flat_once_calls[kMaxP2PRanks] = {};  // kernels launched or captured with it
+  // Host-staged prefill collectives on the copy engines (host-mapped TP2 / TP4 only; null unless
+  // ONECAT_HOST_REDUCE asks for them at init): the AllReduce calls RS + AG would take, and an AllGather
+  // that runs beside compute.
+  std::unique_ptr<HostReduce> host_reduce;
+  std::unique_ptr<HostGather> host_gather;
 
   bool has_device_comm() const noexcept { return all_p2p || host_mapped; }
 
@@ -899,6 +906,9 @@ OnecatStatus launch_p2p_1stage_push_rms_norm_basic(
 // P2P kernel is spin-waiting on the GPU.
 void preload_comm_allreduce_module(int world_size);
 OnecatStatus flat_once_init(P2PGroup& g);
+OnecatStatus host_reduce_init(P2PGroup& g);
+OnecatStatus host_reduce_all_reduce(P2PGroup& g, int32_t rank, const void* send, void* recv, size_t count,
+                                    OnecatDtype dtype, cudaStream_t stream);
 bool flat_once_set(OnecatComm comm, bool on);
 long long flat_once_calls(OnecatComm comm);
 void preload_comm_fused_norm_module(int world_size);

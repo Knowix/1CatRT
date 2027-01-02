@@ -93,6 +93,19 @@ fn exl3_prefill_min_tokens() -> i32 {
         .unwrap_or(64)
 }
 
+/// `ONECAT_EXL3_PREFILL_DECODE2` (default off): the grouped prefill path decodes the trellis tiles with
+/// the decode2 lanes and reuses each decode for more rows of the expert (same bits, no memory).
+/// `1` = on, `2` / `4` = on with that many groups of 8 rows per decode; other values mean off.
+/// Without `ONECAT_EXL3_PREFILL_GROUPED=1` it does nothing.
+fn exl3_prefill_decode2(v: Option<&str>) -> Option<i32> {
+    match v.map(str::trim) {
+        Some("1") => Some(0),
+        Some("2") => Some(2),
+        Some("4") => Some(4),
+        _ => None,
+    }
+}
+
 /// One layer's rank-local routed experts on the device.
 pub(super) struct Exl3MoeExperts {
     /// Bulk parts (`W1`, `W3`, `W2` trellis words; `Suh*`/`Svh*` FP16 scales).
@@ -108,6 +121,8 @@ pub(super) struct Exl3MoeExperts {
     pub(super) decode2: i32,
     /// Grouped prefill path from this many tokens per step (0 = off; read once at load).
     pub(super) prefill_min_tokens: i32,
+    /// `ONECAT_EXL3_PREFILL_DECODE2`: groups of 8 rows per decode on the decode2 rows kernel.
+    pub(super) prefill_decode2: Option<i32>,
     /// EP only: `[num_experts] i32` global -> local id (-1 = owned by another rank).
     pub(super) g2l: Option<DeviceBuffer>,
 }
@@ -387,8 +402,18 @@ fn upload_exl3_experts(
         ksplit: exl3_ksplit(),
         decode2: exl3_decode2(),
         prefill_min_tokens: exl3_prefill_min_tokens(),
+        prefill_decode2: exl3_prefill_decode2(
+            std::env::var("ONECAT_EXL3_PREFILL_DECODE2").ok().as_deref(),
+        ),
     };
     ops_mem::stream_sync(stream)?;
+    if layer == 0 && ex.prefill_min_tokens > 0 && ex.prefill_decode2.is_some() {
+        tracing::info!(
+            rank = slice.rank,
+            groups_per_decode = ex.prefill_decode2,
+            "EXL3 prefill experts on the decode2 rows kernel (ONECAT_EXL3_PREFILL_DECODE2)"
+        );
+    }
     tracing::info!(
         layer,
         rank = slice.rank,
@@ -484,7 +509,7 @@ pub(super) fn exl3_routed_forward(
         let d = ex.desc(
             hidden, ids, weights, out, ws, ws_bytes, 0, num_tokens, top_k,
         );
-        return ops_moe::moe_exl3_forward_grouped(sess, &d, stream);
+        return ops_moe::moe_exl3_forward_grouped(sess, &d, ex.prefill_decode2, stream);
     }
     // Bytes of one token's slots (host-only size query, no CUDA call).
     let per_tok =
@@ -517,4 +542,19 @@ pub(super) fn exl3_routed_forward(
         t0 += nt;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exl3_prefill_decode2;
+
+    #[test]
+    fn prefill_decode2_is_off_unless_asked() {
+        for v in [None, Some(""), Some("0"), Some("3"), Some("on")] {
+            assert_eq!(exl3_prefill_decode2(v), None, "{v:?}");
+        }
+        assert_eq!(exl3_prefill_decode2(Some("1")), Some(0));
+        assert_eq!(exl3_prefill_decode2(Some("2")), Some(2));
+        assert_eq!(exl3_prefill_decode2(Some("4 ")), Some(4));
+    }
 }

@@ -87,6 +87,43 @@ pub(super) fn append_spec_telemetry(out: &mut String, escaped: &str, sp: &SpecTe
         sp.regular_decode_tokens,
         regular_avg_step_s,
     );
+    append_prompt_lookup(out, escaped, sp);
+}
+
+/// `ONECAT_PROMPT_LOOKUP` (#87): the part of the counters above that came from copied drafts. Absent when off.
+fn append_prompt_lookup(out: &mut String, escaped: &str, sp: &SpecTelemetryStats) {
+    let Some(l) = sp.lookup else { return };
+    for (name, help, value) in [
+        (
+            "rounds",
+            "Verification rounds with a copied draft",
+            l.rounds,
+        ),
+        (
+            "drafts",
+            "Copied drafts verified, one per chat and round",
+            l.drafts,
+        ),
+        ("draft_tokens", "Tokens of copied drafts", l.proposed),
+        (
+            "accepted_tokens",
+            "Copied tokens the model agreed with",
+            l.accepted,
+        ),
+        ("cooldowns", "Pauses of a chat after misses", l.cooldowns),
+        (
+            "declined",
+            "Repeats left unused because the usual step was expected to be faster",
+            l.declined,
+        ),
+    ] {
+        let _ = write!(
+            out,
+            "# HELP onecat_prompt_lookup_{name}_total {help}.\n\
+             # TYPE onecat_prompt_lookup_{name}_total counter\n\
+             onecat_prompt_lookup_{name}_total{{model=\"{escaped}\"}} {value}\n"
+        );
+    }
 }
 
 /// Appends SGLang-aligned scheduler phase, preemption, queue-wait & Decode ITL Prometheus metrics.
@@ -132,4 +169,27 @@ pub(super) fn append_scheduler_telemetry(
         sc.itl_p99_ms,
         sc.itl_max_ms,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onecat_engine::LookupCounters;
+
+    #[test]
+    fn lookup_counters_show_only_when_on() {
+        let mut sp = SpecTelemetryStats::default();
+        let mut out = String::new();
+        append_spec_telemetry(&mut out, "m", &sp);
+        assert!(!out.contains("prompt_lookup"));
+        sp.lookup = Some(LookupCounters {
+            rounds: 3,
+            accepted: 17,
+            ..LookupCounters::default()
+        });
+        append_spec_telemetry(&mut out, "m", &sp);
+        assert!(out.contains("onecat_prompt_lookup_rounds_total{model=\"m\"} 3\n"));
+        assert!(out.contains("onecat_prompt_lookup_accepted_tokens_total{model=\"m\"} 17\n"));
+        assert!(out.contains("onecat_prompt_lookup_cooldowns_total{model=\"m\"} 0\n"));
+    }
 }

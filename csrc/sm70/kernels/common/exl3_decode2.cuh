@@ -211,6 +211,34 @@ __host__ __device__ __forceinline__ constexpr int perm_elem(int e) {
   return (e & ~15) + 2 * perm_pair_pos((e & 15) >> 1) + (e & 1);
 }
 
+// Keeps a pointer in registers (stops nvcc re-deriving it from kernel
+// parameters with 64-bit LEA chains at every load).
+template <typename T>
+__device__ __forceinline__ const T* pin_ptr(const T* p) {
+  asm volatile("" : "+l"(p));
+  return p;
+}
+
+// Words of k-tile `ko` (word offset from tile a): word 0 (ring wrap for g = 0
+// lanes) and words 1 .. NW-1, consecutive.
+template <int NW>
+__device__ __forceinline__ void load_words(uint32_t (&w)[NW], const uint32_t* __restrict__ p0,
+                                           const uint32_t* __restrict__ p1, uint32_t ko) {
+  w[0] = __ldg(p0 + ko);
+  const uint32_t* q = p1 + ko;
+#pragma unroll
+  for (int m = 1; m < NW; ++m) w[m] = __ldg(q + (m - 1));
+}
+
+__device__ __forceinline__ void load_x(uint4& lo, uint4& hi, const half* __restrict__ px,
+                                       uint32_t xo, bool on) {
+  if (on) {
+    const uint4* q = reinterpret_cast<const uint4*>(px + xo);
+    lo = __ldg(q);
+    hi = __ldg(q + 1);
+  }
+}
+
 }  // namespace exl3
 }  // namespace sm70
 }  // namespace onecat
