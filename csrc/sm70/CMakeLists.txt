@@ -186,6 +186,7 @@ onecat_add_test_if_exists(test_prefill_comm_plan "tests/test_prefill_comm_plan")
 onecat_add_test_if_exists(test_exl3_layout "tests/test_exl3_layout")
 onecat_add_test_if_exists(test_rope_rows "tests/test_rope_rows")
 onecat_add_test_if_exists(test_row_owned_plan "tests/test_row_owned_plan")
+onecat_add_test_if_exists(test_host_reduce "tests/test_host_reduce")
 
 # Manual 4-GPU prefill bulk comm harness (not a CTest: needs four PCIe-switch V100s,
 # the lab GPU lock and the GATE 3 watcher; see lab-notes optb/prefill-comm).

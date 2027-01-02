@@ -156,6 +156,9 @@ impl DeepseekV41Rank {
                 self.localkv.finish(false);
                 return Ok(ForwardOutcome::Aborted);
             }
+            if full_range {
+                self.engram_ahead_start(sess, comm, li, num_tokens, stream)?;
+            }
             // ---- Optional Engram Residual Gate (layers 1 & 14, BEFORE mHC) ----
             if let Some(engram) = &layer.engram {
                 debug_assert!(!attn_mhc_precomputed);

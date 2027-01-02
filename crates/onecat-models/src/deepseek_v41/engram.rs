@@ -377,15 +377,12 @@ impl DeepseekV41Rank {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_engram(
+    /// This rank's columns of the step's Engram keys and values -> `d_engram_local`.
+    pub(super) fn engram_local_rows(
         &self,
         sess: &Session,
-        comm: Option<&Comm>,
         engram: &EngramGpuWeights,
-        layer_id: usize,
         num_tokens: i32,
-        held: Option<RowSplit>,
         stream: OnecatStream,
     ) -> Result<()> {
         let channel = &self.engram_channels[engram.channel];
@@ -421,7 +418,25 @@ impl DeepseekV41Rank {
             &self.d_workspace,
             num_tokens,
             stream,
-        )?;
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_engram(
+        &self,
+        sess: &Session,
+        comm: Option<&Comm>,
+        engram: &EngramGpuWeights,
+        layer_id: usize,
+        num_tokens: i32,
+        held: Option<RowSplit>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.engram_ahead_gate(comm, engram, num_tokens, stream)? {
+            return Ok(()); // ONECAT_DSV41_ENGRAM_AHEAD=1
+        }
+        self.engram_local_rows(sess, engram, num_tokens, stream)?;
+        let channel = &self.engram_channels[engram.channel];
         // ONECAT_DSV41_ENGRAM_FULL=1 (prefill-sized steps): compute the other ranks' slices here.
         let lc = engram.local_cols as usize;
         let full_on = engram_full_active(

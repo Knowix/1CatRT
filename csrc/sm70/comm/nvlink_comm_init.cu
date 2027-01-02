@@ -1192,6 +1192,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   group->all_p2p = all_p2p;
   group->host_mapped = host_mapped;
   if (const OnecatStatus fs = onecat::comm::flat_once_init(*group); fs != ONECAT_OK) return fs;
+  if (const OnecatStatus hs = onecat::comm::host_reduce_init(*group); hs != ONECAT_OK) return hs;
 
   // Allocate per-rank staging buffers, sentinel-push buffers, device barrier
   // flags (kMaxBarrierBlocks * kMaxP2PRanks per slot for parallel push-flag

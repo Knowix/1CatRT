@@ -7,7 +7,27 @@
 use anyhow::{Result, bail};
 
 /// `(switch A, switch B, reason)`.
-const REFUSED: [(&str, &str, &str); 8] = [
+const REFUSED: [(&str, &str, &str); 12] = [
+    (
+        "ONECAT_DSV41_ENGRAM_AHEAD",
+        "ONECAT_DSV41_ENGRAM_FULL",
+        "with the full path there is no gather to start ahead",
+    ),
+    (
+        "ONECAT_DSV41_ENGRAM_AHEAD",
+        "ONECAT_DSV41_ROW_OWNED",
+        "the row-owned residual gates only its own rows, from the gather inside the layer",
+    ),
+    (
+        "ONECAT_DSV41_ENGRAM_AHEAD",
+        "ONECAT_DSV41_ENGRAM_DUMP_DIR",
+        "the dump reads the gather inside the layer",
+    ),
+    (
+        "ONECAT_HOST_REDUCE",
+        "ONECAT_PREFILL_COMM",
+        "both replace the flat all-reduce of prefill-sized calls; the pair path would take them first",
+    ),
     (
         "ONECAT_FLAT_ONCE",
         "ONECAT_PREFILL_COMM",

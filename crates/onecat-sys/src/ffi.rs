@@ -6621,6 +6621,18 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_host_gather_max_bytes(
+        comm: OnecatComm,
+        out_bytes: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_host_gather_begin(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_bytes: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_host_gather_finish(comm: OnecatComm, stream: OnecatStream) -> OnecatStatus;
     pub fn onecat_comm_row_owned_ready(comm: OnecatComm, out_ready: *mut i32) -> OnecatStatus;
     pub fn onecat_comm_reduce_scatter_rows(
         comm: OnecatComm,

@@ -541,7 +541,9 @@ impl DeepseekV41Rank {
         let d_engram_full =
             alloc_engram_full(sess, any_peers, tp_size, max_step_tokens, engram_local_cols)?;
         let d_engram_gathered = if has_stage_engram && tp_size > 1 {
-            sess.alloc_buffer(tp_size * engram_gather_chunk_rows * engram_local_cols * 2)?
+            let whole_step = super::engram_ahead::EngramAhead::requested(tp_size)?;
+            let rows = [engram_gather_chunk_rows, max_step_tokens][usize::from(whole_step)];
+            sess.alloc_buffer(tp_size * rows * engram_local_cols * 2)?
         } else {
             sess.alloc_buffer(0)?
         };
@@ -1027,6 +1029,7 @@ impl DeepseekV41Rank {
             step_io,
             layers,
             engram_late: EngramLateRank::init(sess, rank, tp_size, hostgap, &engram_channels)?,
+            engram_ahead: super::engram_ahead::EngramAhead::init(rank, tp_size)?,
             moe_ar16: super::moe_ar16::MoeAr16::init(sess, rank, tp_size)?,
             engram_channels,
             window_rope_cache,

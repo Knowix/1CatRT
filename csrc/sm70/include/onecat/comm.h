@@ -106,6 +106,16 @@ OnecatStatus onecat_comm_all_gather(OnecatComm comm, const void* send_buf,
                                     void* recv_buf, size_t send_count,
                                     OnecatDtype dtype, OnecatStream stream);
 
+// AllGather that runs beside compute (ONECAT_HOST_REDUCE on, host-mapped TP2 / TP4): the copy engines move the
+// slices through pinned host memory on streams of their own. begin starts it after the work already on `stream`;
+// finish makes `stream` wait for it. recv_buf gets `slice_bytes` of every rank in rank order. Between the two calls
+// neither buffer may be touched and no other gather may begin on this rank. Same calls in the same order on every rank.
+// `max_bytes` = largest slice, 0 when the path is off.
+OnecatStatus onecat_comm_host_gather_max_bytes(OnecatComm comm, size_t* out_bytes);
+OnecatStatus onecat_comm_host_gather_begin(OnecatComm comm, const void* send_buf, void* recv_buf,
+                                           size_t slice_bytes, OnecatStream stream);
+OnecatStatus onecat_comm_host_gather_finish(OnecatComm comm, OnecatStream stream);
+
 // All-to-All personalized exchange: rank `r` sends slice `p` (`slice_count`
 // elements of `dtype`) from `send_buf` to rank `p` and receives rank `p`'s
 // slice for `r` into slice `p` of `recv_buf`.

@@ -406,6 +406,40 @@ pub fn all_to_all(
     Ok(())
 }
 
+/// Largest slice [`host_gather_begin`] takes on this communicator; 0 = the path is off (`ONECAT_HOST_REDUCE`).
+pub fn host_gather_max_bytes(comm: &Comm) -> Result<usize> {
+    let mut bytes = 0usize;
+    check(unsafe { ffi::onecat_comm_host_gather_max_bytes(comm.raw(), &mut bytes) })?;
+    Ok(bytes)
+}
+
+/// Starts an all-gather of `slice_bytes` per rank on the copy engines, after the work already on `stream`. The caller
+/// touches neither buffer before [`host_gather_finish`] (see `onecat/comm.h`).
+pub fn host_gather_begin(
+    comm: &Comm,
+    send: DevicePtr,
+    recv: DeviceMutPtr,
+    slice_bytes: usize,
+    stream: OnecatStream,
+) -> Result<()> {
+    check(unsafe {
+        ffi::onecat_comm_host_gather_begin(
+            comm.raw(),
+            send.as_ptr(),
+            recv.as_mut_ptr(),
+            slice_bytes,
+            stream,
+        )
+    })?;
+    Ok(())
+}
+
+/// Makes `stream` wait for the gather [`host_gather_begin`] started.
+pub fn host_gather_finish(comm: &Comm, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_comm_host_gather_finish(comm.raw(), stream) })?;
+    Ok(())
+}
+
 /// Whether the row-owned residual transports can run on this communicator (TP4 over host-mapped PCIe, flat path).
 /// Also loads their kernels, so call it before the first collective of a run.
 pub fn row_owned_ready(comm: &Comm) -> Result<bool> {
