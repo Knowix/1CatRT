@@ -1260,6 +1260,11 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
     return ONECAT_OK;
   }
 
+  if (g.host_reduce && ptrs_vec16) {  // ONECAT_HOST_REDUCE
+    const OnecatStatus hs = host_reduce_all_reduce(g, self, send_buf, recv_buf, count, dtype, cu_stream);
+    if (hs != ONECAT_ERR_UNSUPPORTED) return hs;
+  }
+
   // Single-launch multi-chunk P2P Reduce-Scatter + All-Gather for large tensors
   // (count > kOneShotMaxElems): handles arbitrary sizes (100M+ elems) in ONE
   // kernel launch with 16 MiB double-buffered slots and zero host launch loop!

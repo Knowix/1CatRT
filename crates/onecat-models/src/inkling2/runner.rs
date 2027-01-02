@@ -14,9 +14,7 @@ use crate::blocks::{
     NgramLookupDrafter, PoolingStrategy, build_dummy_embed_step, pool_and_normalize,
     read_fp16_hidden_f32,
 };
-use crate::{
-    GraphCaptureDims, MTP_VERIFY_GRAPH_BASE, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput,
-};
+use crate::{GraphCaptureDims, LookupCaps, ModelRunner, MtpRoundInput, MtpSyncInput, StepInput};
 
 use super::Inkling2Rank;
 use super::sconv::VerifySconvCtx;
@@ -47,19 +45,13 @@ impl Inkling2Rank {
 
         let drafts = drafter.draft_batch(round);
         let has_sconv = !self.sconv_states.is_empty();
-        let use_graph = !has_sconv
-            && k == drafter.steps()
-            && bucket_size.is_some_and(|b| {
-                b >= actual_b
-                    && b <= drafter.max_batch()
-                    && round.max_kv_len <= self.graph_max_kv_len
-                    && graph_cache.has(MTP_VERIFY_GRAPH_BASE + b as u64)
-            });
-        let eff_b = if use_graph {
-            bucket_size.unwrap_or(actual_b)
-        } else {
-            actual_b
-        };
+        let graph = drafter
+            .verify_graph(round, bucket_size, self.graph_max_kv_len, |key| {
+                graph_cache.has(key)
+            })
+            .filter(|_| !has_sconv);
+        let use_graph = graph.is_some();
+        let eff_b = graph.map_or(actual_b, |(bucket, _)| bucket);
         let (dst_stride, eff_max_kv_len) = self.step_io.upload_mtp_verify_round(
             round,
             &drafts,
@@ -75,8 +67,8 @@ impl Inkling2Rank {
             let _ = swa.stage_mtp_verify(round, eff_b, dst_stride, stream)?;
         }
 
-        if use_graph {
-            graph_cache.launch(MTP_VERIFY_GRAPH_BASE + eff_b as u64, stream)?;
+        if let Some((_, key)) = graph {
+            graph_cache.launch(key, stream)?;
         } else {
             let actual_tokens = actual_b * k1;
             let vctx = if has_sconv {
@@ -112,6 +104,13 @@ impl Inkling2Rank {
             drafts,
             stream,
         )
+    }
+
+    /// Verify rows per chat of the graph being captured.
+    fn verify_capture_k1(&self) -> usize {
+        self.ngram_drafter
+            .as_ref()
+            .map_or(self.mtp_steps() + 1, NgramLookupDrafter::capture_k1)
     }
 
     pub(super) fn execute_ngram_sync_impl(&mut self, sync: &MtpSyncInput) -> Result<()> {
@@ -408,7 +407,11 @@ impl ModelRunner for Inkling2Rank {
 
     #[inline]
     fn has_mtp(&self) -> bool {
-        self.dspark.is_some() || self.ngram_drafter.is_some()
+        self.dspark.is_some()
+            || self
+                .ngram_drafter
+                .as_ref()
+                .is_some_and(NgramLookupDrafter::drafts_itself)
     }
 
     #[inline]
@@ -418,7 +421,7 @@ impl ModelRunner for Inkling2Rank {
         } else {
             self.ngram_drafter
                 .as_ref()
-                .map_or(0, NgramLookupDrafter::steps)
+                .map_or(0, NgramLookupDrafter::engine_steps)
         }
     }
 
@@ -434,7 +437,20 @@ impl ModelRunner for Inkling2Rank {
         } else {
             self.ngram_drafter
                 .as_ref()
-                .map_or(0, NgramLookupDrafter::max_batch)
+                .map_or(0, NgramLookupDrafter::engine_max_batch)
+        }
+    }
+
+    fn prompt_lookup(&self) -> Option<LookupCaps> {
+        if self.dspark.is_some() {
+            return Some(LookupCaps::overrides());
+        }
+        self.ngram_drafter.as_ref()?.prompt_lookup()
+    }
+
+    fn set_mtp_capture_width(&mut self, k: usize) {
+        if let Some(drafter) = self.ngram_drafter.as_mut() {
+            drafter.set_capture_k(k);
         }
     }
 
@@ -471,7 +487,7 @@ impl ModelRunner for Inkling2Rank {
         if self.dspark.is_some() || !self.sconv_states.is_empty() {
             return Ok(());
         }
-        let k1 = self.mtp_steps() + 1;
+        let k1 = self.verify_capture_k1();
         let _ = self.step_io.prepare_verify_graph_capture(
             bucket_size,
             k1,
@@ -499,7 +515,7 @@ impl ModelRunner for Inkling2Rank {
                 stream,
             );
         }
-        let k1 = self.mtp_steps() + 1;
+        let k1 = self.verify_capture_k1();
         self.forward_backbone_tokens(
             sess,
             comm,

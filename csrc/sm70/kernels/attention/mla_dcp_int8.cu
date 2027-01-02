@@ -23,7 +23,7 @@ __global__ __launch_bounds__(128, 4) void mla_ring_prep_fp16_kernel(
     const int32_t* __restrict__ state_slots,
     const int32_t* __restrict__ positions, int32_t num_tokens,
     int32_t num_q_heads, int32_t win_ring_len, int32_t max_position,
-    float norm_eps, int32_t direct_ring_write) {
+    float norm_eps, int32_t direct_ring_write, int32_t rope_row_per_token) {
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   if (tok >= num_tokens) return;
   const int32_t y_blk = static_cast<int32_t>(blockIdx.y);
@@ -35,6 +35,7 @@ __global__ __launch_bounds__(128, 4) void mla_ring_prep_fp16_kernel(
   int32_t rp = pos;
   if (rp < 0) rp = 0;
   if (rp >= max_position) rp = max_position - 1;
+  if (rope_row_per_token != 0) rp = tok;
   const float* cs = cos_sin_cache + static_cast<int64_t>(rp) * 64;
 
   if (y_blk > 0) {
@@ -1033,7 +1034,8 @@ OnecatStatus onecat_attn_mla_ring_prep_fp16(const OnecatMlaRingPrepDesc* desc,
       static_cast<const __half*>(desc->kv_norm_w_fp16), static_cast<__half*>(desc->kv_normed_out_fp16),
       static_cast<__half*>(desc->win_ring_fp16), desc->cos_sin_cache, desc->token_to_seq,
       desc->state_slots, desc->positions, desc->num_tokens, desc->num_q_heads,
-      desc->win_ring_len, desc->max_position, desc->norm_eps, desc->direct_ring_write);
+      desc->win_ring_len, desc->max_position, desc->norm_eps, desc->direct_ring_write,
+      desc->rope_row_per_token);
   return onecat::detail::check_cuda(cudaGetLastError(), "onecat_attn_mla_ring_prep_fp16");
 }
 

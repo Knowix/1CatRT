@@ -15,7 +15,7 @@ use crate::LinearWeight;
 
 use super::DeepseekV41Rank;
 use super::dense_gemv::{GemvLane, GemvXCall};
-use super::types::{DSV41_RMS_EPS, is_qpn8_direct, linear_forward_fast};
+use super::types::{DSV41_RMS_EPS, linear_forward_fast};
 
 impl DeepseekV41Rank {
     /// Runs `wq_a -> q_norm -> wq_b` and `wkv` for both target MLA and DSpark5 layers.
@@ -111,9 +111,9 @@ impl DeepseekV41Rank {
         };
 
         let parallel_kv = !fused_q_kv
-            && is_qpn8_direct(wkv, num_tokens)
-            && is_qpn8_direct(wq_a, num_tokens)
-            && is_qpn8_direct(wq_b, num_tokens);
+            && self.qpn8_direct(wkv, num_tokens)
+            && self.qpn8_direct(wq_a, num_tokens)
+            && self.qpn8_direct(wq_b, num_tokens);
 
         if parallel_kv {
             ops_mem::event_record(&self.ev_shared_start, stream)?;
@@ -411,7 +411,7 @@ impl DeepseekV41Rank {
             return ops_linear::gemm_fp8_grouped2_sm70(sess, &desc, stream);
         }
 
-        let parallel_groups = self.local_o_groups == 2 && is_qpn8_direct(wo_a, num_tokens);
+        let parallel_groups = self.local_o_groups == 2 && self.qpn8_direct(wo_a, num_tokens);
 
         if num_tokens > 1
             && self.local_o_groups == 2

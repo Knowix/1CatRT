@@ -221,6 +221,7 @@ impl ContinuousScheduler {
     /// sample there instead of measuring just the verifier or synchronizing the stream.
     pub(crate) fn start_sync_sample(&mut self, scheduled: &ScheduledMtpRound, started: Instant) {
         if !self.dynamic_spec_enabled()
+            || !scheduled.lookup_lens.is_empty()
             || !scheduled.token_masks.is_empty()
             || !scheduled.hicache_prefetch_ops.is_empty()
             || !scheduled.hicache_evict_ops.is_empty()

@@ -167,6 +167,11 @@ pub struct SpecGraphState {
 }
 
 impl SpecGraphState {
+    /// The last round did not replay this state's graphs.
+    pub(super) fn forget_round(&mut self) {
+        self.last_graph_round = None;
+    }
+
     pub fn summary(&self) -> String {
         format!(
             "graph_rounds={} eager_rounds={} eager_over_cap={}",
@@ -216,6 +221,7 @@ impl DeepseekV41Rank {
     }
 
     pub(super) fn spec_graph_set_width(&mut self, k: usize) {
+        self.host_set_capture_k(k);
         if let Some(g) = self.spec_graphs_mut() {
             g.capture_k = k;
         }
@@ -223,11 +229,13 @@ impl DeepseekV41Rank {
 
     /// Every capture-only switch off: verify c2 save, aux capture, decode ctx commit.
     pub(super) fn spec_graph_clear_flags(&mut self) {
-        let Some(g) = self.spec_graphs_mut() else {
+        if let Some(g) = self.spec_graphs_mut() {
+            g.verify_dims = None;
+            g.decode_ctx_rows = None;
+        } else if !self.host_captures() {
             return;
-        };
-        g.verify_dims = None;
-        g.decode_ctx_rows = None;
+        }
+        self.host_clear_capture();
         self.end_verify_capture();
     }
 
@@ -279,6 +287,9 @@ impl DeepseekV41Rank {
         bucket: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        if self.host_captures() {
+            return self.host_prepare_verify(sess, bucket, stream);
+        }
         self.spec_graph_clear_flags();
         let (_, k1) = self.spec_graph_tier(bucket)?;
         let full = self.graph_max_kv_len;
@@ -302,6 +313,7 @@ impl DeepseekV41Rank {
         let dims = self
             .spec_graphs()
             .and_then(|g| g.verify_dims)
+            .or_else(|| self.host_verify_dims())
             .ok_or_else(|| anyhow!("DSV41 spec verify forward without a prepared capture"))?;
         let n = self.layers.len();
         self.forward_prepared_layer_range(sess, comm, dims, None, 0, n, true, true, None, stream)?;
@@ -339,6 +351,13 @@ impl DeepseekV41Rank {
         bucket: Option<usize>,
         stream: OnecatStream,
     ) -> Result<Option<(Vec<i32>, Vec<i32>)>> {
+        // CP-81 F-2: a cut round of 2+ chats that got no sync (all its chats finished) must not leave its row
+        // stride behind for a later eager round.
+        self.spec_mut()?.cut_w1 = None;
+        if !round.host_drafts.is_empty() {
+            let out = self.host_round(sess, comm, graph_cache, round, stream)?;
+            return Ok(Some(out));
+        }
         if self.spec_graphs().is_none() {
             return Ok(None);
         }
@@ -525,10 +544,10 @@ impl DeepseekV41Rank {
         bucket: usize,
         stream: OnecatStream,
     ) -> Result<()> {
+        self.spec_graph_clear_flags();
         if self.spec_graphs().is_none() {
             return Ok(());
         }
-        self.spec_graph_clear_flags();
         if !self.spec_graph_decode_commits(bucket) {
             // W27 `SPEC_SOLO=lean`: this bucket's graph is the plain graph of a load without drafting.
             self.dspark_clear_aux_capture();

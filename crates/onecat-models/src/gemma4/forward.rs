@@ -20,9 +20,10 @@ use onecat_ops::{
 use onecat_vision::gemma4_vit::prepare_gemma4_image_patches;
 
 use crate::blocks::{
-    ForwardOutcome, LayerCancelPacer, StepCancelContext, finish_ngram_verify_lm_head,
+    ForwardOutcome, LayerCancelPacer, NgramLookupDrafter, StepCancelContext,
+    finish_ngram_verify_lm_head,
 };
-use crate::{MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput};
+use crate::{ModelRunner as _, MtpRoundInput, MtpSyncInput};
 
 use super::Gemma4Rank;
 use super::types::{Gemma4PleGlobalWeights, build_clamped_ple_verify_tokens};
@@ -415,18 +416,11 @@ impl Gemma4Rank {
         }
 
         let drafts = drafter.draft_batch(round);
-        let use_graph = k == drafter.steps()
-            && bucket_size.is_some_and(|b| {
-                b >= actual_b
-                    && b <= drafter.max_batch()
-                    && round.max_kv_len <= self.graph_max_kv_len
-                    && graph_cache.has(MTP_VERIFY_GRAPH_BASE + b as u64)
-            });
-        let eff_b = if use_graph {
-            bucket_size.unwrap_or(actual_b)
-        } else {
-            actual_b
-        };
+        let graph = drafter.verify_graph(round, bucket_size, self.graph_max_kv_len, |key| {
+            graph_cache.has(key)
+        });
+        let use_graph = graph.is_some();
+        let eff_b = graph.map_or(actual_b, |(bucket, _)| bucket);
         self.pending_vision.clear();
         self.upload_clamped_ple_verify_tokens(round, &drafts, eff_b, stream)?;
         let (dst_stride, eff_max_kv_len) = self.step_io.upload_mtp_verify_round(
@@ -441,8 +435,8 @@ impl Gemma4Rank {
             stream,
         )?;
 
-        if use_graph {
-            graph_cache.launch(MTP_VERIFY_GRAPH_BASE + eff_b as u64, stream)?;
+        if let Some((_, key)) = graph {
+            graph_cache.launch(key, stream)?;
         } else {
             self.forward_backbone_tokens(
                 sess,
@@ -471,6 +465,13 @@ impl Gemma4Rank {
             self.apply_local_logit_softcap_gpu((actual_b * k1) as i32, stream)?;
         }
         Ok(out)
+    }
+
+    /// Verify rows per chat of the graph being captured.
+    pub(super) fn verify_capture_k1(&self) -> usize {
+        self.ngram_drafter
+            .as_ref()
+            .map_or(self.mtp_steps() + 1, NgramLookupDrafter::capture_k1)
     }
 
     pub(super) fn execute_ngram_sync_impl(&mut self, sync: &MtpSyncInput) -> Result<()> {

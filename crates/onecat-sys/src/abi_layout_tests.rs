@@ -10101,6 +10101,11 @@ const EXPECTED_LAYOUT: &[(&str, Option<&str>, usize)] = &[
         offset_of!(ffi::OnecatMlaRingPrepDesc, direct_ring_write),
     ),
     (
+        "OnecatMlaRingPrepDesc",
+        Some("rope_row_per_token"),
+        offset_of!(ffi::OnecatMlaRingPrepDesc, rope_row_per_token),
+    ),
+    (
         "OnecatMlaRingCommitDesc",
         None,
         size_of::<ffi::OnecatMlaRingCommitDesc>(),

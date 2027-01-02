@@ -386,7 +386,9 @@ impl Inkling2Rank {
             }
         }
 
-        let drafts = self.sample_dspark_draft_tokens(sess, comm, round, actual_b, k, k1, stream)?;
+        let mut drafts =
+            self.sample_dspark_draft_tokens(sess, comm, round, actual_b, k, k1, stream)?;
+        crate::prompt_lookup::splice_host_rows(round, &mut drafts);
 
         let (dst_stride, eff_max_kv_len) = self.step_io.upload_mtp_verify_round(
             round,

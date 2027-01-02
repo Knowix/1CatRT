@@ -1192,6 +1192,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
   group->all_p2p = all_p2p;
   group->host_mapped = host_mapped;
   if (const OnecatStatus fs = onecat::comm::flat_once_init(*group); fs != ONECAT_OK) return fs;
+  if (const OnecatStatus hs = onecat::comm::host_reduce_init(*group); hs != ONECAT_OK) return hs;
 
   // Allocate per-rank staging buffers, sentinel-push buffers, device barrier
   // flags (kMaxBarrierBlocks * kMaxP2PRanks per slot for parallel push-flag
@@ -1390,7 +1391,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         onecat::comm::preload_comm_prefill_bulk_module();
       }
       if (group->hier.mode != onecat::comm::HierTp4Mode::OFF) {
-        onecat::comm::preload_comm_hier_module();
+        onecat::comm::preload_comm_hier_module(group->hier.f32pack.pack);
+        if (group->hier.bare) onecat::comm::preload_comm_hier_bare_module();
       }
       (void)cudaGetLastError();
     }

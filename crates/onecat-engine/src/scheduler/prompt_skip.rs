@@ -201,6 +201,7 @@ impl ContinuousScheduler {
             cut: cut.unwrap_or(0),
             state_gap,
             prompt_rows: true, // only `build_prefill_step` asks for this hint
+            beside_chats: self.running.iter().any(|s| !s.is_prefilling()),
         }
     }
 

@@ -11,9 +11,11 @@ pub mod llama_qwen;
 mod local_copy_graphs;
 mod long_graph;
 pub mod mistral5;
+mod prompt_lookup;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 mod spec_graph_keys;
+mod spec_round;
 mod spec_solo;
 
 use std::ffi::c_void;
@@ -43,11 +45,15 @@ pub use long_graph::{
     long_verify_graph_key, mid_graph_key, mid_tier_of, prepare_keyed_capture,
 };
 pub use mistral5::Mistral5Rank;
+pub use prompt_lookup::{
+    LOOKUP_MAX_CHATS, LookupCaps, host_draft_rows, lookup_bucket, lookup_graph_key, lookup_tiers,
+};
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 pub use spec_graph_keys::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, spec_graph_key,
 };
+pub use spec_round::{MtpRoundInput, MtpSyncInput};
 pub use spec_solo::SpecSolo;
 
 /// One uncached multimodal image or video clip overlapping the current prefill step chunk.
@@ -81,6 +87,9 @@ pub struct PromptSkipHint {
     /// Every row of this step is a prompt row (no decode, verify or jump-forward row). Set only by the single-stage prefill
     /// scheduler; DeepSeek-V4.1 sums the MoE outputs of such a step on the FP16 wire when `ONECAT_DSV41_MOE_AR16=1`.
     pub prompt_rows: bool,
+    /// A chat is writing (it waits for this step). Changes how the step runs, never its output; DeepSeek-V4.1 then runs it
+    /// unsplit with `ONECAT_PREFILL_MICROBATCH=idle`.
+    pub beside_chats: bool,
 }
 
 /// Host-side descriptor for a single forward step (prefill, chunked prefill, or decode).
@@ -140,50 +149,6 @@ impl StepInput {
             max_blocks_per_seq: self.max_blocks_per_seq,
         }
     }
-}
-
-/// Host-side descriptor for one MTP k-step speculative draft + target verify round.
-#[derive(Debug, Clone)]
-pub struct MtpRoundInput {
-    pub num_seqs: i32,
-    pub mtp_steps: i32,
-    /// Last already-accepted token per sequence (`[num_seqs]`, target verify token 0).
-    pub last_accepted_tokens: Vec<i32>,
-    /// Logical KV length BEFORE this verify round (`[num_seqs]`, verify positions are `L..=L+K`).
-    pub base_kv_lens: Vec<i32>,
-    /// Row-major `[num_seqs, K + 1]` physical KV slots for logical positions `L..=L+K`.
-    pub verify_slot_mapping: Vec<i32>,
-    /// Row-major `[num_seqs, max_blocks_per_seq]`.
-    pub block_table: Vec<i32>,
-    pub max_blocks_per_seq: i32,
-    pub max_kv_len: i32,
-    /// Committed input GDN state slot per sequence (`[num_seqs]`).
-    pub state_slots: Vec<i32>,
-    /// Row-major `[num_seqs, K + 1]` candidate output GDN state slots per verify token.
-    pub out_state_slots: Vec<i32>,
-    /// Stable per-sequence MTP hidden/draft0 slot index (`[num_seqs]`).
-    pub mtp_seq_slots: Vec<i32>,
-    /// When `true`, materialize exact `[num_seqs * (K + 1), local_vocab]` FP16 target verify
-    /// logits into `runner.logits_ptr()` instead of running greedy-only quantized LM-head argmax.
-    pub materialize_logits: bool,
-    /// Optional per-sequence 1D M-RoPE position delta (`rope_pos = base_kv_len + delta + offset`)
-    /// for multimodal speculative draft & verify rounds. Empty when all deltas are 0.
-    pub rope_pos_deltas: Vec<i32>,
-}
-
-/// Host-side descriptor for post-verify MTP KV & hidden-state sync.
-#[derive(Debug, Clone)]
-pub struct MtpSyncInput {
-    pub num_seqs: i32,
-    pub mtp_steps: i32,
-    /// Row-major `[num_seqs, K + 1]` shifted target tokens (`[v_0..=v_j, 0..]`).
-    pub sync_tokens: Vec<i32>,
-    /// Index `j in 0..=K` of the last accepted token per sequence (`[num_seqs]`).
-    pub accept_indices: Vec<i32>,
-    /// Stable per-sequence MTP slot index (`[num_seqs]`; `< 0` skips saving finished seqs).
-    pub mtp_seq_slots: Vec<i32>,
-    /// Active bucket size used during the immediately preceding Target Verify.
-    pub bucket_size: Option<usize>,
 }
 
 /// Host-side descriptor for one Same-GPU Mini-PD Prefill Lane chunk executed concurrently
@@ -417,6 +382,12 @@ pub trait ModelRunner: Send {
     /// W27 solo drafting: `Some` when this runner drafts for one writing chat at a time and its plain steps
     /// keep the drafter context (see [`SpecSolo`]). Every other runner: `None`, nothing changes.
     fn spec_solo(&self) -> Option<SpecSolo> {
+        None
+    }
+
+    /// #87: how this runner verifies drafts copied from a chat's own text (`ONECAT_PROMPT_LOOKUP`, off by default);
+    /// `None` = it cannot, or the switch is off.
+    fn prompt_lookup(&self) -> Option<LookupCaps> {
         None
     }
 

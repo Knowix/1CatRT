@@ -7,12 +7,14 @@
 //          (HOST_L2) or by direct cross-switch P2P push (P2P_L2).
 // Level 3: in-pair forward of the final values.
 // Every hop is a pure push of self-tagged 8-byte words (3 x FP16 + 16-bit tag,
-// or 1 x FP32 + 32-bit tag); receivers spin with plain volatile 8-byte loads.
+// 1 x FP32 + 32-bit tag, or with ONECAT_HIER_TP4_F32PACK=1 3 x FP32 in 2 words with
+// a 16-bit tag each); receivers spin with plain volatile 8-byte loads.
 // See nvlink_hier_tp4.cu for the protocol and the flat fallback rules.
 #pragma once
 
 #include "comm/comm_internal.hpp"
 #include "comm/nvlink_hier_chunk.cuh"
+#include "comm/nvlink_hier_f32pack.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -32,6 +34,7 @@ inline constexpr size_t kHierMaxElems =
 // address beyond that (up to kHierMaxElems) were never soak-tested, so larger
 // calls return UNSUPPORTED and go flat.
 inline constexpr size_t kHierMaxBytes = 40960;
+static_assert(kHierMaxBytes == kHierPlainArBytes);
 // Words per parity slot (<= 3 words per unit).
 inline constexpr size_t kHierSlotWords = static_cast<size_t>(kHierCapUnits) * 3u;
 // FP16 and FP32 calls never share inbox words or call counters: each word
@@ -59,6 +62,8 @@ struct HierTp4Args {
   uint32_t* abort_flag;  // pinned host word shared by the 4 ranks (sticky)
   int32_t count;
   int32_t own_bit;     // position & 1
+  int32_t pos;         // position 0..3
+  const void* add;     // FP16 addend of the fused shared + routed add, else unused
 };
 
 struct HierTp4State {
@@ -67,6 +72,13 @@ struct HierTp4State {
   // ONECAT_HIER_MULTIROW=on: calls above kHierMaxBytes up to kHierArMultiRowMaxBytes
   // run as <= 4 back-to-back in-cap calls (nvlink_hier_chunk.cuh).
   bool multirow = false;
+  // ONECAT_HIER_TP4_F32PACK=1: FP32 calls use the packed wire (nvlink_hier_f32pack.cuh)
+  // in the class-1 inboxes; the plain FP32 kernel then never runs on this group, so the
+  // two word layouts never share an inbox and no extra memory is needed.
+  HierF32PackSwitch f32pack;
+  // ONECAT_HIER_TP4_BARE=1 (needs P2P_L2 and exact): all calls use the tag-free wire
+  // (nvlink_hier_bare.cuh) in the same inboxes; the tagged kernels then never run.
+  bool bare = false;
   int32_t pos[kMaxP2PRanks] = {};  // rank -> position (pos^1 partner, pos^2 cross)
   int32_t dev[4] = {};
   uint64_t* l1[4] = {};
@@ -117,6 +129,20 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
                                  void* recv_buf, size_t count,
                                  OnecatDtype dtype, OnecatStream stream);
 
-void preload_comm_hier_module();
+// Launches of word class `cls` (0 = FP16, 1 = FP32) block 0 of this rank has run since
+// the group was made; -1 when the path is off. Synchronous device read: harness only.
+long long hier_tp4_block0_calls(OnecatComm comm, int cls);
+// Wire state of the group: bit 0 = packed FP32, bit 1 = its fused add, bit 2 = tag-free wire.
+// Harness only.
+int hier_tp4_f32pack_state(OnecatComm comm);
+
+void preload_comm_hier_module(bool f32pack);
+
+// Tag-free wire (nvlink_hier_bare.cu). Setup marks every inbox slot empty; launch runs one
+// in-cap call with this rank's class arguments.
+bool hier_bare_setup(HierTp4State& h);
+OnecatStatus hier_bare_launch(const HierTp4Args& h, const void* send_buf, void* recv_buf,
+                              size_t count, bool f32, const void* addend, OnecatStream stream);
+void preload_comm_hier_bare_module();
 
 }  // namespace onecat::comm

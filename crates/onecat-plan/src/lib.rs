@@ -13,6 +13,7 @@ pub mod lane;
 pub mod mistral5_config;
 pub mod model_config;
 pub mod plan;
+pub mod prompt_lookup;
 mod qwen4_budget;
 pub mod scheduler_config;
 mod vram_budget;
@@ -33,6 +34,7 @@ pub use model_config::{LayerKind, ModelConfig, ModelFamily, QuantScheme};
 pub use plan::{
     ContextCapacityBounds, DEFAULT_GRAPH_BUCKETS, KernelSelection, SM70ExecutionPlan, VramBudget,
 };
+pub use prompt_lookup::PromptLookupConfig;
 pub use scheduler_config::{
     DEFAULT_PREFIX_STATE_VRAM_RATIO, DEFAULT_SCHEDULE_CONSERVATIVENESS, HybridCheckpointLevelKind,
     MAX_PREFIX_STATE_VRAM_RATIO, MAX_SCHEDULE_CONSERVATIVENESS, MIN_PREFIX_STATE_VRAM_RATIO,
