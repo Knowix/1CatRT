@@ -53,8 +53,9 @@
 // env ONECAT_HIER_TP4_F32PACK=1: passed through (packed FP32 wire). The route line shows the
 //   state the library reports and counts the launches of each word class (block-0 counters)
 //   against the launch plan, so a run with the switch silently off cannot pass.
-// env M4_AB_OFF=1 (needs CHECK 1, INPLACE 0, F32PACK on): a second comm group is made with
-//   F32PACK unset; every call runs again on it from the same input and the two outputs are
+// env ONECAT_HIER_TP4_BARE=1: passed through (tag-free wire, replaces both tagged wires).
+// env M4_AB_OFF=1 (needs CHECK 1, INPLACE 0, F32PACK or BARE on): a second comm group is made with
+//   both unset; every call runs again on it from the same input and the two outputs are
 //   compared bit for bit ("vs-off mismatch").
 // env M4_AR_CEILING=N (N <= 327,680): bench-only multi-row ceiling. FP32 calls above the
 //   library's 163,840 B and up to N are cut here with the library's chunk rule and issued as
@@ -68,6 +69,7 @@
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 #include "runtime/internal.hpp"
+#include "comm/nvlink_hier_bare.cuh"
 #include "comm/nvlink_hier_f32pack.cuh"
 #include "onecat/ops_norm_quant.h"
 
@@ -273,8 +275,10 @@ int main(int argc, char** argv) {
   const bool multirow =
       onecat::comm::hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW")) == 1;
   const bool adds = dt == "add" || dt == "mixadd";
+  const bool bare = onecat::comm::hier_multirow_parse(std::getenv("ONECAT_HIER_TP4_BARE")) == 1;
   const bool pack =
       onecat::comm::hier_f32pack_parse(std::getenv("ONECAT_HIER_TP4_F32PACK"), nullptr).pack;
+  const bool wire = pack || bare;  // a wire other than the plain tagged one
   const bool ab_off = std::getenv("M4_AB_OFF") && std::atoi(std::getenv("M4_AB_OFF")) == 1;
   const long ceiling = std::getenv("M4_AR_CEILING") ? std::atol(std::getenv("M4_AR_CEILING")) : 0;
   const long lib_max = (long)onecat::comm::kHierArMultiRowMaxBytes;
@@ -292,6 +296,7 @@ int main(int argc, char** argv) {
   auto launches = [&](long b, bool f32_call) -> long {
     if (!hier_bytes(b)) return 0;
     if (b > lib_max) return bench_cut(b, pack, nullptr);
+    if (bare) return onecat::comm::hier_bare_plan((size_t)b, f32_call, nullptr);
     return onecat::comm::hier_ar_plan((size_t)b, f32_call && pack, nullptr);
   };
   if (plan_ok) {
@@ -336,8 +341,8 @@ int main(int argc, char** argv) {
   if (!plan_ok || iters <= 0 || neg < 0 || neg > 3 ||
       (base != "flat" && base != "auto" && base != "host" && base != "p2p" && !is_null) ||
       (neg == 2 && (is_null || base == "flat" || adds)) || (neg == 3 && !ab_off) ||
-      ceiling < 0 || ceiling > 327680 || (ceiling > 0 && dt != "f32") ||
-      (ab_off && (!check || inplace || !pack || is_null || base == "flat" || neg == 2))) {
+      ceiling < 0 || ceiling > 327680 || (ceiling > 0 && (dt != "f32" || bare)) ||
+      (ab_off && (!check || inplace || !wire || is_null || base == "flat" || neg == 2))) {
     std::fprintf(stderr, "bad args\n");
     return 2;
   }
@@ -370,10 +375,11 @@ int main(int argc, char** argv) {
   const bool want_hier = !(base == "flat" || is_null);
   OnecatComm comm_off[W] = {};
   if (ab_off) {  // same sessions, packed wire unset: the plain path
-    const std::string v = std::getenv("ONECAT_HIER_TP4_F32PACK");
     unsetenv("ONECAT_HIER_TP4_F32PACK");
+    unsetenv("ONECAT_HIER_TP4_BARE");
     OK(onecat_comm_create_local_p2p(sess, W, comm_off));
-    setenv("ONECAT_HIER_TP4_F32PACK", v.c_str(), 1);
+    if (pack) setenv("ONECAT_HIER_TP4_F32PACK", "1", 1);
+    if (bare) setenv("ONECAT_HIER_TP4_BARE", "1", 1);
   }
   for (int r = 0; r < W; ++r) {
     const int ps = onecat::comm::hier_tp4_f32pack_state(comm[r]);
@@ -385,7 +391,8 @@ int main(int argc, char** argv) {
       po = onecat::comm::hier_tp4_f32pack_state(comm_off[r]);
       if (m2 != hmode[r] || e2 != hexact[r] || p2 != hpos[r]) po = -1;
     }
-    if ((ps & 1) != (want_hier && pack) || (adds && want_hier && pack && !(ps & 2)) || po != 0) {
+    if ((ps & 1) != (want_hier && pack) || ((ps & 4) != 0) != (want_hier && bare) ||
+        (adds && want_hier && pack && !(ps & 2)) || po != 0) {
       std::printf("packed-wire state %d on rank %d (want %d), A/B group %d\n", ps, r,
                   want_hier && pack, po);
       return 4;
@@ -450,7 +457,8 @@ int main(int argc, char** argv) {
   {
     long f16c = 0, f32c = 0, e16 = 0, e32 = 0;
     for (int k = 0; k < K; ++k) (pf32[k] ? f32c : f16c)++, (pf32[k] ? e32 : e16) += pn[k];
-    std::printf("# multirow=%d f32pack=%d ab_off=%d ceiling=%ld\n", multirow, pack, ab_off, ceiling);
+    std::printf("# multirow=%d f32pack=%d bare=%d ab_off=%d ceiling=%ld\n", multirow, pack, bare,
+                ab_off, ceiling);
     std::printf("# mode=%s hier_mode=%d exact=%d pairs=(%d,%d)+(%d,%d) dtype=%s n=%d K=%d inplace=%d"
                 " | plan per graph: %ld FP16 calls (%ld elems), %ld FP32 calls (%ld elems), max %d B\n",
                 mode.c_str(), hmode[0], hexact[0], q.a0, q.a1, q.b0, q.b1, dt.c_str(), n, K,
@@ -578,7 +586,7 @@ int main(int argc, char** argv) {
       const int kn = pn[k], kf = pf32[k], gb = (kn + 255) / 256;
       if (check) gen_k<<<gb, 256, 0, x.st>>>(x.in, kn, kf, r, x.ctr, k, neg, x.hash);
       if (check && adds) gen_add_k<<<gb, 256, 0, x.st>>>(x.add, kn, r, x.ctr, k);
-      if (!is_null) reduce(comm[r], want_hier && pack, x.out, kn, kf);
+      if (!is_null) reduce(comm[r], want_hier && wire, x.out, kn, kf);
       if (check) check_k<<<gb, 256, 0, x.st>>>(x.out, kn, kf, x.ctr, k, pq[k], x.bad, x.hash);
       else ts_k<<<1, 1, 0, x.st>>>(x.ts, x.ctr, k);
       if (ab_off) {
@@ -731,9 +739,9 @@ int main(int argc, char** argv) {
   if (!check)
     for (int c = 0; c < 2; ++c)
       if (!rep[c].empty())
-        std::printf("  dist %s f32pack=%d %s %ld B: replay-mean median [min-max] %s us | per-call median "
+        std::printf("  dist %s f32pack=%d bare=%d %s %ld B: replay-mean median [min-max] %s us | per-call median "
                     "[min-max] %s us | %zu replays x ranks\n",
-                    mode.c_str(), pack, c ? "f32" : "f16",
+                    mode.c_str(), pack, bare, c ? "f32" : "f16",
                     (long)pn[c == 1 && !pf32[0] ? 1 : 0] * (c ? 4 : 2), med_range(rep[c]).c_str(),
                     med_range(one[c]).c_str(), rep[c].size());
   // Route check: block-0 counters advance once per hierarchical launch of that class.

@@ -62,6 +62,7 @@ struct HierTp4Args {
   uint32_t* abort_flag;  // pinned host word shared by the 4 ranks (sticky)
   int32_t count;
   int32_t own_bit;     // position & 1
+  int32_t pos;         // position 0..3
   const void* add;     // FP16 addend of the fused shared + routed add, else unused
 };
 
@@ -75,6 +76,9 @@ struct HierTp4State {
   // in the class-1 inboxes; the plain FP32 kernel then never runs on this group, so the
   // two word layouts never share an inbox and no extra memory is needed.
   HierF32PackSwitch f32pack;
+  // ONECAT_HIER_TP4_BARE=1 (needs P2P_L2 and exact): all calls use the tag-free wire
+  // (nvlink_hier_bare.cuh) in the same inboxes; the tagged kernels then never run.
+  bool bare = false;
   int32_t pos[kMaxP2PRanks] = {};  // rank -> position (pos^1 partner, pos^2 cross)
   int32_t dev[4] = {};
   uint64_t* l1[4] = {};
@@ -128,9 +132,17 @@ OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf,
 // Launches of word class `cls` (0 = FP16, 1 = FP32) block 0 of this rank has run since
 // the group was made; -1 when the path is off. Synchronous device read: harness only.
 long long hier_tp4_block0_calls(OnecatComm comm, int cls);
-// Packed FP32 wire state of the group: bit 0 = wire, bit 1 = fused add. Harness only.
+// Wire state of the group: bit 0 = packed FP32, bit 1 = its fused add, bit 2 = tag-free wire.
+// Harness only.
 int hier_tp4_f32pack_state(OnecatComm comm);
 
 void preload_comm_hier_module(bool f32pack);
+
+// Tag-free wire (nvlink_hier_bare.cu). Setup marks every inbox slot empty; launch runs one
+// in-cap call with this rank's class arguments.
+bool hier_bare_setup(HierTp4State& h);
+OnecatStatus hier_bare_launch(const HierTp4Args& h, const void* send_buf, void* recv_buf,
+                              size_t count, bool f32, const void* addend, OnecatStream stream);
+void preload_comm_hier_bare_module();
 
 }  // namespace onecat::comm

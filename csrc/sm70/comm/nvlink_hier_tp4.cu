@@ -31,12 +31,15 @@
 // ONECAT_HIER_TP4_F32PACK=1 (off by default) sends 3 x FP32 as 2 words of 48 bits + a
 // 16-bit tag instead of 3 words (nvlink_hier_f32pack.cuh): same calls, same sum order,
 // same bits, 2/3 of the bytes on every link. It takes over the FP32 inboxes and counters.
+// ONECAT_HIER_TP4_BARE=1 (off by default) replaces these kernels by the tag-free wire of
+// nvlink_hier_bare.cuh: same calls, same sum order, fewer bytes on every link.
 // Spins are bounded (~2 s). On timeout the shared pinned abort word is raised
 // (sticky). A block that saw a failed wait, or found the abort word set at
 // kernel start, writes NaN to all of its outputs: no call ever returns stale
 // data. The host entry point returns ONECAT_ERR_ABORTED from then on and the
 // engine checks onecat_comm_hier_status once per step (onecat-ops hier_check).
 #include "comm/nvlink_comm_common.cuh"
+#include "comm/nvlink_hier_bare.cuh"
 
 #include <climits>
 #include <cstdio>
@@ -551,6 +554,7 @@ bool hier_build_args(HierTp4State& h, bool host_l2) {
     a.l3_peer = h.l3[partner];
     a.ctr = h.ctr[r];
     a.own_bit = h.pos[r] & 1;
+    a.pos = h.pos[r];
     void* dp = nullptr;
     if (host_l2) {
       if (!map_host(h.l2_host[r], &dp)) return false;
@@ -600,6 +604,7 @@ void HierTp4State::release() noexcept {
   mode = HierTp4Mode::OFF;
   multirow = false;
   f32pack = HierF32PackSwitch{};
+  bare = false;
 }
 
 void hier_tp4_setup(P2PGroup& g) {
@@ -728,6 +733,24 @@ void hier_tp4_setup(P2PGroup& g) {
                  "bytes per launch, fused FP16 add %s\n",
                  kHierF32PackArBytes, h.f32pack.add ? "on" : "off");
   }
+  const int32_t bare = hier_multirow_parse(std::getenv("ONECAT_HIER_TP4_BARE"));
+  if (bare == 1 && !host_l2 && h.exact) {
+    if (!hier_bare_setup(h)) {
+      (void)cudaGetLastError();
+      h.release();
+      say("tag-free wire setup failed");
+      return;
+    }
+    h.bare = true;
+    std::fprintf(stderr,
+                 "[1cat-comm] hierarchical TP4 AR tag-free wire on: <= %zu FP32 / %zu FP16 bytes per "
+                 "launch, fused FP16 add on (replaces the packed FP32 wire)\n",
+                 kHierBareF32Bytes, kHierBareF16Bytes);
+  } else if (bare != 0) {
+    std::fprintf(stderr, "[1cat-comm] hierarchical TP4 AR tag-free wire off (%s)\n",
+                 bare < 0 ? "unknown ONECAT_HIER_TP4_BARE value"
+                          : "needs cross-switch P2P and exact FP16 sums");
+  }
 }
 
 bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept {
@@ -773,6 +796,10 @@ OnecatStatus hier_ar_launch(OnecatComm comm, const HierTp4State& h, const void* 
                             void* recv_buf, size_t count, OnecatDtype dtype,
                             OnecatStream stream, const void* addend) {
   const int cls = (dtype == ONECAT_DTYPE_FP32) ? 1 : 0;
+  if (h.bare) {
+    return hier_bare_launch(h.args[comm->rank][cls], send_buf, recv_buf, count, cls == 1, addend,
+                            stream);
+  }
   HierTp4Args a = h.args[comm->rank][cls];
   a.in = send_buf;
   a.out = recv_buf;
@@ -796,7 +823,7 @@ OnecatStatus hier_ar_aborted() {
   return ONECAT_ERR_ABORTED;
 }
 
-// The all-reduce; `addend` != nullptr (FP32 on the packed wire only) = FP16 values the
+// The all-reduce; `addend` != nullptr (FP32 on the packed or tag-free wire only) = FP16 values the
 // kernel adds to send_buf first.
 OnecatStatus hier_ar_run(OnecatComm comm, const void* send_buf, void* recv_buf, size_t count,
                          OnecatDtype dtype, OnecatStream stream, const void* addend) {
@@ -821,7 +848,9 @@ OnecatStatus hier_ar_run(OnecatComm comm, const void* send_buf, void* recv_buf, 
   // From here on only OK or an error is returned (never UNSUPPORTED).
   const size_t total = count * esz;
   size_t chunk = 0;
-  const int32_t n = hier_ar_plan(total, dtype == ONECAT_DTYPE_FP32 && h.f32pack.pack, &chunk);
+  const bool f32 = dtype == ONECAT_DTYPE_FP32;
+  const int32_t n = h.bare ? hier_bare_plan(total, f32, &chunk)
+                           : hier_ar_plan(total, f32 && h.f32pack.pack, &chunk);
   const auto* in = static_cast<const uint8_t*>(send_buf);
   auto* out = static_cast<uint8_t*>(recv_buf);
   const auto* add = static_cast<const uint8_t*>(addend);
@@ -864,7 +893,7 @@ long long hier_tp4_block0_calls(OnecatComm comm, int cls) {
 int hier_tp4_f32pack_state(OnecatComm comm) {
   if (!comm || !comm->p2p_group || comm->p2p_group->hier.mode == HierTp4Mode::OFF) return 0;
   const HierF32PackSwitch& s = comm->p2p_group->hier.f32pack;
-  return (s.pack ? 1 : 0) | (s.add ? 2 : 0);
+  return (s.pack ? 1 : 0) | (s.add ? 2 : 0) | (comm->p2p_group->hier.bare ? 4 : 0);
 }
 
 void preload_comm_hier_module(bool f32pack) {
@@ -909,7 +938,7 @@ extern "C" OnecatStatus onecat_comm_hier_all_reduce_add_fp32(
     return ONECAT_ERR_INVALID_ARG;
   }
   if (comm->backend != CommBackend::LOCAL_P2P || !comm->p2p_group ||
-      !comm->p2p_group->hier.f32pack.add) {
+      !(comm->p2p_group->hier.f32pack.add || comm->p2p_group->hier.bare)) {
     return ONECAT_ERR_UNSUPPORTED;
   }
   // The kernels write recv while later launches still read the addend.

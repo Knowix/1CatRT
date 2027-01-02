@@ -86,10 +86,11 @@ OnecatStatus onecat_comm_all_reduce(OnecatComm comm, const void* send_buf,
                                     OnecatDtype dtype, OnecatStream stream);
 
 // recv = sum over the ranks of (send_fp32 + add_fp16), in one call: the kernels of the
-// packed FP32 wire (ONECAT_HIER_TP4_F32PACK=1) add the FP16 values while they load their
-// input. Same bits as onecat_tensor_add_fp32_fp16 followed by onecat_comm_all_reduce.
+// packed FP32 wire (ONECAT_HIER_TP4_F32PACK=1) and of the tag-free wire
+// (ONECAT_HIER_TP4_BARE=1) add the FP16 values while they load their input. Same bits as
+// onecat_tensor_add_fp32_fp16 followed by onecat_comm_all_reduce.
 // `add_fp16` must not overlap `recv_fp32`. Returns ONECAT_ERR_UNSUPPORTED (no error text,
-// nothing launched) when the switch is off or the call does not fit the hierarchical path;
+// nothing launched) when both are off or the call does not fit the hierarchical path;
 // the caller then keeps the two separate calls.
 OnecatStatus onecat_comm_hier_all_reduce_add_fp32(OnecatComm comm, const float* send_fp32,
                                                   const void* add_fp16, float* recv_fp32,

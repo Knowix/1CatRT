@@ -1391,6 +1391,7 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       }
       if (group->hier.mode != onecat::comm::HierTp4Mode::OFF) {
         onecat::comm::preload_comm_hier_module(group->hier.f32pack.pack);
+        if (group->hier.bare) onecat::comm::preload_comm_hier_bare_module();
       }
       (void)cudaGetLastError();
     }
