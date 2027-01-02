@@ -102,6 +102,12 @@ typedef struct OnecatGemmFp8Desc {
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
                              OnecatStream stream);
 
+// The dense FP8 / NVFP4 / WNA16 GEMMs and the FP16 GEMMs with FP32 output pick their kernel and their split of K from
+// the number of rows, and both decide the order of the sums. A caller that runs a chunk of rows in slices sets the
+// chunk's row count here, so that every row gets the bits it has in one call over the whole chunk. Per calling thread;
+// 0 (default) = each call's own row count. `previous` (optional) receives the value before.
+OnecatStatus onecat_gemm_select_rows(int32_t rows, int32_t* previous);
+
 // Fused 2-group FP8-QPN8 GEMM for grouped low-rank projections (e.g., MLA wo_a):
 // input is [2, M, K] FP16, weights are contiguous [2, N/2, K] FP8-QPN8, and
 // output is [M, N] FP16 directly (group 0 -> cols [0..N/2), group 1 -> [N/2..N)).

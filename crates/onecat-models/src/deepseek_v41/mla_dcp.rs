@@ -19,6 +19,7 @@ use crate::blocks::require_comm;
 
 use super::DeepseekV41Rank;
 use super::dense_gemv::GemvLane;
+use super::rope_host::RopeRows;
 use super::types::{
     DSV41_CAND_SOURCE_LAYER, DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, DSV41_SLIDING_WINDOW,
     DSV41_WIN_RING_LEN, DeepseekV41Layer, MlaIndexerWeights, dsv41_cand_merge_sort_ascending,
@@ -57,11 +58,12 @@ impl DeepseekV41Rank {
                 stream,
             )?;
         }
+        let rope = self.compressed_rope_rows(num_tokens, 0);
         ops_mla::rope_apply_tail64_fp16(
             &OnecatRopeTailDesc {
                 x_inout: self.d_idx_q.as_mut_ptr(),
-                cos_sin_cache: self.compressed_rope_cache.ptr().as_typed_ptr::<f32>(),
-                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                cos_sin_cache: rope.table.as_typed_ptr::<f32>(),
+                positions: rope.positions_at(0).as_typed_ptr::<i32>(),
                 num_tokens,
                 num_heads: self.local_idx_heads,
                 head_dim: self.idx_dim,
@@ -519,7 +521,7 @@ impl DeepseekV41Rank {
         num_tokens: i32,
         max_blocks_per_seq: i32,
         direct_ring_write: bool,
-        rope_cache_ptr: DevicePtr,
+        rope: RopeRows,
         softmax_scale: f32,
         stream: OnecatStream,
     ) -> Result<()> {
@@ -594,8 +596,7 @@ impl DeepseekV41Rank {
                         DevicePtr::from_buf_offset(&self.d_q_full, row_start * q_row_bytes);
                     let t2s_chunk =
                         DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
-                    let pos_chunk =
-                        DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
+                    let pos_chunk = rope.positions_at(row_start);
                     let topk_chunk = DevicePtr::from_buf_offset(
                         &self.d_idx_topk,
                         row_start * (self.idx_topk as usize) * 4,
@@ -676,7 +677,7 @@ impl DeepseekV41Rank {
                             out_partials_fp16: recv_out_ro.as_ptr(),
                             lse_partials_fp32: recv_lse_ro.as_typed_ptr::<f32>(),
                             attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
-                            cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
+                            cos_sin_cache: rope.table.as_typed_ptr::<f32>(),
                             positions: pos_chunk.as_typed_ptr::<i32>(),
                             out_fp16: self.d_attn_out.as_mut_ptr(),
                             peer_stride_bytes: slot_bytes as i64,
@@ -719,7 +720,7 @@ impl DeepseekV41Rank {
             };
 
             let t2s_chunk = DevicePtr::from_buf_offset(&self.step_io.d_token_to_seq, row_start * 4);
-            let pos_chunk = DevicePtr::from_buf_offset(&self.step_io.d_positions, row_start * 4);
+            let pos_chunk = rope.positions_at(row_start);
             let topk_chunk = if has_comp {
                 DevicePtr::from_buf_offset(
                     &self.d_idx_topk,
@@ -791,7 +792,7 @@ impl DeepseekV41Rank {
                     out_partials_fp16: out_partials.as_ptr(),
                     lse_partials_fp32: lse_partials.as_typed_ptr::<f32>(),
                     attn_sink_fp32: layer.attn_sink.as_typed_ptr::<f32>(),
-                    cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
+                    cos_sin_cache: rope.table.as_typed_ptr::<f32>(),
                     positions: pos_chunk.as_typed_ptr::<i32>(),
                     out_fp16: self.d_attn_out.as_mut_ptr(),
                     peer_stride_bytes: combine_stride,

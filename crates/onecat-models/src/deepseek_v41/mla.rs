@@ -138,6 +138,7 @@ impl DeepseekV41Rank {
         // Indexer K projection uses unrotated `d_comp_latent` -> k_norm -> RoPE(pos - (ratio-1))
         // -> DCP-filtered per-64-group symmetric INT8 write.
         let pos_off = -(layer.ratio - 1);
+        let rope = self.compressed_rope_rows(num_tokens, pos_off);
         if let Some(idx) = &layer.indexer
             && let Some(wk) = &idx.wk
         {
@@ -169,8 +170,8 @@ impl DeepseekV41Rank {
             ops_mla::rope_apply_tail64_fp16(
                 &OnecatRopeTailDesc {
                     x_inout: self.d_idx_k.as_mut_ptr(),
-                    cos_sin_cache: self.compressed_rope_cache.ptr().as_typed_ptr::<f32>(),
-                    positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                    cos_sin_cache: rope.table.as_typed_ptr::<f32>(),
+                    positions: rope.positions_at(0).as_typed_ptr::<i32>(),
                     num_tokens,
                     num_heads: 1,
                     head_dim: self.idx_dim,
@@ -226,8 +227,8 @@ impl DeepseekV41Rank {
         ops_mla::rope_apply_tail64_fp16(
             &OnecatRopeTailDesc {
                 x_inout: self.d_comp_latent.as_mut_ptr(),
-                cos_sin_cache: self.compressed_rope_cache.ptr().as_typed_ptr::<f32>(),
-                positions: DevicePtr::from_buf(&self.step_io.d_positions).as_typed_ptr::<i32>(),
+                cos_sin_cache: rope.table.as_typed_ptr::<f32>(),
+                positions: rope.positions_at(0).as_typed_ptr::<i32>(),
                 num_tokens,
                 num_heads: 1,
                 head_dim: 512,
@@ -314,7 +315,7 @@ impl DeepseekV41Rank {
         direct_ring_write: bool,
         stream: OnecatStream,
     ) -> Result<bool> {
-        let rope_cache_ptr = self.layer_rope_cache(layer);
+        let rope = self.layer_rope_rows(layer, num_tokens);
         // ---- MLA Q & Window KV Projections (fused wq_a+wkv & wq_b+idx.wq_b on QPN8) ----
         let idx_q_precomputed = self.run_mla_qkv_proj(
             sess,
@@ -344,7 +345,7 @@ impl DeepseekV41Rank {
                 } else {
                     ptr::null_mut()
                 },
-                cos_sin_cache: rope_cache_ptr.as_typed_ptr::<f32>(),
+                cos_sin_cache: rope.table.as_typed_ptr::<f32>(),
                 token_to_seq: DevicePtr::from_buf(&self.step_io.d_token_to_seq)
                     .as_typed_ptr::<i32>(),
                 state_slots: DevicePtr::from_buf(&self.step_io.d_state_slots).as_typed_ptr::<i32>(),
@@ -356,6 +357,7 @@ impl DeepseekV41Rank {
                 max_position: self.max_rope_pos,
                 norm_eps: DSV41_RMS_EPS,
                 direct_ring_write: i32::from(direct_ring_write),
+                rope_row_per_token: i32::from(rope.per_token),
             },
             stream,
         )?;
@@ -435,7 +437,6 @@ impl DeepseekV41Rank {
     ) -> Result<()> {
         let ws_ptr = DeviceMutPtr::from_buf(&self.d_workspace);
         let ws_bytes = self.d_workspace.len();
-        let rope_cache_ptr = self.layer_rope_cache(layer);
         let direct_ring_write = max_q_len <= 16;
 
         let idx_q_precomputed =
@@ -476,7 +477,7 @@ impl DeepseekV41Rank {
                 layer,
                 num_tokens,
                 max_blocks_per_seq,
-                rope_cache_ptr,
+                self.layer_rope_cache(layer),
                 softmax_scale,
                 stream,
             )?;
@@ -488,7 +489,7 @@ impl DeepseekV41Rank {
                 num_tokens,
                 max_blocks_per_seq,
                 direct_ring_write,
-                rope_cache_ptr,
+                self.layer_rope_rows(layer, num_tokens),
                 softmax_scale,
                 stream,
             )?;

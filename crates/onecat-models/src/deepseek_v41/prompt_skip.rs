@@ -258,6 +258,11 @@ impl PromptSkip {
         prompt_skip_keep_rows().zip(self.state_gap)
     }
 
+    /// Whether layer `id` is the last one of a skipped chunk.
+    pub(super) fn is_cut(&self, id: usize) -> bool {
+        self.cut == id
+    }
+
     /// Active for this forward (a graph capture has decode/verify dims, so a stale flag never cuts it).
     pub(super) fn active(&self, dims: &GraphCaptureDims) -> bool {
         self.cut != 0 && dims.max_q_len >= PROMPT_SKIP_MIN_Q_LEN

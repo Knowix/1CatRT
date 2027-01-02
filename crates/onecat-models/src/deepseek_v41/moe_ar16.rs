@@ -201,14 +201,7 @@ impl DeepseekV41Rank {
         hidden_elems: usize,
         stream: OnecatStream,
     ) -> Result<()> {
-        let (sat_partials, sat_sums) = self.moe_ar16.counters();
-        ops_tensor::tensor_fp32_to_fp16_sat(
-            DevicePtr::from_buf(&self.d_block_out_fp32),
-            DeviceMutPtr::from_buf(&self.d_block_out_fp16),
-            hidden_elems,
-            sat_partials,
-            stream,
-        )?;
+        self.moe_sum_narrow(hidden_elems, stream)?;
         ops_comm::all_reduce(
             comm,
             DevicePtr::from_buf(&self.d_block_out_fp16),
@@ -217,11 +210,27 @@ impl DeepseekV41Rank {
             OnecatDtype::ONECAT_DTYPE_FP16,
             stream,
         )?;
+        self.moe_sum_widen(hidden_elems, stream)
+    }
+
+    /// R1: this rank's partial, FP32 -> FP16.
+    pub(super) fn moe_sum_narrow(&self, hidden_elems: usize, stream: OnecatStream) -> Result<()> {
+        ops_tensor::tensor_fp32_to_fp16_sat(
+            DevicePtr::from_buf(&self.d_block_out_fp32),
+            DeviceMutPtr::from_buf(&self.d_block_out_fp16),
+            hidden_elems,
+            self.moe_ar16.counters().0,
+            stream,
+        )
+    }
+
+    /// W: the sum, FP16 -> FP32.
+    pub(super) fn moe_sum_widen(&self, hidden_elems: usize, stream: OnecatStream) -> Result<()> {
         ops_tensor::tensor_fp16_to_fp32_sat(
             DevicePtr::from_buf(&self.d_block_out_fp16),
             DeviceMutPtr::from_buf(&self.d_block_out_fp32),
             hidden_elems,
-            sat_sums,
+            self.moe_ar16.counters().1,
             stream,
         )?;
         let rows = hidden_elems / (self.hidden_size.max(1) as usize);

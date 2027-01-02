@@ -28,6 +28,11 @@
 //                       the check run then compares every call with the order of the
 //                       path it must take and counts the elements where the two
 //                       orders differ (so a wrong route cannot pass silently)
+//           mixf32    : the mix size rule with FP32 calls only
+//           add       : FP32 calls of BYTES whose input is FP32 + an FP16 addend: the fused
+//                       call when ONECAT_HIER_TP4_F32PACK is on, else (and on the A/B group)
+//                       onecat_tensor_add_fp32_fp16 followed by the all-reduce
+//           mixadd    : the mixf32 sizes through the add calls
 //   ITERS   total all-reduces (rounded up to a multiple of K)
 //   CHECK   1 = fresh inputs every call, exact device check of every element of
 //               every call, per-call output hash compared across the 4 ranks,
@@ -38,11 +43,23 @@
 //           2 = timeout test: rank 3 skips one call; ranks 0-2 must return within
 //               5 s with the abort word set and only NaN outputs, and every later
 //               call on every rank must return ONECAT_ERR_ABORTED
+//           3 = control of the A/B compare (M4_AB_OFF=1): one bit of the other group's
+//               output is flipped every 64th call; the run must report vs-off mismatch > 0
 //   K       all-reduces per CUDA graph (default 100)   INPLACE  1 (default) / 0
 //   MAXSEC  stop after this many seconds of replay (0 = run all ITERS)
 // env ONECAT_HIER_MULTIROW=on: passed through to the library; calls of 40,962 ..
 //   163,840 B then take the hierarchical order (chunked) instead of the flat one, and
 //   the cap test's direct refusals use 163,842 / 163,844 B (above the multi-row ceiling).
+// env ONECAT_HIER_TP4_F32PACK=1: passed through (packed FP32 wire). The route line shows the
+//   state the library reports and counts the launches of each word class (block-0 counters)
+//   against the launch plan, so a run with the switch silently off cannot pass.
+// env ONECAT_HIER_TP4_BARE=1: passed through (tag-free wire, replaces both tagged wires).
+// env M4_AB_OFF=1 (needs CHECK 1, INPLACE 0, F32PACK or BARE on): a second comm group is made with
+//   both unset; every call runs again on it from the same input and the two outputs are
+//   compared bit for bit ("vs-off mismatch").
+// env M4_AR_CEILING=N (N <= 327,680): bench-only multi-row ceiling. FP32 calls above the
+//   library's 163,840 B and up to N are cut here with the library's chunk rule and issued as
+//   back-to-back in-cap calls. The per-launch size and the kernels stay the same.
 // env M4_BUSY_US=N: co-residency test. Next to every graph replay a 160 x 1024-thread
 //   kernel spins N us on a second stream of the same card (all SMs busy), so the
 //   all-reduce blocks must wait for SM slots; there must be no abort and no wrong data.
@@ -52,10 +69,14 @@
 #include "onecat/runtime.h"
 #include "onecat/types.h"
 #include "runtime/internal.hpp"
-#include "comm/nvlink_hier_chunk.cuh"
+#include "comm/nvlink_hier_bare.cuh"
+#include "comm/nvlink_hier_f32pack.cuh"
+#include "onecat/ops_norm_quant.h"
 
 namespace onecat::comm {  // internal lib1cat_sm70 symbols (comm/nvlink_hier_tp4.cuh)
 bool hier_tp4_call_fits(size_t count, OnecatDtype dtype) noexcept;
+long long hier_tp4_block0_calls(OnecatComm comm, int cls);
+int hier_tp4_f32pack_state(OnecatComm comm);
 OnecatStatus hier_tp4_all_reduce(OnecatComm comm, const void* send_buf, void* recv_buf,
                                  size_t count, OnecatDtype dtype, OnecatStream stream);
 }  // namespace onecat::comm
@@ -104,6 +125,7 @@ struct Ref {  // reduction order: (x[a0] + x[a1]) + (x[b0] + x[b1]) in FP32
   int fast;  // FP16-rounded pair partials
   int flat;  // 1CatRT flat one-shot: elements past the last full 16-byte vector are
              // summed ((x0 + x1) + x2) + x3 (scalar tail loop), the rest as above
+  int add;   // each rank's input is FP32 + FP16 addend
 };
 
 __host__ __device__ inline uint32_t mix32(uint32_t x) {
@@ -127,12 +149,16 @@ __host__ __device__ inline uint32_t f_bits(int f32, float f) {
 }
 __host__ __device__ inline uint32_t input_bits(int f32, int r, uint32_t i, uint32_t s, int neg) {
   uint32_t b = gen_bits(f32, r, i, s);
-  if (neg && r == 1 && i == 2u && (s & 63u) == 7u) b = f_bits(f32, bits_f(f32, b) + 1.0f);
+  if (neg == 1 && r == 1 && i == 2u && (s & 63u) == 7u) b = f_bits(f32, bits_f(f32, b) + 1.0f);
   return b;
+}
+__host__ __device__ inline uint32_t addend_bits(int r, uint32_t i, uint32_t s) {
+  return gen_bits(0, r, i ^ 0x5A5A5Au, s);
 }
 __host__ __device__ inline uint32_t ref_bits(int f32, uint32_t i, uint32_t s, Ref q, int n) {
   float x[4];
   for (int r = 0; r < 4; ++r) x[r] = bits_f(f32, gen_bits(f32, r, i, s));
+  if (q.add && f32) for (int r = 0; r < 4; ++r) x[r] = x[r] + bits_f(0, addend_bits(r, i, s));
   const int vw = f32 ? 4 : 8;
   if (q.flat && (int)i >= (n / vw) * vw) return f_bits(f32, ((x[0] + x[1]) + x[2]) + x[3]);
   float a = x[q.a0] + x[q.a1];
@@ -155,6 +181,18 @@ __global__ void gen_k(void* in, int n, int f32, int r, const unsigned* ctr, int 
   if (i >= n) return;
   const uint32_t b = input_bits(f32, r, (uint32_t)i, s, neg);
   if (f32) ((uint32_t*)in)[i] = b; else ((uint16_t*)in)[i] = (uint16_t)b;
+}
+__global__ void gen_add_k(void* add, int n, int r, const unsigned* ctr, int k) {
+  const uint32_t s = *ctr + (unsigned)k;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) ((uint16_t*)add)[i] = (uint16_t)addend_bits(r, (uint32_t)i, s);
+}
+__global__ void cmp_k(const void* a, void* b, int n, int f32, const unsigned* ctr, int k, int neg,
+                      u64* diff) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const uint32_t flip = (neg == 3 && i == n - 1 && ((*ctr + (unsigned)k) & 63u) == 7u) ? 1u : 0u;
+  if (load_bits(f32, a, i) != (load_bits(f32, b, i) ^ flip)) atomicAdd(diff, 1ull);
 }
 __global__ void check_k(const void* out, int n, int f32, const unsigned* ctr, int k, Ref q,
                         u64* bad, u64* hash) {
@@ -203,6 +241,15 @@ static std::vector<long> aer_cor() {
   return v;
 }
 
+// Median and range of a sample, as text.
+static std::string med_range(std::vector<double> v) {
+  if (v.empty()) return "n/a";
+  std::sort(v.begin(), v.end());
+  char b[96];
+  std::snprintf(b, sizeof b, "%.2f [%.2f-%.2f]", v[v.size() / 2], v.front(), v.back());
+  return b;
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
   if (argc < 7) {
@@ -227,18 +274,38 @@ int main(int argc, char** argv) {
   bool plan_ok = K > 0 && bytes > 0 && (bytes % 4 == 0 || dt == "rows");
   const bool multirow =
       onecat::comm::hier_multirow_parse(std::getenv("ONECAT_HIER_MULTIROW")) == 1;
+  const bool adds = dt == "add" || dt == "mixadd";
+  const bool bare = onecat::comm::hier_multirow_parse(std::getenv("ONECAT_HIER_TP4_BARE")) == 1;
+  const bool pack =
+      onecat::comm::hier_f32pack_parse(std::getenv("ONECAT_HIER_TP4_F32PACK"), nullptr).pack;
+  const bool wire = pack || bare;  // a wire other than the plain tagged one
+  const bool ab_off = std::getenv("M4_AB_OFF") && std::atoi(std::getenv("M4_AB_OFF")) == 1;
+  const long ceiling = std::getenv("M4_AR_CEILING") ? std::atol(std::getenv("M4_AR_CEILING")) : 0;
+  const long lib_max = (long)onecat::comm::kHierArMultiRowMaxBytes;
+  // Bench-side cut of an FP32 call above the library ceiling (M4_AR_CEILING): 0 = not cut.
+  auto bench_cut = [&](long b, bool pk, size_t* chunk) -> int32_t {
+    if (b <= lib_max || b > ceiling || base == "flat" || is_null) return 0;
+    const size_t cap = pk ? onecat::comm::kHierF32PackArBytes : onecat::comm::kHierPlainArBytes;
+    return onecat::comm::hier_chunk_plan((size_t)b, cap, (size_t)ceiling, 8, chunk);
+  };
   // Payloads that take the hierarchical path: in-cap, or multi-row when enabled.
   auto hier_bytes = [&](long b) {
-    return b <= kCapBytes ||
-           (multirow && b <= (long)onecat::comm::kHierArMultiRowMaxBytes);
+    return b <= kCapBytes || (multirow && b <= lib_max) || bench_cut(b, pack, nullptr) > 0;
+  };
+  // Hierarchical launches one call of b bytes makes.
+  auto launches = [&](long b, bool f32_call) -> long {
+    if (!hier_bytes(b)) return 0;
+    if (b > lib_max) return bench_cut(b, pack, nullptr);
+    if (bare) return onecat::comm::hier_bare_plan((size_t)b, f32_call, nullptr);
+    return onecat::comm::hier_ar_plan((size_t)b, f32_call && pack, nullptr);
   };
   if (plan_ok) {
     uint32_t lcg = 0x2468ACE1u;
     auto rnd = [&](uint32_t m) { lcg = lcg * 1664525u + 1013904223u; return (mix32(lcg) % m); };
     int cur = 0, left = 0;
     for (int k = 0; k < K; ++k) {
-      if (dt == "f16" || dt == "f32") {
-        pf32[k] = dt == "f32";
+      if (dt == "f16" || dt == "f32" || dt == "add") {
+        pf32[k] = dt != "f16";
         pn[k] = (int)(bytes / (pf32[k] ? 4 : 2));
       } else if (dt == "rows") {
         pf32[k] = k & 1;
@@ -252,8 +319,8 @@ int main(int argc, char** argv) {
         pf32[k] = cf[k % 4];
         pn[k] = cn[k % 4];
         plan_ok = plan_ok && bytes == 40964;
-      } else if (dt == "mix") {
-        if (left == 0) { cur = (int)rnd(2u); left = 1 + (int)rnd(3u); }
+      } else if (dt == "mix" || dt == "mixf32" || dt == "mixadd") {
+        if (left == 0) { cur = dt == "mix" ? (int)rnd(2u) : 1; left = 1 + (int)rnd(3u); }
         --left;
         pf32[k] = cur;
         const int cap = (int)(bytes / (cur ? 4 : 2));
@@ -271,13 +338,15 @@ int main(int argc, char** argv) {
     nmax_bytes = std::max(nmax_bytes, pn[k] * (pf32[k] ? 4 : 2));
     if (pn[k] <= 0 || pn[k] > 81920) plan_ok = false;  // <= 163,840 B (multi-row ceiling)
   }
-  if (!plan_ok || iters <= 0 || neg < 0 || neg > 2 ||
+  if (!plan_ok || iters <= 0 || neg < 0 || neg > 3 ||
       (base != "flat" && base != "auto" && base != "host" && base != "p2p" && !is_null) ||
-      (neg == 2 && (is_null || base == "flat"))) {
+      (neg == 2 && (is_null || base == "flat" || adds)) || (neg == 3 && !ab_off) ||
+      ceiling < 0 || ceiling > 327680 || (ceiling > 0 && (dt != "f32" || bare)) ||
+      (ab_off && (!check || inplace || !wire || is_null || base == "flat" || neg == 2))) {
     std::fprintf(stderr, "bad args\n");
     return 2;
   }
-  const bool mixed = dt == "layer" || dt == "mix" || dt == "cap";
+  const bool mixed = dt == "layer" || dt == "cap" || dt.substr(0, 3) == "mix";
   const int f32 = pf32[0];   // single-dtype runs
   const int n = pn[0];
   setenv("ONECAT_HIER_TP4", (base == "flat" || is_null) ? "off" : base.c_str(), 1);
@@ -304,6 +373,31 @@ int main(int argc, char** argv) {
   for (int r = 0; r < W; ++r)
     OK(onecat_comm_hier_status(comm[r], &hmode[r], &hexact[r], &hpos[r], &habort[r]));
   const bool want_hier = !(base == "flat" || is_null);
+  OnecatComm comm_off[W] = {};
+  if (ab_off) {  // same sessions, packed wire unset: the plain path
+    unsetenv("ONECAT_HIER_TP4_F32PACK");
+    unsetenv("ONECAT_HIER_TP4_BARE");
+    OK(onecat_comm_create_local_p2p(sess, W, comm_off));
+    if (pack) setenv("ONECAT_HIER_TP4_F32PACK", "1", 1);
+    if (bare) setenv("ONECAT_HIER_TP4_BARE", "1", 1);
+  }
+  for (int r = 0; r < W; ++r) {
+    const int ps = onecat::comm::hier_tp4_f32pack_state(comm[r]);
+    int po = 0;
+    if (ab_off) {
+      int32_t m2, e2, p2;
+      uint32_t a2;
+      OK(onecat_comm_hier_status(comm_off[r], &m2, &e2, &p2, &a2));
+      po = onecat::comm::hier_tp4_f32pack_state(comm_off[r]);
+      if (m2 != hmode[r] || e2 != hexact[r] || p2 != hpos[r]) po = -1;
+    }
+    if ((ps & 1) != (want_hier && pack) || ((ps & 4) != 0) != (want_hier && bare) ||
+        (adds && want_hier && pack && !(ps & 2)) || po != 0) {
+      std::printf("packed-wire state %d on rank %d (want %d), A/B group %d\n", ps, r,
+                  want_hier && pack, po);
+      return 4;
+    }
+  }
   for (int r = 0; r < W; ++r) {
     if ((hmode[r] != 0) != want_hier || (want_hier && base == "host" && hmode[r] != 1) ||
         (want_hier && base == "p2p" && hmode[r] != 2) || (want_hier && hexact[r] != !fast)) {
@@ -312,14 +406,14 @@ int main(int argc, char** argv) {
       return 4;
     }
   }
-  Ref q{0, 2, 1, 3, 0, 1};  // flat host-mapped one-shot order: (r0 + r2) + (r1 + r3)
+  Ref q{0, 2, 1, 3, 0, 1, adds};  // flat host-mapped one-shot order: (r0 + r2) + (r1 + r3)
   if (want_hier) {
     int at[4];
     for (int r = 0; r < W; ++r) at[hpos[r]] = r;
-    q = Ref{at[0], at[1], at[2], at[3], fast ? 1 : 0, 0};
+    q = Ref{at[0], at[1], at[2], at[3], fast ? 1 : 0, 0, adds};
   }
   // Per-call reference order: hierarchical calls above the byte cap go flat.
-  const Ref qflat{0, 2, 1, 3, 0, 1};
+  const Ref qflat{0, 2, 1, 3, 0, 1, adds};
   std::vector<Ref> pq(K, q);
   for (int k = 0; k < K; ++k)
     if (!hier_bytes((long)pn[k] * (pf32[k] ? 4 : 2))) pq[k] = qflat;
@@ -363,7 +457,8 @@ int main(int argc, char** argv) {
   {
     long f16c = 0, f32c = 0, e16 = 0, e32 = 0;
     for (int k = 0; k < K; ++k) (pf32[k] ? f32c : f16c)++, (pf32[k] ? e32 : e16) += pn[k];
-    std::printf("# multirow=%d\n", multirow ? 1 : 0);
+    std::printf("# multirow=%d f32pack=%d bare=%d ab_off=%d ceiling=%ld\n", multirow, pack, bare,
+                ab_off, ceiling);
     std::printf("# mode=%s hier_mode=%d exact=%d pairs=(%d,%d)+(%d,%d) dtype=%s n=%d K=%d inplace=%d"
                 " | plan per graph: %ld FP16 calls (%ld elems), %ld FP32 calls (%ld elems), max %d B\n",
                 mode.c_str(), hmode[0], hexact[0], q.a0, q.a1, q.b0, q.b1, dt.c_str(), n, K,
@@ -437,7 +532,7 @@ int main(int argc, char** argv) {
   struct Rank {
     cudaStream_t st, st2;
     OnecatStream ost;
-    void *in, *out;
+    void *in, *out, *out2, *add, *sum;
     unsigned* ctr;
     u64 *bad, *hash, *ts;
     cudaGraphExec_t g;
@@ -451,22 +546,53 @@ int main(int argc, char** argv) {
     CK(cudaMalloc(&x.in, (size_t)nmax_bytes));
     x.out = x.in;
     if (!inplace || !check) CK(cudaMalloc(&x.out, (size_t)nmax_bytes));
+    x.out2 = x.add = x.sum = nullptr;
+    if (ab_off) CK(cudaMalloc(&x.out2, (size_t)nmax_bytes));
+    if (adds) {
+      CK(cudaMalloc(&x.add, (size_t)nmax_bytes / 2));
+      CK(cudaMalloc(&x.sum, (size_t)nmax_bytes));
+    }
     CK(cudaMalloc(&x.ctr, 8)); CK(cudaMemset(x.ctr, 0, 4));
     CK(cudaStreamCreateWithFlags(&x.st2, cudaStreamNonBlocking));
-    CK(cudaMalloc(&x.bad, 8)); CK(cudaMemset(x.bad, 0, 8));
+    CK(cudaMalloc(&x.bad, 16)); CK(cudaMemset(x.bad, 0, 16));  // [1] = A/B mismatches
     CK(cudaMalloc(&x.hash, (size_t)kRing * 8)); CK(cudaMemset(x.hash, 0, (size_t)kRing * 8));
     CK(cudaMalloc(&x.ts, (size_t)kTsn * 8)); CK(cudaMemset(x.ts, 0, (size_t)kTsn * 8));
     if (!check) gen_k<<<(nb16 + 255) / 256, 256, 0, x.st>>>(x.in, nb16, 0, r, x.ctr, 0, 0, x.hash);
+    if (adds) gen_add_k<<<(nmax_bytes / 4 + 255) / 256, 256, 0, x.st>>>(x.add, nmax_bytes / 4, r, x.ctr, 0);
     CK(cudaStreamSynchronize(x.st));
+    // One call on group c: plain, bench-cut above the library ceiling, or with the addend.
+    auto reduce = [&](OnecatComm c, bool pk, void* out, int kn, int kf) {
+      const OnecatDtype ty = kf ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16;
+      size_t ch = 0;
+      const long total = (long)kn * (kf ? 4 : 2);
+      const int32_t cut = kf ? bench_cut(total, pk, &ch) : 0;
+      if (adds && pk) {
+        OK(onecat_comm_hier_all_reduce_add_fp32(c, (const float*)x.in, x.add, (float*)out,
+                                                (size_t)kn, x.ost));
+      } else if (adds) {
+        OK(onecat_tensor_add_fp32_fp16((const float*)x.in, x.add, (float*)x.sum, kn, x.ost));
+        OK(onecat_comm_all_reduce(c, x.sum, out, (size_t)kn, ty, x.ost));
+      } else if (cut > 0) {
+        for (int32_t i = 0; i < cut; ++i)
+          OK(onecat_comm_all_reduce(c, (const char*)x.in + (size_t)i * ch, (char*)out + (size_t)i * ch,
+                                    onecat::comm::hier_chunk_len((size_t)total, ch, cut, i) / 4, ty,
+                                    x.ost));
+      } else {
+        OK(onecat_comm_all_reduce(c, x.in, out, (size_t)kn, ty, x.ost));
+      }
+    };
     CK(cudaStreamBeginCapture(x.st, cudaStreamCaptureModeThreadLocal));
     for (int k = 0; k < K; ++k) {
       const int kn = pn[k], kf = pf32[k], gb = (kn + 255) / 256;
       if (check) gen_k<<<gb, 256, 0, x.st>>>(x.in, kn, kf, r, x.ctr, k, neg, x.hash);
-      if (!is_null)
-        OK(onecat_comm_all_reduce(comm[r], x.in, x.out, (size_t)kn,
-                                  kf ? ONECAT_DTYPE_FP32 : ONECAT_DTYPE_FP16, x.ost));
+      if (check && adds) gen_add_k<<<gb, 256, 0, x.st>>>(x.add, kn, r, x.ctr, k);
+      if (!is_null) reduce(comm[r], want_hier && wire, x.out, kn, kf);
       if (check) check_k<<<gb, 256, 0, x.st>>>(x.out, kn, kf, x.ctr, k, pq[k], x.bad, x.hash);
       else ts_k<<<1, 1, 0, x.st>>>(x.ts, x.ctr, k);
+      if (ab_off) {
+        reduce(comm_off[r], false, x.out2, kn, kf);
+        cmp_k<<<gb, 256, 0, x.st>>>(x.out, x.out2, kn, kf, x.ctr, k, neg, x.bad + 1);
+      }
     }
     inc_k<<<1, 1, 0, x.st>>>(x.ctr, K);
     cudaGraph_t gr;
@@ -474,6 +600,10 @@ int main(int argc, char** argv) {
     CK(cudaGraphInstantiate(&x.g, gr, 0));
     CK(cudaGraphDestroy(gr));
   }
+
+  long long c0[W][2];
+  for (int r = 0; r < W; ++r)
+    for (int c = 0; c < 2; ++c) c0[r][c] = onecat::comm::hier_tp4_block0_calls(comm[r], c);
 
   const long replays = (iters + K - 1) / K;
   const int chunk = (int)std::max(1L, std::min(replays, 2000L / K));
@@ -530,6 +660,7 @@ int main(int argc, char** argv) {
             int32_t a, b, c;
             uint32_t ab = 0;
             OK(onecat_comm_hier_status(comm[p], &a, &b, &c, &ab));
+            if (ab_off && !ab) OK(onecat_comm_hier_status(comm_off[p], &a, &b, &c, &ab));
             if (ab) stop = 6;
           }
           if (check) {
@@ -563,19 +694,33 @@ int main(int argc, char** argv) {
   const double el = std::chrono::duration<double>(t1 - t0).count();
   const long calls = done.load() * K;
 
-  u64 bad = 0;
+  u64 bad = 0, bad_ab = 0;
+  std::vector<double> rep[2], one[2];  // per dtype: mean of each replay, every call (all ranks)
   double mean = 0, p50 = 0, p99 = 0, mx = 0;
   for (int r = 0; r < W; ++r) {
     CK(cudaSetDevice(onecat_session_device_id(sess[r])));
-    u64 b = 0;
-    CK(cudaMemcpy(&b, R[r].bad, 8, cudaMemcpyDeviceToHost));
-    bad += b;
+    u64 b[2] = {0, 0};
+    CK(cudaMemcpy(b, R[r].bad, 16, cudaMemcpyDeviceToHost));
+    bad += b[0];
+    bad_ab += b[1];
     if (!check && (done.load() + 1) * K <= kTsn) {
       const size_t tot = (size_t)(done.load() + 1) * K;
       std::vector<u64> t(tot);
       CK(cudaMemcpy(t.data(), R[r].ts, tot * 8, cudaMemcpyDeviceToHost));
       std::vector<double> d;
       double s = 0;
+      for (size_t rp = 1; rp * K < tot; ++rp) {
+        double rs[2] = {0, 0};
+        long rn[2] = {0, 0};
+        for (int k = 1; k < K; ++k) {
+          const double v = (double)(long long)(t[rp * K + k] - t[rp * K + k - 1]) / 1e3;
+          const int c = pf32[k] ? 1 : 0;
+          one[c].push_back(v);
+          rs[c] += v;
+          ++rn[c];
+        }
+        for (int c = 0; c < 2; ++c) if (rn[c]) rep[c].push_back(rs[c] / (double)rn[c]);
+      }
       for (size_t k = K; k < tot; ++k)
         if (k % K != 0) {  // same replay, consecutive calls
           const double v = (double)(long long)(t[k] - t[k - 1]) / 1e3;
@@ -591,26 +736,59 @@ int main(int argc, char** argv) {
       }
     }
   }
+  if (!check)
+    for (int c = 0; c < 2; ++c)
+      if (!rep[c].empty())
+        std::printf("  dist %s f32pack=%d bare=%d %s %ld B: replay-mean median [min-max] %s us | per-call median "
+                    "[min-max] %s us | %zu replays x ranks\n",
+                    mode.c_str(), pack, bare, c ? "f32" : "f16",
+                    (long)pn[c == 1 && !pf32[0] ? 1 : 0] * (c ? 4 : 2), med_range(rep[c]).c_str(),
+                    med_range(one[c]).c_str(), rep[c].size());
+  // Route check: block-0 counters advance once per hierarchical launch of that class.
+  long route_bad = 0;
+  if (want_hier) {
+    long want[2] = {0, 0};
+    for (int k = 0; k < K; ++k) want[pf32[k]] += launches((long)pn[k] * (pf32[k] ? 4 : 2), pf32[k]);
+    const long reps = done.load() + 1;  // + warm-up replay
+    long long g[2] = {0, 0};
+    for (int r = W - 1; r >= 0; --r)
+      for (int c = 0; c < 2; ++c) {
+        g[c] = onecat::comm::hier_tp4_block0_calls(comm[r], c) - c0[r][c];
+        route_bad += g[c] != want[c] * reps;
+      }
+    std::printf("  route: f32pack state %d | hier launches rank 0: f16 %lld (want %ld) f32 %lld (want %ld)\n",
+                onecat::comm::hier_tp4_f32pack_state(comm[0]), g[0], want[0] * reps, g[1],
+                want[1] * reps);
+  }
   uint32_t aborted = 0;
   for (int r = 0; r < W; ++r) {
     int32_t a, b, c;
     uint32_t ab = 0;
     OK(onecat_comm_hier_status(comm[r], &a, &b, &c, &ab));
     aborted |= ab;
+    if (ab_off) {
+      OK(onecat_comm_hier_status(comm_off[r], &a, &b, &c, &ab));
+      aborted |= ab;
+    }
   }
   std::printf(
       "%-9s %s %6ld B: %s mean %.2f p50 %.2f p99 %.2f max %.1f us | wall/call %.2f us | calls %ld | "
-      "wrong %llu | hash-mismatch %ld | cpu-ref %ld wrong in %ld checks%s%s%s\n",
+      "wrong %llu | hash-mismatch %ld | cpu-ref %ld wrong in %ld checks | vs-off mismatch %llu%s | "
+      "route %s%s%s%s\n",
       mode.c_str(), dt.c_str(), bytes, check ? "(check run, no timer)" : "in-graph",
       mean, p50, p99, mx, calls ? el * 1e6 / (double)calls : 0.0, calls, bad, hash_bad, cpu_bad,
-      cpu_checked, aborted ? " ABORTED(spin timeout)" : "",
+      cpu_checked, bad_ab, ab_off ? "" : " (n/a)",
+      want_hier ? (route_bad ? "WRONG" : "ok") : "n/a", aborted ? " ABORTED(spin timeout)" : "",
       stop.load() == 9 ? " STOPPED(new uncorrectable AER)" : "",
-      neg ? " (negative control: wrong must be > 0)" : "");
+      neg == 1 ? " (negative control: wrong must be > 0)"
+               : (neg == 3 ? " (compare control: vs-off mismatch must be > 0)" : ""));
   const long unc = aer_report();
   for (int r = 0; r < W; ++r) onecat_comm_destroy(comm[r]);
+  for (int r = 0; ab_off && r < W; ++r) onecat_comm_destroy(comm_off[r]);
   if (unc || stop.load() == 9) { std::printf("ABORT: new uncorrectable PCIe error\n"); return 9; }
   if (aborted) return 6;
   if (stop.load() != 0 && stop.load() != 1) return 6;
-  if (neg) return bad ? 0 : 7;
-  return (bad || hash_bad || cpu_bad) ? 5 : 0;
+  if (neg == 1) return (bad && !bad_ab && !route_bad) ? 0 : 7;
+  if (neg == 3) return (bad_ab && !bad && !route_bad) ? 0 : 7;
+  return (bad || hash_bad || cpu_bad || bad_ab || route_bad) ? 5 : 0;
 }

@@ -5345,6 +5345,7 @@ pub struct OnecatMlaRingPrepDesc {
     pub max_position: i32,
     pub norm_eps: f32,
     pub direct_ring_write: i32,
+    pub rope_row_per_token: i32,
 }
 
 impl Default for OnecatMlaRingPrepDesc {
@@ -5366,6 +5367,7 @@ impl Default for OnecatMlaRingPrepDesc {
             max_position: 0,
             norm_eps: 1e-20,
             direct_ring_write: 1,
+            rope_row_per_token: 0,
         }
     }
 }
@@ -6588,6 +6590,14 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_hier_all_reduce_add_fp32(
+        comm: OnecatComm,
+        send_fp32: *const f32,
+        add_fp16: *const c_void,
+        recv_fp32: *mut f32,
+        count: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
     pub fn onecat_comm_broadcast(
         comm: OnecatComm,
         buf: *mut c_void,
@@ -6611,6 +6621,32 @@ unsafe extern "C" {
         dtype: OnecatDtype,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_comm_host_reduce_begin(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        count: usize,
+        dtype: OnecatDtype,
+        stream: OnecatStream,
+        out_slot: *mut i32,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_host_reduce_finish(
+        comm: OnecatComm,
+        slot: i32,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_host_gather_max_bytes(
+        comm: OnecatComm,
+        out_bytes: *mut usize,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_host_gather_begin(
+        comm: OnecatComm,
+        send_buf: *const c_void,
+        recv_buf: *mut c_void,
+        slice_bytes: usize,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_comm_host_gather_finish(comm: OnecatComm, stream: OnecatStream) -> OnecatStatus;
     pub fn onecat_comm_row_owned_ready(comm: OnecatComm, out_ready: *mut i32) -> OnecatStatus;
     pub fn onecat_comm_reduce_scatter_rows(
         comm: OnecatComm,
@@ -6760,6 +6796,7 @@ unsafe extern "C" {
         desc: *const OnecatDequantNvfp4Desc,
         stream: OnecatStream,
     ) -> OnecatStatus;
+    pub fn onecat_gemm_select_rows(rows: i32, previous: *mut i32) -> OnecatStatus;
     pub fn onecat_gemm_fp8(
         sess: OnecatSession,
         desc: *const OnecatGemmFp8Desc,
@@ -7505,6 +7542,14 @@ unsafe extern "C" {
         cos_sin_cache_fp32: *mut f32,
         max_position: i32,
         compressed: bool,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_rope_gather_rows_fp32(
+        cos_sin_cache: *const f32,
+        positions: *const i32,
+        out_rows: *mut f32,
+        num_tokens: i32,
+        max_position: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_rope_apply_tail64_fp16(

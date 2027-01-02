@@ -27,6 +27,8 @@ pub(crate) use self::shortlist::{Shortlist, covers_nucleus_for, shortlist_for};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(crate) use self::spec::expand_spec_row_seeds;
 use self::spec::upload_staged_row_params;
 #[allow(unused_imports)]
 pub(in crate::engine) use self::spec::{

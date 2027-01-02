@@ -85,6 +85,7 @@ pub(super) fn plan_lookahead(
         || ctx.scheduler.running_count() != scheduled.seqs.len()
         || ctx.scheduler.waiting_count() > 0
         || ctx.scheduler.has_active_lane_jobs()
+        || ctx.scheduler.lookup_due()
         || control_pending
         || ctx.shared.has_incoming.load(Ordering::Acquire)
         || ctx.shared.has_control.load(Ordering::Acquire)
@@ -399,6 +400,7 @@ pub(super) fn dispatch_work(
                 mtp_seq_slots: std::mem::take(&mut scheduled_mtp.round.mtp_seq_slots),
                 materialize_logits: scheduled_mtp.round.materialize_logits,
                 rope_pos_deltas: std::mem::take(&mut scheduled_mtp.round.rope_pos_deltas),
+                host_drafts: std::mem::take(&mut scheduled_mtp.round.host_drafts),
             };
             let dispatch = Arc::new(MtpRoundDispatch {
                 round: round_for_workers,
