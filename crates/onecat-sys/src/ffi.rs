@@ -5568,6 +5568,9 @@ pub const ONECAT_MLA_TOPK_FLAG_DETERMINISTIC: i32 = 1;
 /// `onecat_moe_exl3_forward2` / `_gemv2` flags: decode each expert once for up to 8 of its slots.
 pub const ONECAT_MOE_EXL3_F2_GROUP: i32 = 1;
 
+/// `onecat_moe_exl3_forward_grouped2` flags: the rows GEMMs run on the decode2 lanes.
+pub const ONECAT_MOE_EXL3_GROUPED_DECODE2: i32 = 1;
+
 impl Default for OnecatMlaTopkLocalDesc {
     fn default() -> Self {
         Self {
@@ -7920,6 +7923,13 @@ unsafe extern "C" {
     pub fn onecat_moe_exl3_forward_grouped(
         sess: OnecatSession,
         desc: *const OnecatMoeExl3Desc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_moe_exl3_forward_grouped2(
+        sess: OnecatSession,
+        desc: *const OnecatMoeExl3Desc,
+        flags: i32,
+        groups: i32,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_dequant_exl3_to_fp16(

@@ -407,6 +407,16 @@ OnecatStatus onecat_moe_exl3_forward_grouped(OnecatSession sess,
                                              const OnecatMoeExl3Desc* desc,
                                              OnecatStream stream);
 
+// onecat_moe_exl3_forward_grouped with flags (0 = the same call). ONECAT_MOE_EXL3_GROUPED_DECODE2: the
+// rows GEMMs decode each tile with the decode2 lanes (about half the instructions) and reuse it for
+// `groups` groups of 8 rows (2 or 4; 0 = 4) before the tile is decoded again. Same workspace, and
+// meant to be bit-identical for every setting.
+#define ONECAT_MOE_EXL3_GROUPED_DECODE2 1
+OnecatStatus onecat_moe_exl3_forward_grouped2(OnecatSession sess,
+                                              const OnecatMoeExl3Desc* desc,
+                                              int32_t flags, int32_t groups,
+                                              OnecatStream stream);
+
 // ---- Wave-2.2.1 Native NVFP4 Skinny & Grouped MoE (Decode + Prefill) ----
 typedef struct OnecatMoeNvfp4PrepackDesc {
   const void* raw_codes;   // [num_experts, n_rows, k_cols/2] uint8 RAW E2M1

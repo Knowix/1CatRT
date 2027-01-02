@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1CatRT — prompt steps in two halves of rows (opt-in, default OFF): `ONECAT_PREFILL_MICROBATCH=1`, needs
-// `ONECAT_HOST_REDUCE`.
+// `ONECAT_HOST_REDUCE`. `=idle`: only the steps that no writing chat waits for (`PromptSkipHint::beside_chats`).
 //
 // At TP4 without peer access every layer of a prompt step waits twice for an all-reduce that runs on the copy engines
 // only, while the SMs idle. Here the rows of the step run as two halves, and the sum of one half travels beside the
@@ -40,7 +40,7 @@ use tracing::info;
 use super::DeepseekV41Rank;
 use super::moe_ar16::parse_switch;
 use super::types::{DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, is_qpn8_direct};
-use crate::{GraphCaptureDims, LayerCancelPacer, LinearWeight};
+use crate::{GraphCaptureDims, LayerCancelPacer, LinearWeight, StepInput};
 
 pub(super) const ENV_MICROBATCH: &str = "ONECAT_PREFILL_MICROBATCH";
 /// Rows of half 0: one attention piece. Half 1 takes the rest.
@@ -50,6 +50,14 @@ const MIN_SECOND_ROWS: usize = 144;
 /// Largest step: the fused Q + KV projection takes up to 512 rows.
 const MAX_ROWS: usize = 512;
 const ROW_BUFFERS: usize = 12;
+
+/// `(on, only while no chat is writing)`.
+fn parse_microbatch(v: Option<&str>) -> Result<(bool, bool)> {
+    if v.map(str::trim) == Some("idle") {
+        return Ok((true, true));
+    }
+    Ok((parse_switch(ENV_MICROBATCH, v)?, false))
+}
 
 /// Rows of both halves, or `None` for a step that runs unsplit.
 const fn halves(rows: usize) -> Option<[usize; 2]> {
@@ -72,6 +80,10 @@ pub(super) struct MicroBatch {
     kv_len_limit: usize,
     /// Rows of the whole step while the views of a half are in place, else 0.
     step_rows: i32,
+    /// `=idle`: a step beside writing chats runs unsplit.
+    only_idle: bool,
+    /// The step being prepared runs beside writing chats.
+    beside_chats: bool,
     ran: bool,
 }
 
@@ -152,10 +164,8 @@ struct Run<'a> {
 impl DeepseekV41Rank {
     /// Reads the switch and cuts the views. After the load: every buffer has its final size.
     pub(super) fn microbatch_init(&mut self, sess: &Session) -> Result<()> {
-        if !parse_switch(
-            ENV_MICROBATCH,
-            std::env::var(ENV_MICROBATCH).ok().as_deref(),
-        )? {
+        let (on, only_idle) = parse_microbatch(std::env::var(ENV_MICROBATCH).ok().as_deref())?;
+        if !on {
             return Ok(());
         }
         ensure!(
@@ -189,6 +199,7 @@ impl DeepseekV41Rank {
                 min_rows = FIRST_ROWS + MIN_SECOND_ROWS,
                 max_rows = MAX_ROWS,
                 kv_len_limit,
+                only_idle,
                 "DeepSeek-V4.1 prompt steps run as two halves beside their all-reduces ({ENV_MICROBATCH})"
             );
         }
@@ -196,6 +207,8 @@ impl DeepseekV41Rank {
             views,
             kv_len_limit,
             step_rows: 0,
+            only_idle,
+            beside_chats: false,
             ran: false,
         });
         Ok(())
@@ -258,10 +271,18 @@ impl DeepseekV41Rank {
         is_qpn8_direct(w, rows.max(step_rows))
     }
 
+    /// Notes the hint of the step being prepared (every step: a stale one would gate the next).
+    pub(super) fn microbatch_note_step(&mut self, input: &StepInput) {
+        if let Some(mb) = self.microbatch.as_mut() {
+            mb.beside_chats = input.prompt_skip.beside_chats;
+        }
+    }
+
     /// Whether this forward runs in halves. Every input is the same on all ranks.
     pub(super) fn microbatch_step(&self, dims: &GraphCaptureDims, full_range: bool) -> bool {
         self.microbatch.as_ref().is_some_and(|mb| {
             full_range
+                && !(mb.only_idle && mb.beside_chats)
                 && dims.num_seqs == 1
                 && dims.max_q_len == dims.num_tokens
                 && halves(dims.num_tokens as usize).is_some()

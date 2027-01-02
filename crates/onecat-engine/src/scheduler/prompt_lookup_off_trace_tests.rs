@@ -143,10 +143,13 @@ pub(super) fn trace(mut s: ContinuousScheduler) -> (usize, usize, String) {
                         m.seq_id, m.seed, m.lora_slot, m.chunk_tokens, m.produces_output
                     );
                 }
+                // The baseline is older than `PromptSkipHint::beside_chats`, which no decision reads.
+                let beside = st.input.prompt_skip.beside_chats;
+                let input = format!("{:?}", st.input);
+                let input = input.replacen(&format!(", beside_chats: {beside}"), "", 1);
                 let _ = writeln!(
                     out,
-                    "S {:?} {:?} {:?} {:?} {:?}",
-                    st.input,
+                    "S {input} {:?} {:?} {:?} {:?}",
                     st.restore_gdn_copies,
                     st.save_gdn_copies,
                     st.released_gdn_slots,

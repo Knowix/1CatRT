@@ -31,7 +31,9 @@
 
 #include "../common/sm70_common.cuh"
 #include "../common/exl3_trellis.cuh"
+#include "../common/exl3_decode2.cuh"
 #include "moe_exl3_layout.h"
+#include "moe_exl3_rows2.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -47,6 +49,7 @@ using onecat::sm70::exl3::kCbMul1;
 using onecat::sm70::exl3::LaneWin;
 using onecat::sm70::exl3::LaneWords;
 using onecat::sm70::exl3::mma884;
+using onecat::sm70::exl3::perm_elem;
 using onecat::sm70::exl3_layout::FwdLayout;
 using onecat::sm70::exl3_layout::grouped_index_layout;
 using onecat::sm70::exl3_layout::GroupedIdx;
@@ -438,6 +441,21 @@ __device__ __forceinline__ void store4h(half* p, const float (&v)[4]) {
   *reinterpret_cast<uint2*>(p) = make_uint2(a.u, b.u);
 }
 
+// Row elements o .. o + 3: natural order, or (PERM) the pair order of each 16-element k-tile that the
+// decode2 kernels read (perm_elem). The stored values are the same.
+template <bool PERM>
+__device__ __forceinline__ void store_row4h(half* row, int o, const float (&v)[4]) {
+  if constexpr (PERM) {
+    onecat::sm70::exl3::H2U32 a, b;
+    a.h = __floats2half2_rn(v[0], v[1]);
+    b.h = __floats2half2_rn(v[2], v[3]);
+    *reinterpret_cast<uint32_t*>(row + perm_elem(o)) = a.u;
+    *reinterpret_cast<uint32_t*>(row + perm_elem(o + 2)) = b.u;
+  } else {
+    store4h(row + o, v);
+  }
+}
+
 // Widths are multiples of 128, so `o >= width` is warp-uniform and a warp
 // past the end exits whole (no shuffle with missing lanes).
 __device__ __forceinline__ int glue_offset() {
@@ -453,6 +471,7 @@ int glue_blocks(int width) { return (width / 128 + kGlueWarps - 1) / kGlueWarps;
 // bit for bit. Pointers are already at the row / expert.
 
 // xg = had128(x * suh_g), xu = had128(x * suh_u) at columns o .. o + 3.
+template <bool PERM>
 __device__ __forceinline__ void pre_glue(const half* __restrict__ xt,
                                          const half* __restrict__ sg_e,
                                          const half* __restrict__ su_e,
@@ -464,16 +483,17 @@ __device__ __forceinline__ void pre_glue(const half* __restrict__ xt,
 #pragma unroll
   for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
   fwht128(v);
-  store4h(xg_r + o, v);
+  store_row4h<PERM>(xg_r, o, v);
   load4h(su_e + o, g);
 #pragma unroll
   for (int i = 0; i < 4; ++i) v[i] = x4[i] * g[i];
   fwht128(v);
-  store4h(xu_r + o, v);
+  store_row4h<PERM>(xu_r, o, v);
 }
 
 // h = had128(silu(clamp(had128(yg) svh_g)) clamp(had128(yu) svh_u) suh_d),
 // summing the split-K partials (stride split_stride) in z order first.
+template <bool PERM>
 __device__ __forceinline__ void mid_glue(const float* __restrict__ yg_r,
                                          const float* __restrict__ yu_r,
                                          const half* __restrict__ svg_e,
@@ -506,7 +526,7 @@ __device__ __forceinline__ void mid_glue(const float* __restrict__ yg_r,
     g[i] = gg / (1.f + __expf(-gg)) * uu * sd[i];
   }
   fwht128(g);
-  store4h(h_r + o, g);
+  store_row4h<PERM>(h_r, o, g);
 }
 
 // acc += w * had128(sum_z yd) * svh_d for one (token, expert) pair.
@@ -675,6 +695,7 @@ __global__ void __launch_bounds__(32)
   }
 }
 
+template <bool PERM>
 __global__ void __launch_bounds__(kGlueWarps * 32)
     exl3_moe_pre_rows_kernel(const half* __restrict__ x,
                              const int32_t* __restrict__ row_slot,
@@ -686,11 +707,12 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
   const int o = glue_offset();
   if (o >= k) return;
   const int s = row_slot[r], e = row_expert[r];
-  pre_glue(x + static_cast<int64_t>(s / top_k) * k, suh_g + static_cast<int64_t>(e) * k,
+  pre_glue<PERM>(x + static_cast<int64_t>(s / top_k) * k, suh_g + static_cast<int64_t>(e) * k,
            suh_u + static_cast<int64_t>(e) * k, xg + static_cast<int64_t>(r) * k,
            xu + static_cast<int64_t>(r) * k, o);
 }
 
+template <bool PERM>
 __global__ void __launch_bounds__(kGlueWarps * 32)
     exl3_moe_mid_rows_kernel(const float* __restrict__ yg,
                              const float* __restrict__ yu,
@@ -705,7 +727,7 @@ __global__ void __launch_bounds__(kGlueWarps * 32)
   if (o >= n) return;
   const int64_t e = static_cast<int64_t>(row_expert[r]) * n;
   const int64_t rr = static_cast<int64_t>(r) * n;
-  mid_glue(yg + rr, yu + rr, svh_g + e, svh_u + e, suh_d + e, h + rr, limit, ksplit,
+  mid_glue<PERM>(yg + rr, yu + rr, svh_g + e, svh_u + e, suh_d + e, h + rr, limit, ksplit,
            split_stride, o);
 }
 
@@ -848,17 +870,45 @@ OnecatStatus launch_rows(const RowsArgs& g, int uniform_k2, int rows, bool two,
   return launch_rows_mg<8>(g, uniform_k2, two, st);
 }
 
+// The same rows GEMM on decode2's lanes (moe_exl3_rows2.cu); x in pair order. Same bits.
+OnecatStatus launch_rows2(const RowsArgs& g, int uniform_k2, int groups, bool two, cudaStream_t st) {
+  namespace r2 = onecat::sm70::exl3_rows2;
+  const auto proj = [](const Proj& p) { return r2::Proj{p.trellis, p.offs, p.k2, p.x, p.y}; };
+  return r2::launch(r2::Args{proj(g.a), proj(g.b), g.offs, g.ne, g.k, g.n, g.ksplit, uniform_k2,
+                             g.split_stride},
+                    groups, two, st);
+}
+
+template <bool PERM>
+void launch_pre_rows(const OnecatMoeExl3Desc& d, int t0, int L, const int32_t* row_slot,
+                     const int32_t* row_expert, half* xg, half* xu, cudaStream_t cs) {
+  const int H = d.hidden_size;
+  exl3_moe_pre_rows_kernel<PERM><<<dim3(glue_blocks(H), L), kGlueWarps * 32, 0, cs>>>(
+      static_cast<const half*>(d.hidden_states) + static_cast<int64_t>(t0) * H, row_slot, row_expert,
+      static_cast<const half*>(d.w1_suh), static_cast<const half*>(d.w3_suh), xg, xu, H, d.top_k);
+}
+
+template <bool PERM>
+void launch_mid_rows(const OnecatMoeExl3Desc& d, int L, const float* yg, const float* yu,
+                     const int32_t* row_expert, half* hb, cudaStream_t cs) {
+  const int I = d.intermediate_size;
+  exl3_moe_mid_rows_kernel<PERM><<<dim3(glue_blocks(I), L), kGlueWarps * 32, 0, cs>>>(
+      yg, yu, row_expert, static_cast<const half*>(d.w1_svh), static_cast<const half*>(d.w3_svh),
+      static_cast<const half*>(d.w2_suh), hb, I, d.swiglu_limit, d.ksplit, static_cast<int64_t>(L) * I);
+}
+
 bool stream_capturing(cudaStream_t cs) {
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   return cudaStreamIsCapturing(cs, &cap) == cudaSuccess &&
          cap != cudaStreamCaptureStatusNone;
 }
 
-// Tokens t0 .. t0 + nt - 1 whose L local rows are already routed into gx.
+// Tokens t0 .. t0 + nt - 1 whose L local rows are already routed into gx. decode2: the rows GEMMs run
+// on moe_exl3_rows2.cu with `groups` groups of 8 rows per decoded tile, else exl3_moe_rows_kernel.
 OnecatStatus grouped_run(const OnecatMoeExl3Desc& d, int t0, int nt, int L,
                          const int32_t* offs, const int32_t* slot_row,
                          const int32_t* row_slot, const int32_t* row_expert,
-                         char* rws, cudaStream_t cs) {
+                         char* rws, bool decode2, int groups, cudaStream_t cs) {
   const int H = d.hidden_size, I = d.intermediate_size, top_k = d.top_k;
   const int32_t* eid = d.expert_ids + static_cast<int64_t>(t0) * top_k;
   const FwdLayout R = rows_layout(static_cast<size_t>(L), H, I, d.ksplit);
@@ -868,12 +918,16 @@ OnecatStatus grouped_run(const OnecatMoeExl3Desc& d, int t0, int nt, int L,
   float* yu = reinterpret_cast<float*>(rws + R.yu);
   half* hb = reinterpret_cast<half*>(rws + R.h);
   float* yd = reinterpret_cast<float*>(rws + R.yd);
+  const auto rows = [&](const RowsArgs& g, bool two) {
+    return decode2 ? launch_rows2(g, d.uniform_k2, groups, two, cs) : launch_rows(g, d.uniform_k2, L, two, cs);
+  };
   OnecatStatus st;
   if (L > 0) {
-    exl3_moe_pre_rows_kernel<<<dim3(glue_blocks(H), L), kGlueWarps * 32, 0, cs>>>(
-        static_cast<const half*>(d.hidden_states) + static_cast<int64_t>(t0) * H, row_slot,
-        row_expert, static_cast<const half*>(d.w1_suh), static_cast<const half*>(d.w3_suh),
-        xg, xu, H, top_k);
+    if (decode2) {
+      launch_pre_rows<true>(d, t0, L, row_slot, row_expert, xg, xu, cs);
+    } else {
+      launch_pre_rows<false>(d, t0, L, row_slot, row_expert, xg, xu, cs);
+    }
     if ((st = onecat::sm70::check_kernel_launch("exl3_moe_pre_rows")) != ONECAT_OK) return st;
     RowsArgs g{};
     g.a = Proj{static_cast<const uint32_t*>(d.w1_trellis), d.w13_offsets, d.w13_k2, xg, yg};
@@ -884,18 +938,19 @@ OnecatStatus grouped_run(const OnecatMoeExl3Desc& d, int t0, int nt, int L,
     g.n = I;
     g.ksplit = d.ksplit;
     g.split_stride = static_cast<int64_t>(L) * I;
-    if ((st = launch_rows(g, d.uniform_k2, L, true, cs)) != ONECAT_OK) return st;
-    exl3_moe_mid_rows_kernel<<<dim3(glue_blocks(I), L), kGlueWarps * 32, 0, cs>>>(
-        yg, yu, row_expert, static_cast<const half*>(d.w1_svh),
-        static_cast<const half*>(d.w3_svh), static_cast<const half*>(d.w2_suh), hb, I,
-        d.swiglu_limit, d.ksplit, g.split_stride);
+    if ((st = rows(g, true)) != ONECAT_OK) return st;
+    if (decode2) {
+      launch_mid_rows<true>(d, L, yg, yu, row_expert, hb, cs);
+    } else {
+      launch_mid_rows<false>(d, L, yg, yu, row_expert, hb, cs);
+    }
     if ((st = onecat::sm70::check_kernel_launch("exl3_moe_mid_rows")) != ONECAT_OK) return st;
     g.a = Proj{static_cast<const uint32_t*>(d.w2_trellis), d.w2_offsets, d.w2_k2, hb, yd};
     g.b = g.a;
     g.k = I;
     g.n = H;
     g.split_stride = static_cast<int64_t>(L) * H;
-    if ((st = launch_rows(g, d.uniform_k2, L, false, cs)) != ONECAT_OK) return st;
+    if ((st = rows(g, false)) != ONECAT_OK) return st;
   }
   // L == 0: every slot_row is -1 and the post writes zeros.
   exl3_moe_post_rows_kernel<<<dim3(glue_blocks(H), nt), kGlueWarps * 32, 0, cs>>>(
@@ -1064,8 +1119,19 @@ extern "C" OnecatStatus onecat_moe_exl3_grouped_workspace_size(
 extern "C" OnecatStatus onecat_moe_exl3_forward_grouped(OnecatSession sess,
                                                         const OnecatMoeExl3Desc* desc,
                                                         OnecatStream stream) {
+  return onecat_moe_exl3_forward_grouped2(sess, desc, 0, 0, stream);
+}
+
+extern "C" OnecatStatus onecat_moe_exl3_forward_grouped2(OnecatSession sess,
+                                                         const OnecatMoeExl3Desc* desc, int32_t flags,
+                                                         int32_t groups, OnecatStream stream) {
   OnecatStatus st = check_forward(desc);
   if (st != ONECAT_OK) return st;
+  const bool decode2 = (flags & ONECAT_MOE_EXL3_GROUPED_DECODE2) != 0;
+  if ((flags & ~ONECAT_MOE_EXL3_GROUPED_DECODE2) != 0 ||
+      (groups != 0 && !(decode2 && (groups == 2 || groups == 4)))) {
+    return fail("onecat_moe_exl3_forward_grouped2: unknown flags or groups (0, 2 or 4, with DECODE2)");
+  }
   const OnecatMoeExl3Desc& d = *desc;
   if (d.num_tokens == 0) return ONECAT_OK;
   if (!forward_ptrs_ok(d)) return fail("onecat_moe_exl3_forward_grouped: null pointer");
@@ -1119,7 +1185,8 @@ extern "C" OnecatStatus onecat_moe_exl3_forward_grouped(OnecatSession sess,
       nt = (nt + 1) / 2;  // same ids, fewer tokens: route again
       continue;
     }
-    if ((st = grouped_run(d, t0, nt, L, offs, slot_row, row_slot, row_expert, rws, cs)) !=
+    if ((st = grouped_run(d, t0, nt, L, offs, slot_row, row_slot, row_expert, rws, decode2,
+                          groups, cs)) !=
         ONECAT_OK) {
       return st;
     }

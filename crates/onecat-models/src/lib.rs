@@ -87,6 +87,9 @@ pub struct PromptSkipHint {
     /// Every row of this step is a prompt row (no decode, verify or jump-forward row). Set only by the single-stage prefill
     /// scheduler; DeepSeek-V4.1 sums the MoE outputs of such a step on the FP16 wire when `ONECAT_DSV41_MOE_AR16=1`.
     pub prompt_rows: bool,
+    /// A chat is writing (it waits for this step). Changes how the step runs, never its output; DeepSeek-V4.1 then runs it
+    /// unsplit with `ONECAT_PREFILL_MICROBATCH=idle`.
+    pub beside_chats: bool,
 }
 
 /// Host-side descriptor for a single forward step (prefill, chunked prefill, or decode).

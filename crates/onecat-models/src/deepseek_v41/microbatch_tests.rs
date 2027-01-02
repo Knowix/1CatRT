@@ -45,6 +45,15 @@ fn the_kv_limit_keeps_one_scoring_piece_per_step() {
     assert_eq!(kv_len_limit(0), 0);
 }
 
+#[test]
+fn the_switch_knows_off_on_and_idle() {
+    assert_eq!(parse_microbatch(None).unwrap(), (false, false));
+    assert_eq!(parse_microbatch(Some("0")).unwrap(), (false, false));
+    assert_eq!(parse_microbatch(Some("1")).unwrap(), (true, false));
+    assert_eq!(parse_microbatch(Some("idle")).unwrap(), (true, true));
+    assert!(parse_microbatch(Some("busy")).is_err());
+}
+
 /// A 40-layer model as DeepSeek-V4.1: gates at 1 and 14, captures at 37..=39.
 fn step(cut: Option<usize>) -> Vec<(usize, Part)> {
     let mut out = Vec::new();

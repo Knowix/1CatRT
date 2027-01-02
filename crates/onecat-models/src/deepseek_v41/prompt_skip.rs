@@ -278,6 +278,7 @@ impl DeepseekV41Rank {
     ) -> Result<()> {
         self.prompt_skip.note_step(input);
         self.moe_ar16.note_step(input); // W17 port: rule (a), moe_ar16.rs
+        self.microbatch_note_step(input);
         self.step_io.upload_step(input, |s| s, stream)
     }
 
