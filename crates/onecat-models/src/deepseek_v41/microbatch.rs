@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1CatRT — prompt steps in two halves of rows (opt-in, default OFF): `ONECAT_PREFILL_MICROBATCH=1`, needs
 // `ONECAT_HOST_REDUCE`. `=idle`: only the steps that no writing chat waits for (`PromptSkipHint::beside_chats`).
+// `=2` adds steps of two whole chunks (microbatch_pair.rs); a single chunk still runs in halves. `=2-idle`: both.
 //
 // At TP4 without peer access every layer of a prompt step waits twice for an all-reduce that runs on the copy engines
 // only, while the SMs idle. Here the rows of the step run as two halves, and the sum of one half travels beside the
@@ -27,7 +28,7 @@
 use std::mem;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use onecat_ops::comm::{self as ops_comm, OpenReduce};
 use onecat_ops::linear::SelectRows;
 use onecat_ops::mhc as ops_mhc;
@@ -38,7 +39,7 @@ use onecat_ops::{
 use tracing::info;
 
 use super::DeepseekV41Rank;
-use super::moe_ar16::parse_switch;
+use super::microbatch_pair::ChunkPair;
 use super::types::{DSV41_CAND_TOPK_BLOCKS, DSV41_DCP_CHUNK_ROWS, is_qpn8_direct};
 use crate::{GraphCaptureDims, LayerCancelPacer, LinearWeight, StepInput};
 
@@ -48,20 +49,38 @@ const FIRST_ROWS: usize = DSV41_DCP_CHUNK_ROWS;
 /// Smallest half 1 (the kernels of the unsplit step need more than 128 rows).
 const MIN_SECOND_ROWS: usize = 144;
 /// Largest step: the fused Q + KV projection takes up to 512 rows.
-const MAX_ROWS: usize = 512;
+pub(super) const MAX_ROWS: usize = 512;
+/// Smallest step that runs in halves, and smallest chunk of a pair.
+pub(super) const MIN_ROWS: usize = FIRST_ROWS + MIN_SECOND_ROWS;
 const ROW_BUFFERS: usize = 12;
 
-/// `(on, only while no chat is writing)`.
-fn parse_microbatch(v: Option<&str>) -> Result<(bool, bool)> {
-    if v.map(str::trim) == Some("idle") {
-        return Ok((true, true));
-    }
-    Ok((parse_switch(ENV_MICROBATCH, v)?, false))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Off,
+    Halves,
+    /// Two whole chunks where the scheduler sends two, else halves.
+    Chunks,
+}
+
+/// The mode, and whether halves run only while no chat is writing.
+fn parse_mode(v: Option<&str>) -> Result<(Mode, bool)> {
+    Ok(match v.map(str::trim) {
+        None | Some("" | "0" | "off") => (Mode::Off, false),
+        Some("1" | "on") => (Mode::Halves, false),
+        Some("idle") => (Mode::Halves, true),
+        Some("2") => (Mode::Chunks, false),
+        Some("2-idle") => (Mode::Chunks, true),
+        Some(v) => bail!("{ENV_MICROBATCH}={v}: expected 0, 1, idle, 2 or 2-idle"),
+    })
+}
+
+pub(super) fn mode_from_env() -> Result<(Mode, bool)> {
+    parse_mode(std::env::var(ENV_MICROBATCH).ok().as_deref())
 }
 
 /// Rows of both halves, or `None` for a step that runs unsplit.
 const fn halves(rows: usize) -> Option<[usize; 2]> {
-    if rows < FIRST_ROWS + MIN_SECOND_ROWS || rows > MAX_ROWS {
+    if rows < MIN_ROWS || rows > MAX_ROWS {
         return None;
     }
     Some([FIRST_ROWS, rows - FIRST_ROWS])
@@ -85,15 +104,17 @@ pub(super) struct MicroBatch {
     /// The step being prepared runs beside writing chats.
     beside_chats: bool,
     ran: bool,
+    /// `ONECAT_PREFILL_MICROBATCH=2`.
+    pub(super) pair: Option<ChunkPair>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LayerKind {
-    first: bool,
-    engram: bool,
-    capture: bool,
+pub(super) struct LayerKind {
+    pub(super) first: bool,
+    pub(super) engram: bool,
+    pub(super) capture: bool,
     /// Last layer of a skipped chunk: it writes its KV and nothing else.
-    cut: bool,
+    pub(super) cut: bool,
 }
 
 /// One part of a layer; the number is the half.
@@ -146,38 +167,62 @@ fn layer_parts(l: LayerKind) -> Vec<Part> {
     parts
 }
 
-/// What the parts of one step share.
-struct Run<'a> {
-    sess: &'a Session,
-    comm: &'a Comm,
-    dims: GraphCaptureDims,
-    halves: [usize; 2],
-    softmax_scale: f32,
+/// What the parts of one step share. `k` is a half, or a chunk of a pair (microbatch_pair.rs).
+pub(super) struct Run<'a> {
+    pub(super) sess: &'a Session,
+    pub(super) comm: &'a Comm,
+    pub(super) parts: [GraphCaptureDims; 2],
+    pub(super) softmax_scale: f32,
     /// MoE sums on the FP16 wire (moe_ar16.rs).
-    ar16: bool,
-    stream: OnecatStream,
-    /// The sum in flight of each half.
-    open: [Option<OpenReduce>; 2],
-    mode_a_compacted: bool,
+    pub(super) ar16: bool,
+    pub(super) stream: OnecatStream,
+    /// The sum in flight of each part.
+    pub(super) open: [Option<OpenReduce>; 2],
+    /// Which list of owned KV blocks a part uses, and which lists are written.
+    pub(super) block_list: [usize; 2],
+    pub(super) mode_a_compacted: [bool; 2],
+}
+
+impl Run<'_> {
+    fn elems(&self, k: usize, hidden: i32) -> usize {
+        self.parts[k].num_tokens as usize * hidden as usize
+    }
+
+    /// `stream` waits for the sum of part `k`.
+    pub(super) fn finish_sum(&mut self, k: usize) -> Result<()> {
+        let open = self.open[k].take().context("no sum in flight")?;
+        ops_comm::host_reduce_finish(self.comm, open, self.stream)?;
+        Ok(())
+    }
+
+    /// For a cancelled step: the copy engines still write into the buffers.
+    pub(super) fn finish_open_sums(&mut self) -> Result<()> {
+        for k in 0..2 {
+            if self.open[k].is_some() {
+                self.finish_sum(k)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl DeepseekV41Rank {
     /// Reads the switch and cuts the views. After the load: every buffer has its final size.
     pub(super) fn microbatch_init(&mut self, sess: &Session) -> Result<()> {
-        let (on, only_idle) = parse_microbatch(std::env::var(ENV_MICROBATCH).ok().as_deref())?;
-        if !on {
+        let (mode, only_idle) = mode_from_env()?;
+        if mode == Mode::Off {
             return Ok(());
         }
         ensure!(
             self.tp_size > 1 && self.dcp_size == 1 && self.is_first_stage() && self.is_last_stage(),
-            "{ENV_MICROBATCH}=1 needs TP on one pipeline stage and ONECAT_DSV41_NODCP=1"
+            "{ENV_MICROBATCH} needs TP on one pipeline stage and ONECAT_DSV41_NODCP=1"
         );
         let host_reduce = std::env::var("ONECAT_HOST_REDUCE").ok();
         ensure!(
             !matches!(host_reduce.as_deref(), None | Some("" | "0")),
-            "{ENV_MICROBATCH}=1 needs ONECAT_HOST_REDUCE"
+            "{ENV_MICROBATCH} needs ONECAT_HOST_REDUCE"
         );
-        if self.step_io.max_step_tokens < FIRST_ROWS + MIN_SECOND_ROWS {
+        if self.step_io.max_step_tokens < MIN_ROWS {
             info!("{ENV_MICROBATCH}: prompt steps are too short for two halves, off");
             return Ok(());
         }
@@ -196,13 +241,17 @@ impl DeepseekV41Rank {
         if self.rank == 0 {
             info!(
                 first_half = FIRST_ROWS,
-                min_rows = FIRST_ROWS + MIN_SECOND_ROWS,
+                min_rows = MIN_ROWS,
                 max_rows = MAX_ROWS,
                 kv_len_limit,
                 only_idle,
                 "DeepSeek-V4.1 prompt steps run as two halves beside their all-reduces ({ENV_MICROBATCH})"
             );
         }
+        let pair = match mode {
+            Mode::Chunks => Some(self.chunk_pair_init(sess, kv_len_limit)?),
+            _ => None,
+        };
         self.microbatch = Some(MicroBatch {
             views,
             kv_len_limit,
@@ -210,6 +259,7 @@ impl DeepseekV41Rank {
             only_idle,
             beside_chats: false,
             ran: false,
+            pair,
         });
         Ok(())
     }
@@ -321,21 +371,22 @@ impl DeepseekV41Rank {
         let mut run = Run {
             sess,
             comm,
-            dims,
-            halves: rows,
+            parts: rows.map(|n| GraphCaptureDims {
+                num_tokens: n as i32,
+                max_q_len: n as i32,
+                ..dims
+            }),
             softmax_scale,
             ar16: self.moe_ar16.on_for_step(dims.max_q_len),
             stream,
             open: [None, None],
-            mode_a_compacted: false,
+            block_list: [0, 0],
+            mode_a_compacted: [false, false],
         };
         let skip = self.prompt_skip_active(&dims);
         for li in 0..self.layers.len() {
             if pacer.before_layer(li)? {
-                // The copy engines still write into the buffers of both halves.
-                for open in run.open.iter_mut().filter_map(Option::take) {
-                    ops_comm::host_reduce_finish(comm, open, stream)?;
-                }
+                run.finish_open_sums()?;
                 return Ok(true);
             }
             self.engram_ahead_start(sess, Some(comm), li, dims.num_tokens, stream)?;
@@ -347,7 +398,7 @@ impl DeepseekV41Rank {
                 cut: skip && self.prompt_skip.is_cut(layer.global_id),
             };
             for part in layer_parts(kind) {
-                self.run_part(&mut run, li, part)?;
+                self.run_part(&mut run, dims, li, part)?;
             }
             if kind.cut {
                 return Ok(false);
@@ -356,19 +407,26 @@ impl DeepseekV41Rank {
         }
         let end = self.layers.len();
         for k in 0..2 {
-            self.run_part(&mut run, end, Part::Settle(k))?;
+            self.run_part(&mut run, dims, end, Part::Settle(k))?;
         }
         Ok(false)
     }
 
-    fn run_part(&mut self, run: &mut Run<'_>, li: usize, part: Part) -> Result<()> {
-        let (sess, stream, all) = (run.sess, run.stream, run.dims.num_tokens);
+    /// `dims`: the whole step.
+    fn run_part(
+        &mut self,
+        run: &mut Run<'_>,
+        dims: GraphCaptureDims,
+        li: usize,
+        part: Part,
+    ) -> Result<()> {
+        let (sess, stream, all) = (run.sess, run.stream, dims.num_tokens);
         match part {
-            Part::Settle(k) => self.in_half(k, all, |r| r.settle_half(run, k, li)),
-            Part::Attention(k) => self.in_half(k, all, |r| r.attention_half(run, k, li)),
-            Part::Moe(k) => self.in_half(k, all, |r| r.moe_half(run, k, li)),
+            Part::Settle(k) => self.in_half(k, all, |r| r.settle_part(run, k, li)),
+            Part::Attention(k) => self.in_half(k, all, |r| r.attention_part(run, k, li)),
+            Part::Moe(k) => self.in_half(k, all, |r| r.moe_part(run, k, li)),
             Part::Mixes(Some(k)) => {
-                let n = run.halves[k] as i32;
+                let n = run.parts[k].num_tokens;
                 self.in_half(k, all, |r| r.mixes_and_collapse(li, n, stream))
             }
             Part::Mixes(None) => self.mixes_and_collapse(li, all, stream),
@@ -382,14 +440,19 @@ impl DeepseekV41Rank {
                 self.capture_dspark_aux(Some(run.comm), self.layers[li].global_id, None, stream)
             }
             Part::KvOnly => {
-                let done = self.prompt_skip_kv_only(sess, &self.layers[li], run.dims, stream)?;
+                let done = self.prompt_skip_kv_only(sess, &self.layers[li], dims, stream)?;
                 ensure!(done, "prompt skip: layer {li} is not the cut layer");
                 Ok(())
             }
         }
     }
 
-    fn mixes_and_collapse(&self, li: usize, rows: i32, stream: OnecatStream) -> Result<()> {
+    pub(super) fn mixes_and_collapse(
+        &self,
+        li: usize,
+        rows: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         let layer = &self.layers[li];
         let pre = DeviceMutPtr::from_buf(&self.d_pre_b);
         self.run_mhc_mixes(&layer.hc_attn, pre, rows, stream)?;
@@ -398,12 +461,11 @@ impl DeepseekV41Rank {
     }
 
     /// The MoE sum of layer `li - 1` into the residual, fused with the mixes of layer `li` where the unsplit step does.
-    fn settle_half(&self, run: &mut Run<'_>, k: usize, li: usize) -> Result<()> {
-        let (rows, stream) = (run.halves[k] as i32, run.stream);
-        let open = run.open[k].take().context("no MoE sum in flight")?;
-        ops_comm::host_reduce_finish(run.comm, open, stream)?;
+    pub(super) fn settle_part(&self, run: &mut Run<'_>, k: usize, li: usize) -> Result<()> {
+        let (rows, stream) = (run.parts[k].num_tokens, run.stream);
+        run.finish_sum(k)?;
         if run.ar16 {
-            self.moe_sum_widen(run.halves[k] * self.hidden_size as usize, stream)?;
+            self.moe_sum_widen(run.elems(k, self.hidden_size), stream)?;
         }
         let block_out = DevicePtr::from_buf(&self.d_block_out_fp32);
         match self.layers.get(li).filter(|next| next.engram.is_none()) {
@@ -436,33 +498,31 @@ impl DeepseekV41Rank {
         }
     }
 
-    fn attention_half(&self, run: &mut Run<'_>, k: usize, li: usize) -> Result<()> {
-        let rows = run.halves[k];
-        let elems = rows * self.hidden_size as usize;
+    pub(super) fn attention_part(&self, run: &mut Run<'_>, k: usize, li: usize) -> Result<()> {
+        let (dims, elems) = (run.parts[k], run.elems(k, self.hidden_size));
         self.run_layer_attention(
             run.sess,
             Some(run.comm),
             &self.layers[li],
             1,
-            rows as i32,
-            rows as i32,
-            run.dims.max_kv_len,
-            run.dims.max_blocks_per_seq,
+            dims.num_tokens,
+            dims.num_tokens,
+            dims.max_kv_len,
+            dims.max_blocks_per_seq,
             run.softmax_scale,
             elems,
             true,
-            &mut run.mode_a_compacted,
+            &mut run.mode_a_compacted[run.block_list[k]],
             run.stream,
         )?;
         let out = &self.d_block_out_fp16;
         self.begin_sum(run, k, out, elems, OnecatDtype::ONECAT_DTYPE_FP16)
     }
 
-    fn moe_half(&self, run: &mut Run<'_>, k: usize, li: usize) -> Result<()> {
-        let (rows, stream) = (run.halves[k], run.stream);
-        let elems = rows * self.hidden_size as usize;
-        let open = run.open[k].take().context("no attention sum in flight")?;
-        ops_comm::host_reduce_finish(run.comm, open, stream)?;
+    pub(super) fn moe_part(&self, run: &mut Run<'_>, k: usize, li: usize) -> Result<()> {
+        let (rows, stream) = (run.parts[k].num_tokens, run.stream);
+        let elems = run.elems(k, self.hidden_size);
+        run.finish_sum(k)?;
         let layer = &self.layers[li];
         self.run_mhc_transition(
             None,
@@ -472,7 +532,7 @@ impl DeepseekV41Rank {
             &layer.hc_ffn,
             DeviceMutPtr::from_buf(&self.d_pre_a),
             DeviceMutPtr::from_buf(&self.d_block_in),
-            rows as i32,
+            rows,
             false,
             stream,
         )?;
@@ -482,7 +542,7 @@ impl DeepseekV41Rank {
             &layer.moe,
             self.num_experts,
             self.top_k,
-            rows as i32,
+            rows,
             elems,
             true,
             run.ar16,
@@ -497,7 +557,7 @@ impl DeepseekV41Rank {
         self.begin_sum(run, k, out, elems, OnecatDtype::ONECAT_DTYPE_FP32)
     }
 
-    fn begin_sum(
+    pub(super) fn begin_sum(
         &self,
         run: &mut Run<'_>,
         k: usize,

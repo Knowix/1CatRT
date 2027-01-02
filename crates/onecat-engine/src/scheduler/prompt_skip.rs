@@ -37,7 +37,7 @@ use onecat_models::deepseek_v41::{
     row_owned_splits,
 };
 
-use onecat_models::PromptSkipHint;
+use onecat_models::{LeadChunk, PromptSkipHint};
 
 use super::{ActiveSequence, ContinuousScheduler};
 
@@ -143,23 +143,26 @@ impl ContinuousScheduler {
         start: usize,
         end: usize,
     ) -> Option<u8> {
+        let (cut, keep) = self.prompt_cut_at(idx, start, end)?;
+        let seq_id = self.running[idx].req.id;
+        self.raise_exact_from(seq_id, end + prompt_cut_reach(cut, keep));
+        Some(step_cut?.max(u8::try_from(cut).ok()?))
+    }
+
+    /// The layer at which chunk `[start, end)` of running sequence `idx` may stop, and the rows kept.
+    pub(super) fn prompt_cut_at(
+        &self,
+        idx: usize,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize)> {
         let keep = self
             .prompt_skip_keep
             .filter(|_| self.prompt_skip_enabled())?;
         let seq = &self.running[idx];
-        let guard = self.prompt_guard_targets(seq);
-        let cut = prompt_chunk_cut_layer(
-            start,
-            end,
-            seq.req.prompt_tokens.len(),
-            keep,
-            self.prompt_skip_layered,
-            &guard,
-        )?;
-        let seq_id = seq.req.id;
-        drop(guard);
-        self.raise_exact_from(seq_id, end + prompt_cut_reach(cut, keep));
-        Some(step_cut?.max(u8::try_from(cut).ok()?))
+        let (len, guard) = (seq.req.prompt_tokens.len(), self.prompt_guard_targets(seq));
+        let layered = self.prompt_skip_layered;
+        prompt_chunk_cut_layer(start, end, len, keep, layered, &guard).map(|cut| (cut, keep))
     }
 
     fn raise_exact_from(&mut self, seq_id: u64, row: usize) {
@@ -188,6 +191,7 @@ impl ContinuousScheduler {
         &mut self,
         cut: Option<u8>,
         chunks: &[(usize, usize, usize)],
+        lead: Option<LeadChunk>,
     ) -> PromptSkipHint {
         let mut state_gap = None;
         if let [(idx, start, end)] = *chunks
@@ -202,6 +206,7 @@ impl ContinuousScheduler {
             state_gap,
             prompt_rows: true, // only `build_prefill_step` asks for this hint
             beside_chats: self.running.iter().any(|s| !s.is_prefilling()),
+            lead,
         }
     }
 

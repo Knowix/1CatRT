@@ -97,13 +97,20 @@ fn agree_with(
     Ok((cfg, Some(caps)))
 }
 
-/// `build(..)` with the lookup of these reports.
+/// `build(..)` with the lookup and the prompt chunk pairs of these reports.
 pub(super) fn attach(
     scheduler: ContinuousScheduler,
     reports: &[RankInitReport],
 ) -> Result<ContinuousScheduler> {
     let (cfg, caps) = agree(reports)?;
-    Ok(scheduler.with_prompt_lookup(cfg, caps))
+    let pair = reports.first().and_then(|r| r.prompt_pair);
+    ensure!(
+        reports.iter().all(|r| r.prompt_pair == pair),
+        "ONECAT_PREFILL_MICROBATCH: the ranks disagree on the chunk pairs: fault, start stopped"
+    );
+    Ok(scheduler
+        .with_prompt_lookup(cfg, caps)
+        .with_prompt_pair(pair))
 }
 
 impl LookupCounters {

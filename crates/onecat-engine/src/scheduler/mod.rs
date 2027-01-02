@@ -16,6 +16,7 @@ mod prefill_order;
 pub(crate) mod prefix;
 mod prompt_lookahead;
 mod prompt_lookup;
+mod prompt_pair;
 mod prompt_skip;
 mod protect_waiting;
 mod shared_wait;
@@ -314,6 +315,8 @@ pub struct ContinuousScheduler {
     protect_passes: (u64, Option<u64>),
     /// `ONECAT_PROMPT_LOOKUP` (prompt_lookup.rs); `None` = off.
     prompt_lookup: Option<prompt_lookup::PromptLookup>,
+    /// Two chunks of one prompt in one step (prompt_pair.rs); `None` = off.
+    prompt_pair: Option<onecat_models::PromptPairCaps>,
     pub(super) adaptive_spec: AdaptiveSpecController,
     pending_cost: Option<spec_cost::PendingCost>,
     policy: policy::StepBudgetController,
@@ -407,6 +410,7 @@ impl ContinuousScheduler {
             protect_waiting: protect_waiting::protect_waiting_from_env(),
             protect_passes: (0, None),
             prompt_lookup: None,
+            prompt_pair: None,
             adaptive_spec: AdaptiveSpecController::new(mtp_steps, false),
             pending_cost: None,
             policy: policy::StepBudgetController::default(),

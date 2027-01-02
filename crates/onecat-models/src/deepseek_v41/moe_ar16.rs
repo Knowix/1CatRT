@@ -130,6 +130,10 @@ impl MoeAr16 {
         Self::from_flags(1, on, tp_size, None)
     }
 
+    pub(super) fn is_on(&self) -> bool {
+        self.on
+    }
+
     /// Notes rule (a) for the eager step being prepared (called from `upload_step_noting_skip`).
     pub(super) fn note_step(&mut self, input: &StepInput) {
         self.note(input.prompt_skip.prompt_rows, input.is_pure_decode);

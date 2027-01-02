@@ -35,6 +35,7 @@ pub(in crate::engine) fn report(
         spec_solo,
         drafter_loan: None,
         prompt_lookup: None,
+        prompt_pair: None,
         usable_kv_blocks: 4_096,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,

@@ -59,6 +59,7 @@ fn mock_wake_report(rank: usize) -> RankInitReport {
         spec_solo: None,
         drafter_loan: None,
         prompt_lookup: None,
+        prompt_pair: None,
         usable_kv_blocks: 64,
         usable_gdn_slots: 32,
         num_gdn_prefix_slots: 0,

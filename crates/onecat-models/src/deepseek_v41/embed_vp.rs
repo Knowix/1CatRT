@@ -82,12 +82,33 @@ impl EmbedVocabParallel {
         hidden_size: i32,
         stream: OnecatStream,
     ) -> Result<()> {
+        let comm = comm.ok_or_else(|| anyhow::anyhow!("vocab-parallel embed needs the TP comm"))?;
+        self.lookup_own(token_ids, out, num_tokens, hidden_size, stream)?;
+        ops_comm::all_reduce(
+            comm,
+            DevicePtr::from(out),
+            out,
+            num_tokens.max(0) as usize * hidden_size as usize,
+            OnecatDtype::ONECAT_DTYPE_FP16,
+            stream,
+        )?;
+        Ok(())
+    }
+
+    /// Steps 1 to 3: the rows of this rank's ids, zeros for all others. The caller sums them over the ranks.
+    pub(super) fn lookup_own(
+        &self,
+        token_ids: DevicePtr,
+        out: DeviceMutPtr,
+        num_tokens: i32,
+        hidden_size: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
         let n = num_tokens.max(0) as usize;
         ensure!(
             n * 4 <= self.ids.len(),
             "vocab-parallel embed: {n} tokens > step capacity"
         );
-        let comm = comm.ok_or_else(|| anyhow::anyhow!("vocab-parallel embed needs the TP comm"))?;
         ops_mem::memcpy_d2d_async(DeviceMutPtr::from_buf(&self.ids), token_ids, n * 4, stream)?;
         ops_lm_head::remap_ids_i32(
             DeviceMutPtr::from_buf(&self.ids),
@@ -102,14 +123,6 @@ impl EmbedVocabParallel {
             num_tokens,
             hidden_size,
             self.rows,
-            stream,
-        )?;
-        ops_comm::all_reduce(
-            comm,
-            DevicePtr::from(out),
-            out,
-            n * hidden_size as usize,
-            OnecatDtype::ONECAT_DTYPE_FP16,
             stream,
         )?;
         Ok(())

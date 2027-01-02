@@ -49,6 +49,7 @@ impl ContinuousScheduler {
         let (tail_reserve, hold_tails) = self.pp_prefill_tail_reserve(budget);
         let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
         let mut skip_cut = self.prompt_skip_enabled().then_some(0u8); // W16: every chunk must qualify
+        let mut step_lead = None; // prompt_pair.rs
         if hold_tails {
             let any_parked = self.running.iter().any(|s| {
                 s.is_prefilling()
@@ -81,7 +82,7 @@ impl ContinuousScheduler {
             if eff_left == 0 {
                 continue;
             }
-            let chunk = self.choose_prefill_chunk(idx, eff_left, remaining_budget);
+            let (chunk, lead) = self.choose_prefill_rows(idx, eff_left, remaining_budget, budget);
             if !self.can_ensure_kv(seq_id, start, chunk) {
                 continue;
             }
@@ -92,7 +93,7 @@ impl ContinuousScheduler {
             };
 
             let end = start + chunk;
-            skip_cut = self.prompt_chunk_cut(skip_cut, idx, start, end);
+            (skip_cut, step_lead) = self.prompt_rows_cut(skip_cut, idx, start, end, lead);
             self.note_prefill_overtake(&prefill_order, idx, chunk);
             chunks.push((idx, start, end));
             let produces_output = end == prompt_len;
@@ -186,7 +187,7 @@ impl ContinuousScheduler {
 
                 max_q_len = max_q_len.max(chunk as i32);
                 max_kv_len = max_kv_len.max(total_kv);
-                remaining_budget -= chunk;
+                remaining_budget = remaining_budget.saturating_sub(chunk);
 
                 let mut seed3 = [-1i32; 3];
                 if start > 0 {
@@ -262,7 +263,7 @@ impl ContinuousScheduler {
                 max_q_len,
                 max_kv_len,
                 is_pure_decode: false,
-                prompt_skip: self.prompt_skip_hint(skip_cut, &chunks),
+                prompt_skip: self.prompt_skip_hint(skip_cut, &chunks, step_lead),
                 mtp_shifted_tokens,
                 mtp_seq_slots,
                 mtp_produces_output,

@@ -313,6 +313,14 @@ impl DeepseekV41Rank {
             idx_score_chunk_rows,
             plan.max_context,
         )?;
+        let idx_score_buf_elems = super::microbatch_pair::score_elems(
+            idx_score_buf_elems,
+            idx_score_stride,
+            hidden_size as usize,
+            hc_count as usize,
+            tp_size,
+            max_blocks_per_seq_cap,
+        )?;
         let engram_gather_chunk_rows = max_batch.max(256).min(max_step_tokens);
         let idx_topk = DSV41_INDEX_TOPK;
 

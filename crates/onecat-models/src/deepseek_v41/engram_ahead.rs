@@ -59,7 +59,7 @@ impl EngramAhead {
 
 /// The layer whose start also starts the gather of Engram layer `at`; `previous` = the Engram layer before it. Never before
 /// that one is done: both use the same buffers.
-fn start_layer(at: usize, previous: Option<usize>) -> usize {
+pub(super) fn start_layer(at: usize, previous: Option<usize>) -> usize {
     at.saturating_sub(LEAD_LAYERS)
         .max(previous.map_or(0, |p| p + 1))
 }
@@ -78,9 +78,8 @@ impl DeepseekV41Rank {
         if !ahead.on || (num_tokens as usize) < MIN_ROWS {
             return Ok(());
         }
-        if li == 0 && ahead.open.swap(0, Ordering::Relaxed) != 0 {
-            // The step before was cancelled between the start and the gate.
-            ops_comm::host_gather_finish(require_comm(comm, "Engram ahead")?, stream)?;
+        if li == 0 {
+            self.engram_ahead_settle(comm, stream)?;
         }
         if !self.step_image_runs.is_empty() {
             return Ok(()); // image rows skip the gate: run_engram cuts the step at them
@@ -91,21 +90,41 @@ impl DeepseekV41Rank {
                 continue;
             };
             if start_layer(at, previous) == li {
-                return self.engram_ahead_begin(sess, comm, engram, num_tokens, stream);
+                if self.engram_gather_begin(sess, comm, engram, num_tokens, stream)? {
+                    ahead.open.store(engram.channel + 1, Ordering::Relaxed);
+                }
+                return Ok(());
             }
             previous = Some(at);
         }
         Ok(())
     }
 
-    fn engram_ahead_begin(
+    pub(super) fn engram_ahead_on(&self) -> bool {
+        self.engram_ahead.on && !self.engram_channels.is_empty()
+    }
+
+    /// Waits for a gather whose step was cancelled between the start and the gate.
+    pub(super) fn engram_ahead_settle(
+        &self,
+        comm: Option<&Comm>,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        if self.engram_ahead.open.swap(0, Ordering::Relaxed) != 0 {
+            ops_comm::host_gather_finish(require_comm(comm, "Engram ahead")?, stream)?;
+        }
+        Ok(())
+    }
+
+    /// Starts the gather of one Engram layer's keys and values; `false` = too many rows for it, nothing started.
+    pub(super) fn engram_gather_begin(
         &self,
         sess: &Session,
         comm: Option<&Comm>,
         engram: &EngramGpuWeights,
         num_tokens: i32,
         stream: OnecatStream,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let comm = require_comm(comm, "Engram ahead")?;
         let slice = num_tokens as usize * engram.local_cols as usize * 2;
         let max = ops_comm::host_gather_max_bytes(comm)?;
@@ -114,7 +133,7 @@ impl DeepseekV41Rank {
             "{ENV_ENGRAM_AHEAD}=1 needs ONECAT_HOST_REDUCE on a host-mapped group of 2 or 4 cards"
         );
         if slice > max || slice * self.tp_size > self.d_engram_gathered.len() {
-            return Ok(());
+            return Ok(false);
         }
         self.engram_local_rows(sess, engram, num_tokens, stream)?;
         ops_comm::host_gather_begin(
@@ -124,10 +143,25 @@ impl DeepseekV41Rank {
             slice,
             stream,
         )?;
-        self.engram_ahead
-            .open
-            .store(engram.channel + 1, Ordering::Relaxed);
-        Ok(())
+        Ok(true)
+    }
+
+    /// The gate of an Engram layer on the rows a finished gather brought.
+    pub(super) fn engram_gathered_gate(
+        &self,
+        engram: &EngramGpuWeights,
+        num_tokens: i32,
+        stream: OnecatStream,
+    ) -> Result<()> {
+        engram_gate(
+            engram,
+            DevicePtr::from_buf(&self.d_engram_gathered),
+            DeviceMutPtr::from_buf(&self.d_hidden_fp32),
+            num_tokens,
+            self.hidden_size,
+            self.tp_size,
+            stream,
+        )
     }
 
     /// At the Engram layer: `true` = its gather was started ahead; waits for it and runs the gate on all rows.
@@ -145,15 +179,7 @@ impl DeepseekV41Rank {
         }
         self.engram_ahead.open.store(0, Ordering::Relaxed);
         ops_comm::host_gather_finish(require_comm(comm, "Engram ahead")?, stream)?;
-        engram_gate(
-            engram,
-            DevicePtr::from_buf(&self.d_engram_gathered),
-            DeviceMutPtr::from_buf(&self.d_hidden_fp32),
-            num_tokens,
-            self.hidden_size,
-            self.tp_size,
-            stream,
-        )?;
+        self.engram_gathered_gate(engram, num_tokens, stream)?;
         Ok(true)
     }
 }

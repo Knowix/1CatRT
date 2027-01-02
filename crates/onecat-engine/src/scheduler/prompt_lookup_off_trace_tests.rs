@@ -233,6 +233,9 @@ fn off_trace_is_identical_to_the_baseline() {
     let got = BASELINE.map(|(name, ..)| {
         let (items, rounds, text) = trace(setup(name));
         assert_eq!(text, trace(setup(name)).2, "{name}: not deterministic");
+        // `PromptSkipHint::lead` is newer than the baseline; off, it must be `None` in every step.
+        let text = text.replace(", lead: None", "");
+        assert!(!text.contains("lead: "), "{name}: a step of two chunks");
         (name, items, rounds, fnv1a(&text))
     });
     assert_eq!(got, BASELINE);

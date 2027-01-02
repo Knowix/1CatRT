@@ -343,7 +343,7 @@ impl DeepseekV41Rank {
 
 impl DeepseekV41Rank {
     /// A cancelled step does not read the Engram rows it ordered.
-    fn drop_engram_tickets(&self) {
+    pub(super) fn drop_engram_tickets(&self) {
         for ch in &self.engram_channels {
             if let Ok(mut guard) = ch.pending.lock() {
                 let _ = guard.take();
@@ -409,7 +409,11 @@ impl ModelRunner for DeepseekV41Rank {
     ) -> Result<()> {
         self.park_note_refilled();
         self.spec_phase_no_gap();
-        match self.spec_map_step(input)? {
+        let mapped = self.spec_map_step(input)?;
+        if input.prompt_skip.lead.is_some() {
+            return self.chunk_pair_prepare(mapped.as_ref().unwrap_or(input), stream);
+        }
+        match mapped {
             Some(mapped) => self.spec_prepare_step(&mapped, stream),
             None => self.prepare_step_phys(input, stream),
         }
@@ -521,6 +525,12 @@ impl ModelRunner for DeepseekV41Rank {
         cancel: Option<StepCancelContext<'_>>,
         stream: OnecatStream,
     ) -> Result<ForwardOutcome> {
+        if let Some(parts) = self.take_chunk_pair(&dims) {
+            let at = logit_token_indices;
+            let out = self.forward_chunk_pair(sess, comm, parts, at, cancel, stream)?;
+            self.spec_after_forward(sess, comm, &out, stream)?;
+            return Ok(out);
+        }
         let num_layers = self.layers.len();
         let out = self.forward_prepared_layer_range(
             sess,
@@ -623,6 +633,10 @@ impl ModelRunner for DeepseekV41Rank {
     fn release_gdn_slots(&mut self, slots: &[i32]) {
         self.spec_release(slots);
         self.localcopy.release(slots);
+    }
+
+    fn prompt_pair(&self) -> Option<crate::PromptPairCaps> {
+        self.chunk_pair_caps()
     }
 
     fn prompt_lookahead(&self, next: &[super::PromptLookahead]) {

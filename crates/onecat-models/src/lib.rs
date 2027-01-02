@@ -12,6 +12,7 @@ mod local_copy_graphs;
 mod long_graph;
 pub mod mistral5;
 mod prompt_lookup;
+mod prompt_pair;
 pub mod qwen35_dense;
 pub mod qwen4_moe;
 mod spec_graph_keys;
@@ -48,6 +49,7 @@ pub use mistral5::Mistral5Rank;
 pub use prompt_lookup::{
     LOOKUP_MAX_CHATS, LookupCaps, host_draft_rows, lookup_bucket, lookup_graph_key, lookup_tiers,
 };
+pub use prompt_pair::{LeadChunk, PromptPairCaps};
 pub use qwen4_moe::{PleWarmupSnapshot, Qwen4MoeRank, ple_warmup_status};
 pub use qwen35_dense::Qwen35DenseRank;
 pub use spec_graph_keys::{
@@ -90,6 +92,9 @@ pub struct PromptSkipHint {
     /// A chat is writing (it waits for this step). Changes how the step runs, never its output; DeepSeek-V4.1 then runs it
     /// unsplit with `ONECAT_PREFILL_MICROBATCH=idle`.
     pub beside_chats: bool,
+    /// The step holds two chunks of one prompt (prompt_pair.rs); `cut` and the rest above are then those of the second. Only
+    /// for a runner with `ModelRunner::prompt_pair`.
+    pub lead: Option<LeadChunk>,
 }
 
 /// Host-side descriptor for a single forward step (prefill, chunked prefill, or decode).
@@ -353,6 +358,11 @@ pub trait ModelRunner: Send {
 
     /// The prompt tokens that follow this eager prefill step (empty unless `ONECAT_DSV41_ENGRAM_READAHEAD=1`).
     fn prompt_lookahead(&self, _next: &[deepseek_v41::PromptLookahead]) {}
+
+    /// The two prompt chunks this runner takes in one step (`ONECAT_PREFILL_MICROBATCH=2`), `None` = one chunk per step.
+    fn prompt_pair(&self) -> Option<PromptPairCaps> {
+        None
+    }
 
     /// Active acceleration profile resolved for this model runner.
     fn accel_profile(&self) -> Option<&AccelerationProfile> {
