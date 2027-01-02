@@ -6,6 +6,7 @@ use onecat_ops::mem as ops_mem;
 use onecat_ops::{Comm, DeviceMutPtr, DevicePtr, GraphCache, OnecatStream, Session};
 
 use crate::blocks::HybridGdnPool;
+use crate::prompt_lookup::splice_device_rows;
 use crate::{
     MTP_DRAFT_GRAPH_BASE, MTP_SYNC_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, MtpRoundInput, spec_graph_key,
 };
@@ -237,6 +238,7 @@ impl Qwen4MoeRank {
             self.spec_timer.mark_start(sess, stream)?;
             graph_cache.launch(draft_key, stream)?;
             self.spec_timer.mark_after_draft(stream)?;
+            splice_device_rows(round, &self.dflash2_ref()?.d_draft_out_ids, None, stream)?;
             self.dflash2_ref()?.draft_ids_ready_ev.record(stream)?;
 
             // Build `h_ver_meta_slab` on CPU while `MTP_DRAFT_GRAPH` runs on GPU.
@@ -353,6 +355,7 @@ impl Qwen4MoeRank {
                 )?;
             }
             self.spec_timer.mark_after_draft(stream)?;
+            splice_device_rows(round, &self.dflash2_ref()?.d_draft_out_ids, None, stream)?;
 
             // Read drafted tokens to host (needed for PLE ngram lookup + return value)
             {

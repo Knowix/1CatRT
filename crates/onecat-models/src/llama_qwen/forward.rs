@@ -9,13 +9,23 @@ use onecat_ops::{
 };
 
 use crate::blocks::{
-    DenseGqaBuffers, DenseGqaDims, ForwardOutcome, LayerCancelPacer, StepCancelContext,
-    all_reduce_add_rms_norm_dense, finish_ngram_verify_lm_head, forward_dense_gqa_attn,
-    forward_dense_mlp,
+    DenseGqaBuffers, DenseGqaDims, ForwardOutcome, LayerCancelPacer, NgramLookupDrafter,
+    StepCancelContext, all_reduce_add_rms_norm_dense, finish_ngram_verify_lm_head,
+    forward_dense_gqa_attn, forward_dense_mlp,
 };
-use crate::{MTP_VERIFY_GRAPH_BASE, MtpRoundInput, MtpSyncInput};
+use crate::{MtpRoundInput, MtpSyncInput};
 
 use super::LlamaQwenRank;
+
+/// Draft width of the plan's own n-gram drafter (0 = none).
+pub(super) fn planned_ngram_k(plan: &onecat_plan::SM70ExecutionPlan) -> usize {
+    let spec = &plan.accel.spec;
+    if spec.policy == onecat_plan::SpecAccelPolicy::NgramLookup && spec.active {
+        plan.accel.spec_draft_steps
+    } else {
+        0
+    }
+}
 
 impl LlamaQwenRank {
     #[inline]
@@ -283,18 +293,11 @@ impl LlamaQwenRank {
         }
 
         let drafts = drafter.draft_batch(round);
-        let use_graph = k == drafter.steps()
-            && bucket_size.is_some_and(|b| {
-                b >= actual_b
-                    && b <= drafter.max_batch()
-                    && round.max_kv_len <= self.graph_max_kv_len
-                    && graph_cache.has(MTP_VERIFY_GRAPH_BASE + b as u64)
-            });
-        let eff_b = if use_graph {
-            bucket_size.unwrap_or(actual_b)
-        } else {
-            actual_b
-        };
+        let graph = drafter.verify_graph(round, bucket_size, self.graph_max_kv_len, |key| {
+            graph_cache.has(key)
+        });
+        let use_graph = graph.is_some();
+        let eff_b = graph.map_or(actual_b, |(bucket, _)| bucket);
         self.pending_vision.clear();
         let (dst_stride, eff_max_kv_len) = self.step_io.upload_mtp_verify_round(
             round,
@@ -308,8 +311,8 @@ impl LlamaQwenRank {
             stream,
         )?;
 
-        if use_graph {
-            graph_cache.launch(MTP_VERIFY_GRAPH_BASE + eff_b as u64, stream)?;
+        if let Some((_, key)) = graph {
+            graph_cache.launch(key, stream)?;
         } else {
             self.forward_backbone_tokens(
                 sess,
@@ -334,6 +337,19 @@ impl LlamaQwenRank {
             drafts,
             stream,
         )
+    }
+
+    pub(super) fn set_verify_capture_k(&mut self, k: usize) {
+        if let Some(drafter) = self.ngram_drafter.as_mut() {
+            drafter.set_capture_k(k);
+        }
+    }
+
+    /// Verify rows per chat of the graph being captured.
+    pub(super) fn verify_capture_k1(&self) -> usize {
+        self.ngram_drafter
+            .as_ref()
+            .map_or(1, NgramLookupDrafter::capture_k1)
     }
 
     pub(super) fn execute_ngram_sync_impl(&mut self, sync: &MtpSyncInput) -> Result<()> {

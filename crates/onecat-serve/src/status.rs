@@ -331,6 +331,7 @@ pub async fn onecat_status_handler(State(state): State<ServeState>) -> Json<Valu
             "enable_prefix_caching": plan.enable_prefix_cache,
             "enable_cudagraph": plan.enable_cudagraph,
             "speculative": speculative,
+            "prompt_lookup": st.spec.lookup,
             "parser_family": state.parser_family.as_str(),
         },
         "kv": kv_status,

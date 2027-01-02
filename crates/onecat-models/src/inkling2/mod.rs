@@ -293,7 +293,10 @@ impl Inkling2Rank {
         let mut accel = plan.accel.clone();
         let dspark_k = dspark.as_ref().map_or(0, Inkling2DSparkState::steps);
         let dspark_max_b = dspark.as_ref().map_or(0, Inkling2DSparkState::max_batch);
-        let ngram_k = if dspark.is_none()
+        let lookup = onecat_plan::PromptLookupConfig::from_env()?.filter(|_| dspark.is_none());
+        let ngram_k = if let Some(l) = lookup {
+            l.draft
+        } else if dspark.is_none()
             && plan.mtp_steps > 0
             && plan.accel.spec.policy == SpecAccelPolicy::NgramLookup
             && plan.accel.spec.active
@@ -427,6 +430,7 @@ impl Inkling2Rank {
                 ngram_max_batch,
                 usable_state_slots,
             ))
+            .map(|d| d.with_prompt_lookup(lookup.is_some(), graph_max_kv_len))
         } else {
             None
         };

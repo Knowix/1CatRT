@@ -440,7 +440,7 @@ pub(super) fn coordinator_loop<T: TokenizerDecode + 'static>(
                             && pending_controls.sleep.is_none()
                             && pending_controls.embeds.is_empty()
                             && !scheduler.drafter_loan_due(Instant::now());
-                        match scheduler.schedule_next() {
+                        match scheduler.schedule_next_ahead() {
                             Some(ScheduledWork::Standard(mut sched_n1))
                                 if can_cont
                                     && sched_n1.input.is_pure_decode

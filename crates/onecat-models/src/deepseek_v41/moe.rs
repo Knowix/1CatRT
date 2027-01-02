@@ -344,6 +344,9 @@ impl DeepseekV41Rank {
             }
         }
 
+        // ONECAT_HIER_TP4_F32PACK=1: the shared + routed add may run inside the FP32 all-reduce below.
+        let fuse_comm = comm.filter(|_| self.tp_size > 1 && !skip_output_ar && !ar16);
+        let mut reduced = false;
         if moe.qpn_prepacked {
             let mxfp4_desc = OnecatMoeMxfp4ForwardDesc {
                 hidden_states: self.d_block_in.as_ptr(),
@@ -382,13 +385,7 @@ impl DeepseekV41Rank {
             if overlap_shared {
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
             }
-            ops_mhc::tensor_add_fp32_fp16(
-                DevicePtr::from_buf(&self.d_moe_out_fp32),
-                DevicePtr::from_buf(&self.d_shared_out_fp16),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp32),
-                hidden_elems as i64,
-                stream,
-            )?;
+            reduced = self.add_shared_expert(fuse_comm, hidden_elems, stream)?;
         } else {
             let moe_desc = OnecatMoeFusedDesc {
                 hidden_states: self.d_block_in.as_ptr(),
@@ -416,20 +413,14 @@ impl DeepseekV41Rank {
             if overlap_shared {
                 ops_mem::stream_wait_event(stream, &self.ev_shared_done)?;
             }
-            ops_mhc::tensor_add_fp32_fp16(
-                DevicePtr::from_buf(&self.d_moe_out_fp32),
-                DevicePtr::from_buf(&self.d_shared_out_fp16),
-                DeviceMutPtr::from_buf(&self.d_block_out_fp32),
-                hidden_elems as i64,
-                stream,
-            )?;
+            reduced = self.add_shared_expert(fuse_comm, hidden_elems, stream)?;
         }
 
         if self.tp_size > 1 && !skip_output_ar && ar16 {
             // W17 (ONECAT_DSV41_MOE_AR16=1, prefill steps only): FP16 wire, see moe_ar16.rs.
             let c = require_comm(comm, "DeepSeek-V4.1 MoE all_reduce (FP16 wire)")?;
             self.moe_all_reduce_fp16(c, hidden_elems, stream)?;
-        } else if self.tp_size > 1 && !skip_output_ar {
+        } else if self.tp_size > 1 && !skip_output_ar && !reduced {
             ops_comm::all_reduce(
                 require_comm(comm, "DeepSeek-V4.1 MoE all_reduce")?,
                 DevicePtr::from_buf(&self.d_block_out_fp32),
@@ -440,5 +431,26 @@ impl DeepseekV41Rank {
             )?;
         }
         Ok(())
+    }
+
+    /// `d_block_out_fp32` = routed (`d_moe_out_fp32`) + shared expert. With `fuse_comm` the sum over the
+    /// ranks may be taken in the same call (`true`: `d_block_out_fp32` is already reduced); the bits are
+    /// those of the add followed by the FP32 all-reduce.
+    fn add_shared_expert(
+        &self,
+        fuse_comm: Option<&Comm>,
+        hidden_elems: usize,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let routed = DevicePtr::from_buf(&self.d_moe_out_fp32);
+        let shared = DevicePtr::from_buf(&self.d_shared_out_fp16);
+        let out = DeviceMutPtr::from_buf(&self.d_block_out_fp32);
+        if let Some(c) = fuse_comm
+            && ops_comm::hier_all_reduce_add_fp32(c, routed, shared, out, hidden_elems, stream)?
+        {
+            return Ok(true);
+        }
+        ops_mhc::tensor_add_fp32_fp16(routed, shared, out, hidden_elems as i64, stream)?;
+        Ok(false)
     }
 }

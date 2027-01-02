@@ -13,6 +13,7 @@ use onecat_plan::{AccelerationProfile, LmHeadTop1Policy};
 
 use crate::blocks::PoolingStrategy;
 use crate::blocks::dflash2::DFlash2RoundLayout;
+use crate::prompt_lookup::splice_device_rows;
 use crate::{
     GraphCaptureDims, MTP_DRAFT_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, ModelRunner, MtpRoundInput,
     MtpSyncInput, PrefillLaneRunner, StepInput, spec_graph_key,
@@ -311,6 +312,10 @@ impl ModelRunner for Qwen35DenseRank {
     #[inline]
     fn has_mtp(&self) -> bool {
         self.mtp.is_some() || self.dflash2.is_some()
+    }
+
+    fn prompt_lookup(&self) -> Option<crate::LookupCaps> {
+        self.has_mtp().then(crate::LookupCaps::overrides)
     }
 
     #[inline]
@@ -761,6 +766,7 @@ impl Qwen35DenseRank {
             )?;
         }
         df.spec_timer.mark_after_draft(stream)?;
+        splice_device_rows(round, &df.d_draft_out_ids, None, stream)?;
         if need_draft_d2h {
             df.draft_ids_ready_ev.record(stream)?;
         }
